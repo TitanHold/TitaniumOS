@@ -15,6 +15,7 @@ OFFUTT_CTL="${OFFUTT_CTL:-}"
 JOBS=""
 WITH_DEBUG="false"
 REUSE_EXISTING_IMAGE="false"
+RELEASE_IDENTITY="release@titaniumos.org"
 
 usage() {
   cat <<'EOF'
@@ -31,6 +32,7 @@ Options:
   --jobs <N>                Optional parallel build jobs (--jobs / MAKEOPTS=-jN)
   --withdebug               Build with debug binpkgs enabled (default: --no-withdebug)
   --reuse-existing-image    Skip [4/6] and sign existing chromiumos_base_image.bin
+  --release-identity <mail> OpenSSH allowed_signers principal (default: release@titaniumos.org)
 EOF
 }
 
@@ -46,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     --jobs) JOBS="${2:?}"; shift 2 ;;
     --withdebug) WITH_DEBUG="true"; shift ;;
     --reuse-existing-image) REUSE_EXISTING_IMAGE="true"; shift ;;
+    --release-identity) RELEASE_IDENTITY="${2:?}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *)
       if [[ "$1" == *"noenable_rootfs_verification"* || "$1" == *"no-enable-rootfs-verification"* ]]; then
@@ -88,6 +91,8 @@ required_keys=(
   "${KEYS_DIR}/uefi/db.crt"
   "${KEYS_DIR}/vboot/root_key.pem"
   "${KEYS_DIR}/vboot/kernel_data_key.pem"
+  "${KEYS_DIR}/release/id_ecdsa"
+  "${KEYS_DIR}/release/allowed_signers"
   "${KEYS_DIR}/offutt/update-payload-key.pub.pem"
   "${KEYS_DIR}/offutt/offutt-ed25519.pub"
   "${KEYS_DIR}/offutt/offutt-mldsa87.pub"
@@ -277,6 +282,10 @@ IMAGE_DIR="${CROS_ROOT}/src/build/images/${BOARD}/latest"
 RAW_IMAGE="${IMAGE_DIR}/chromiumos_base_image.bin"
 OUT_IMAGE="${IMAGE_DIR}/titaniumos-${VERSION}-${BOARD}.bin"
 
+if [[ -z "${OFFUTT_CTL}" ]] && command -v offutt-ctl >/dev/null 2>&1; then
+  OFFUTT_CTL="offutt-ctl"
+fi
+
 echo "[5/6] Signing image & generating Offutt OTA payload..."
 if command -v sbsign >/dev/null 2>&1 && [[ -f "${IMAGE_DIR}/esp.img" ]]; then
   echo "UEFI db key available at ${KEYS_DIR}/uefi/db.key for EFI stub signing."
@@ -289,11 +298,16 @@ fi
 PAYLOAD_OUT="${IMAGE_DIR}/titaniumos-${VERSION}-full.bin"
 PAYLOAD_METADATA_SIZE=""
 if [[ -f "${RAW_IMAGE}" ]]; then
+  SIG_BITS="$(openssl pkey -pubin -in "${KEYS_DIR}/offutt/update-payload-key.pub.pem" -text -noout | sed -n 's/.*Public-Key: (\([0-9]*\) bit).*/\1/p' | head -n 1)"
+  if [[ -z "${SIG_BITS}" || "${SIG_BITS}" -lt 4096 ]]; then
+    echo "SECURITY ERROR: Offutt payload signing RSA key must be >= 4096 bits (got '${SIG_BITS:-unknown}')." >&2
+    exit 1
+  fi
+  SIG_BYTES=$((SIG_BITS / 8))
+
   rm -rf "${SIGNING_STAGE_DIR}"
   mkdir -p "${SIGNING_STAGE_DIR}"
   chmod 0700 "${SIGNING_STAGE_DIR}"
-  install -m 0600 "${KEYS_DIR}/offutt/update-payload-key.pem" \
-    "${SIGNING_STAGE_DIR}/update-payload-key.pem"
   install -m 0644 "${KEYS_DIR}/offutt/update-payload-key.pub.pem" \
     "${SIGNING_STAGE_DIR}/update-payload-key.pub.pem"
 
@@ -310,24 +324,19 @@ if [[ -f "${RAW_IMAGE}" ]]; then
     fi
 
     cros_sdk -- delta_generator \
-      --private_key="${CHROOT_SIGNING_DIR}/update-payload-key.pem" \
-      --out_maximum_signature_size_file="${CHROOT_SIGNING_DIR}/sig_size.txt"
-    SIG_BYTES="$(tr -d '[:space:]' < "${SIGNING_STAGE_DIR}/sig_size.txt")"
-
-    cros_sdk -- delta_generator \
       --in_file="${CHROOT_SIGNING_DIR}/unsigned-payload.bin" \
       --signature_size="${SIG_BYTES}" \
       --out_hash_file="${CHROOT_SIGNING_DIR}/payload.hash" \
       --out_metadata_hash_file="${CHROOT_SIGNING_DIR}/metadata.hash"
 
     openssl pkeyutl -sign \
-      -inkey "${SIGNING_STAGE_DIR}/update-payload-key.pem" \
+      -inkey "${KEYS_DIR}/offutt/update-payload-key.pem" \
       -pkeyopt rsa_padding_mode:pkcs1 \
       -pkeyopt digest:sha256 \
       -in "${SIGNING_STAGE_DIR}/payload.hash" \
       -out "${SIGNING_STAGE_DIR}/payload.sig"
     openssl pkeyutl -sign \
-      -inkey "${SIGNING_STAGE_DIR}/update-payload-key.pem" \
+      -inkey "${KEYS_DIR}/offutt/update-payload-key.pem" \
       -pkeyopt rsa_padding_mode:pkcs1 \
       -pkeyopt digest:sha256 \
       -in "${SIGNING_STAGE_DIR}/metadata.hash" \
@@ -346,7 +355,38 @@ if [[ -f "${RAW_IMAGE}" ]]; then
       --public_key="${CHROOT_SIGNING_DIR}/update-payload-key.pub.pem"
   )
   PAYLOAD_METADATA_SIZE="$(tr -d '[:space:]' < "${SIGNING_STAGE_DIR}/metadata_size.txt")"
-  rm -f "${SIGNING_STAGE_DIR}/update-payload-key.pem" "${SIGNING_STAGE_DIR}/unsigned-payload.bin"
+  rm -f "${SIGNING_STAGE_DIR}/unsigned-payload.bin"
+
+  if ! command -v ssh-keygen >/dev/null 2>&1; then
+    echo "Error: ssh-keygen (OpenSSH) is required for ECDSA P-521 release signing" >&2
+    exit 1
+  fi
+  if ! grep -q "ecdsa-sha2-nistp521" "${KEYS_DIR}/release/allowed_signers"; then
+    echo "SECURITY ERROR: ${KEYS_DIR}/release/allowed_signers must use ecdsa-sha2-nistp521." >&2
+    exit 1
+  fi
+  if [[ -f "${KEYS_DIR}/release/id_ecdsa.pub" ]] && ! grep -q "^ecdsa-sha2-nistp521 " "${KEYS_DIR}/release/id_ecdsa.pub"; then
+    echo "SECURITY ERROR: ${KEYS_DIR}/release/id_ecdsa.pub must be an ECDSA P-521 key (ecdsa-sha2-nistp521)." >&2
+    exit 1
+  fi
+
+  for release_artifact in "${OUT_IMAGE}" "${PAYLOAD_OUT}"; do
+    [[ -f "${release_artifact}" ]] || continue
+    rm -f "${release_artifact}.sig"
+    ssh-keygen -Y sign -n "titaniumos-images" -f "${KEYS_DIR}/release/id_ecdsa" "${release_artifact}"
+    ssh-keygen -Y verify -f "${KEYS_DIR}/release/allowed_signers" -I "${RELEASE_IDENTITY}" \
+      -n "titaniumos-images" -s "${release_artifact}.sig" < "${release_artifact}"
+  done
+
+  if [[ -n "${OFFUTT_CTL}" && -f "${KEYS_DIR}/offutt/update-payload-key.pem" \
+        && -f "${KEYS_DIR}/offutt/offutt-ed25519.key" && -f "${KEYS_DIR}/offutt/offutt-mldsa87.key" ]]; then
+    "${OFFUTT_CTL}" sign-payload \
+      --file "${OUT_IMAGE}" \
+      --rsa-key "${KEYS_DIR}/offutt/update-payload-key.pem" \
+      --ed25519-key "${KEYS_DIR}/offutt/offutt-ed25519.key" \
+      --mldsa87-key "${KEYS_DIR}/offutt/offutt-mldsa87.key" \
+      > "${OUT_IMAGE}.offutt.sig.json"
+  fi
 fi
 
 echo "[6/6] Optional Offutt catalog publication..."

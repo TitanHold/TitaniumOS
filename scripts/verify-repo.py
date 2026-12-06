@@ -417,6 +417,49 @@ def check_pqc_defenses(errors: list[str]) -> None:
             errors.append(f"0002-update-engine-offutt-pinning.patch missing {token}")
 
 
+def check_signing_key_strength(errors: list[str]) -> None:
+    gen_keys = (REPO_ROOT / "scripts" / "generate-keys.sh").read_text(encoding="utf-8")
+    for required in (
+        'RSA_BITS="4096"',
+        'VBOOT_ROOT_BITS="8192"',
+        "futility create --hash_alg 3",
+        "ssh-keygen -q -t ecdsa -b 521",
+        "allowed_signers",
+    ):
+        if required not in gen_keys:
+            errors.append(f"generate-keys.sh missing strong signing setting: {required}")
+    if 'RSA_BITS}" != "2048"' in gen_keys or "<2048|4096>" in gen_keys:
+        errors.append("generate-keys.sh must prohibit 2048-bit RSA keys")
+
+    enc_keys_path = REPO_ROOT / "scripts" / "encrypt-keys.sh"
+    if not enc_keys_path.is_file():
+        errors.append("Missing scripts/encrypt-keys.sh for scrypt/AES-256 key protection at rest")
+    else:
+        enc_text = enc_keys_path.read_text(encoding="utf-8")
+        for token in ("-scrypt", "/dev/shm"):
+            if token not in enc_text:
+                errors.append(f"encrypt-keys.sh missing required safeguard: {token}")
+
+    build_img = (REPO_ROOT / "scripts" / "build-image.sh").read_text(encoding="utf-8")
+    for required in (
+        '-lt 4096',
+        "ecdsa-sha2-nistp521",
+        "ssh-keygen -Y sign",
+        "ssh-keygen -Y verify",
+    ):
+        if required not in build_img:
+            errors.append(f"build-image.sh missing strong signing check: {required}")
+    if "${SIGNING_STAGE_DIR}/update-payload-key.pem" in build_img:
+        errors.append("build-image.sh must not stage private update-payload-key.pem in .cache")
+
+    kconfig_text = (
+        REPO_ROOT / "kernel/configs/titaniumos-amd64-hardening.config"
+    ).read_text(encoding="utf-8")
+    for line in ("CONFIG_MODULE_SIG_SHA512=y", "CONFIG_MODULE_SIG_FORCE=y"):
+        if line not in kconfig_text:
+            errors.append(f"Kernel config missing module signing hardening: {line}")
+
+
 def main() -> int:
     errors: list[str] = []
     check_required_files(errors)
@@ -429,6 +472,7 @@ def main() -> int:
     check_offutt_and_degoogling(errors)
     check_firewall(errors)
     check_pqc_defenses(errors)
+    check_signing_key_strength(errors)
 
     if errors:
         for err in errors:
@@ -436,7 +480,7 @@ def main() -> int:
         print(f"Verification failed with {len(errors)} error(s).", file=sys.stderr)
         return 1
 
-    print("[OK] TitaniumOS repository verification passed (JSON policies, GN args, XML manifest, Kconfig, masks/profiles, scripts, Offutt pinning, firewall, PQC).")
+    print("[OK] TitaniumOS repository verification passed (JSON policies, GN args, XML manifest, Kconfig, masks/profiles, scripts, Offutt pinning, firewall, PQC, signing key strength).")
     return 0
 
 

@@ -12,16 +12,22 @@ TitaniumOS (`amd64-titanium`) and **Offutt** (`offutt.ca`) combine **hybrid post
 
 ## 2. Implemented Layers
 
-### A. Offutt Hybrid Update Signatures (`schema_version = 2`)
+### A. Offutt Hybrid Update Signatures & Release Signing (`schema_version = 2`)
 
 - **Key Hierarchy (`scripts/generate-keys.sh` / `offutt-ctl keygen`)**:
-  - `offutt-ed25519.{key,pub}` — Classical Ed25519 signing authority
-  - `offutt-mldsa87.{key,pub}` — NIST FIPS 204 **ML-DSA-87** (~256-bit PQ security via pure-Rust `fips204`)
-  - `update-payload-key.{pem,pub.pem}` — RSA-4096 (`MetadataSignatureRsa`) for upstream `update_engine` compatibility
+  - `offutt-ed25519.{key,pub}` — Classical Ed25519 catalog/payload signing authority
+  - `offutt-mldsa87.{key,pub}` — NIST FIPS 204 **ML-DSA-87** (Category 5, ~256-bit PQ security via pure-Rust `fips204`)
+  - `update-payload-key.{pem,pub.pem}` — **RSA-4096** minimum (`MetadataSignatureRsa`, `2048`-bit RSA prohibited) for `update_engine` / `delta_generator` compatibility
+  - `release/{id_ecdsa,id_ecdsa.pub,allowed_signers}` — **OpenSSH ECDSA P-521** (`ecdsa-sha2-nistp521`, ~256-bit classical security) for factory/disk images (`titaniumos-<ver>-amd64-titanium.bin.sig`) and full OTA payloads (`titaniumos-<ver>-full.bin.sig`)
+  - `vboot/{root_key,recovery_key,kernel_data_key}` — **RSA-8192** (`root_key`, `recovery_key`) and **RSA-4096** (`kernel_data_key`) with **SHA-512** (`futility create --hash_alg 3`)
+- **Keys at Rest (`scripts/encrypt-keys.sh`)**:
+  - Private PKCS#8 keys (`uefi/`, `vboot/`, `offutt/update-payload-key.pem`, and OpenSSL-compatible `offutt-ed25519.key`) are encrypted at rest inside `/dev/shm` tmpfs using **PKCS#8 `scrypt` + AES-256** (`openssl pkcs8 -topk8 -scrypt`), and OpenSSH `release/id_ecdsa` uses OpenSSH new format + `bcrypt` (`ssh-keygen -p -o -a 100`). Raw FIPS 204 `offutt-mldsa87.key` (and `offutt-ctl`-generated RFC 5958 v2 `offutt-ed25519.key`) must live on encrypted offline storage (such as LUKS2).
+  - `build-image.sh` keeps `update-payload-key.pem` on the host during signing and never stages it inside `cros_sdk` or `.cache/`.
 - **Domain Separation & Dual Verification**:
   - `SignedCatalogEnvelope` computes both `signature_ed25519` (`key_id`) and context-bound `signature_ml_dsa_87` (`offutt-catalog-v2`, `pqc_key_id`). Both must verify before `offutt-server` serves Omaha v3 responses or reloads on `SIGHUP`.
-  - Every `PayloadArtifact` ships streaming **SHA-256 + SHA-512** digests and dual `payload_signature_ed25519` + `payload_signature_ml_dsa_87` (`offutt-payload-pqc-v1` context), exposed on `/api/v1/catalog.json`, `/api/v1/channels/{channel}/latest`, and Omaha `<action OffuttSha512="..." OffuttSignatureEd25519="..." OffuttSignatureMlDsa87="..."/>`.
-  - Device sysroot configuration (`/etc/update_engine.conf` + `0002-update-engine-offutt-pinning.patch`) pins `/usr/share/update_engine/offutt-mldsa87.pub` inside the `dm-verity` root filesystem with `REQUIRE_PQC_HYBRID_SIG=true`.
+  - Every `PayloadArtifact` ships streaming **SHA-256 + SHA-512** digests and dual `payload_signature_ed25519` + `payload_signature_ml_dsa_87` (`offutt-payload-pqc-v1` context), exposed on `/api/v1/catalog.json`, `/api/v1/channels/{channel}/latest`, and Omaha `<action OffuttSha512="..." OffuttSignatureEd25519="..." OffuttSignatureMlDsa87="..."/>`. Full factory/disk images also emit a detached `<image>.offutt.sig.json` (`ML-DSA-87 + Ed25519 + RSA-4096 + SHA-512`) alongside `<image>.sig` (`ecdsa-sha2-nistp521`).
+  - Device sysroot configuration (`/etc/titaniumos/update_engine.conf` + `0002-update-engine-offutt-pinning.patch`) pins `/usr/share/update_engine/offutt-mldsa87.pub` inside the `dm-verity` root filesystem with `REQUIRE_PQC_HYBRID_SIG=true`.
+- **Kernel Module Signing**: Linux 6.6 builds enforce `CONFIG_MODULE_SIG_FORCE=y` + `CONFIG_MODULE_SIG_ALL=y` with ephemeral **RSA-4096 + SHA-512** (`CONFIG_MODULE_SIG_SHA512=y`).
 
 ### B. Chromium TLS 1.3 & ECH (`titaniumos-browser-policy`)
 
@@ -37,6 +43,6 @@ TitaniumOS (`amd64-titanium`) and **Offutt** (`offutt.ca`) combine **hybrid post
 
 ## 3. Hardware & Platform Boundaries (Honest Caveats)
 
-- **UEFI Secure Boot (`PK`/`KEK`/`db`) & ChromiumOS `vboot`**: Commodity x86_64 UEFI firmware verifies RSA Authenticode (`db`) and `vboot` checks RSA-4096 firmware/kernel keyblocks because standard UEFI ROMs on `amd64-generic` do not yet ship ML-DSA or LMS/XMSS verification in firmware. TitaniumOS relies on `RSA-4096` + TPM 2.0 measured boot + `dm-verity` until upstream UEFI/coreboot firmware standardizes PQC boot verification.
+- **UEFI Secure Boot (`PK`/`KEK`/`db`)**: Commodity x86_64 UEFI firmware verifies RSA Authenticode (`db`) because standard UEFI ROMs do not yet ship ML-DSA or LMS/XMSS verification in firmware. TitaniumOS enforces `RSA-4096` for UEFI `PK`/`KEK`/`db` + TPM 2.0 measured boot + `dm-verity`, while upgrading `vboot` root/recovery keys to `RSA-8192 + SHA-512` and OTA/release artifacts to `ML-DSA-87 + Ed25519 + ECDSA P-521 + RSA-4096`.
 - **Key Generation Requirement**: OpenSSL `< 3.5` lacks native `ML-DSA-87` keygen. Air-gapped release operators generate `offutt-mldsa87.{key,pub}` via `scripts/generate-keys.sh --offutt-ctl /path/to/offutt-ctl` (which uses pure-Rust `fips204`) or OpenSSL `>= 3.5`.
-- **Verification**: Run `python3 scripts/verify-repo.py` (CI-enforced) and verify offline release bundles with `offutt-ctl verify-catalog --mldsa87-pubkey ...` and `offutt-ctl verify-payload --mldsa87-sig ... --expected-sha512 ...`.
+- **Verification**: Run `python3 scripts/verify-repo.py` (CI-enforced), verify release images offline with `ssh-keygen -Y verify -f allowed_signers -I release@titaniumos.org -n titaniumos-images -s <artifact>.sig < <artifact>`, and verify Offutt bundles with `offutt-ctl verify-catalog --mldsa87-pubkey ...` and `offutt-ctl verify-payload --mldsa87-sig ... --expected-sha512 ...`.

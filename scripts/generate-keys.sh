@@ -1,22 +1,26 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Andrew D. Paolucci
-# Generates TitaniumOS UEFI Secure Boot (PK/KEK/db), ChromiumOS vboot, and Offutt signing keys.
+# Generates TitaniumOS UEFI Secure Boot (PK/KEK/db), ChromiumOS vboot,
+# OpenSSH ECDSA P-521 release signing, and Offutt hybrid PQC signing keys.
 
 set -euo pipefail
 umask 077
 
 OUT_DIR="./titaniumos-keys"
 RSA_BITS="4096"
+VBOOT_ROOT_BITS="8192"
+RELEASE_IDENTITY="release@titaniumos.org"
 OFFUTT_CTL="${OFFUTT_CTL:-}"
 
 usage() {
   cat <<'EOF'
-Usage: generate-keys.sh [--out-dir <dir>] [--bits <2048|4096>] [--offutt-ctl <path>]
+Usage: generate-keys.sh [--out-dir <dir>] [--bits <4096>] [--vboot-root-bits <4096|8192>] [--release-identity <email>] [--offutt-ctl <path>]
 
 Generates air-gapped key hierarchy for TitaniumOS (amd64-titanium):
-  <out-dir>/uefi/    PK, KEK, db RSA private keys, X.509 PEMs, and DER certificates
-  <out-dir>/vboot/   root_key, recovery_key, kernel_data_key PEMs (plus .vbprivk/.vbpubk if futility exists)
-  <out-dir>/offutt/  offutt-ed25519.key/.pub, offutt-mldsa87.key/.pub, and update-payload-key.pem/.pub.pem
+  <out-dir>/uefi/     PK, KEK, db RSA-4096 private keys, X.509 PEMs, and DER certificates
+  <out-dir>/vboot/    root_key & recovery_key (RSA-8192 default) + kernel_data_key (RSA-4096) PEMs (SHA-512 in futility)
+  <out-dir>/release/  OpenSSH ECDSA P-521 id_ecdsa(.pub) + allowed_signers for factory/disk images & release artifacts
+  <out-dir>/offutt/   offutt-ed25519.key/.pub, offutt-mldsa87.key/.pub, and update-payload-key.pem/.pub.pem
 EOF
 }
 
@@ -28,6 +32,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --bits)
       RSA_BITS="${2:?missing value for --bits}"
+      shift 2
+      ;;
+    --vboot-root-bits)
+      VBOOT_ROOT_BITS="${2:?missing value for --vboot-root-bits}"
+      shift 2
+      ;;
+    --release-identity)
+      RELEASE_IDENTITY="${2:?missing value for --release-identity}"
       shift 2
       ;;
     --offutt-ctl)
@@ -46,8 +58,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${RSA_BITS}" != "2048" && "${RSA_BITS}" != "4096" ]]; then
-  echo "Error: --bits must be 2048 or 4096 (got '${RSA_BITS}')" >&2
+if [[ "${RSA_BITS}" != "4096" ]]; then
+  echo "Error: --bits must be 4096 (RSA-2048 is prohibited; got '${RSA_BITS}')" >&2
+  exit 2
+fi
+
+if [[ "${VBOOT_ROOT_BITS}" != "4096" && "${VBOOT_ROOT_BITS}" != "8192" ]]; then
+  echo "Error: --vboot-root-bits must be 4096 or 8192 (got '${VBOOT_ROOT_BITS}')" >&2
+  exit 2
+fi
+
+if [[ -z "${RELEASE_IDENTITY}" ]]; then
+  echo "Error: --release-identity must be non-empty" >&2
   exit 2
 fi
 
@@ -56,8 +78,13 @@ if ! command -v openssl >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "${OUT_DIR}/uefi" "${OUT_DIR}/vboot" "${OUT_DIR}/offutt"
-chmod 700 "${OUT_DIR}" "${OUT_DIR}/uefi" "${OUT_DIR}/vboot" "${OUT_DIR}/offutt"
+if ! command -v ssh-keygen >/dev/null 2>&1; then
+  echo "Error: ssh-keygen (OpenSSH) is required for ECDSA P-521 release signing" >&2
+  exit 1
+fi
+
+mkdir -p "${OUT_DIR}/uefi" "${OUT_DIR}/vboot" "${OUT_DIR}/release" "${OUT_DIR}/offutt"
+chmod 700 "${OUT_DIR}" "${OUT_DIR}/uefi" "${OUT_DIR}/vboot" "${OUT_DIR}/release" "${OUT_DIR}/offutt"
 
 gen_uefi_cert() {
   local name="$1"
@@ -88,15 +115,25 @@ gen_uefi_cert "db" "TitaniumOS Image Signature Database (db)"
 for vname in root_key recovery_key kernel_data_key; do
   priv="${OUT_DIR}/vboot/${vname}.pem"
   pub="${OUT_DIR}/vboot/${vname}.pub.pem"
-  openssl genpkey -algorithm RSA -pkeyopt "rsa_keygen_bits:${RSA_BITS}" -out "${priv}" >/dev/null 2>&1
+  vbits="${RSA_BITS}"
+  if [[ "${vname}" == "root_key" || "${vname}" == "recovery_key" ]]; then
+    vbits="${VBOOT_ROOT_BITS}"
+  fi
+  openssl genpkey -algorithm RSA -pkeyopt "rsa_keygen_bits:${vbits}" -out "${priv}" >/dev/null 2>&1
   openssl pkey -in "${priv}" -pubout -out "${pub}" >/dev/null 2>&1
   chmod 0600 "${priv}"
   chmod 0644 "${pub}"
 
   if command -v futility >/dev/null 2>&1; then
-    futility create --desc="TitaniumOS ${vname}" "${priv}" "${OUT_DIR}/vboot/${vname}" >/dev/null 2>&1 || true
+    futility create --hash_alg 3 --desc="TitaniumOS ${vname}" "${priv}" "${OUT_DIR}/vboot/${vname}" >/dev/null 2>&1 || true
   fi
 done
+
+rm -f "${OUT_DIR}/release/id_ecdsa" "${OUT_DIR}/release/id_ecdsa.pub"
+ssh-keygen -q -t ecdsa -b 521 -N "" -C "${RELEASE_IDENTITY}" -f "${OUT_DIR}/release/id_ecdsa"
+printf '%s %s\n' "${RELEASE_IDENTITY}" "$(cat "${OUT_DIR}/release/id_ecdsa.pub")" > "${OUT_DIR}/release/allowed_signers"
+chmod 0600 "${OUT_DIR}/release/id_ecdsa"
+chmod 0644 "${OUT_DIR}/release/id_ecdsa.pub" "${OUT_DIR}/release/allowed_signers"
 
 if [[ -z "${OFFUTT_CTL}" ]] && command -v offutt-ctl >/dev/null 2>&1; then
   OFFUTT_CTL="offutt-ctl"
@@ -126,12 +163,13 @@ if [[ -f "${OUT_DIR}/offutt/offutt-mldsa87.pub" ]]; then
   chmod 0644 "${OUT_DIR}/offutt/offutt-mldsa87.pub"
 fi
 
-echo "Generated TitaniumOS key hierarchy (RSA-${RSA_BITS} + Ed25519 + ML-DSA-87) in: ${OUT_DIR}"
-echo "  UEFI Secure Boot : ${OUT_DIR}/uefi/{PK,KEK,db}.{key,crt,der}"
-echo "  vboot keys       : ${OUT_DIR}/vboot/{root_key,recovery_key,kernel_data_key}.pem"
+echo "Generated TitaniumOS key hierarchy in: ${OUT_DIR}"
+echo "  UEFI Secure Boot : ${OUT_DIR}/uefi/{PK,KEK,db}.{key,crt,der} (RSA-${RSA_BITS})"
+echo "  vboot keys       : ${OUT_DIR}/vboot/{root_key,recovery_key}.pem (RSA-${VBOOT_ROOT_BITS}, SHA-512), kernel_data_key.pem (RSA-${RSA_BITS}, SHA-512)"
+echo "  Release SSH key  : ${OUT_DIR}/release/{id_ecdsa,id_ecdsa.pub,allowed_signers} (ECDSA P-521)"
 if [[ -f "${OUT_DIR}/offutt/offutt-mldsa87.key" ]]; then
-  echo "  Offutt keys      : ${OUT_DIR}/offutt/{offutt-ed25519.key,offutt-mldsa87.key,update-payload-key.pem}"
+  echo "  Offutt keys      : ${OUT_DIR}/offutt/{offutt-ed25519.key,offutt-mldsa87.key,update-payload-key.pem} (Ed25519 + ML-DSA-87 + RSA-${RSA_BITS})"
 else
   echo "  Offutt keys      : ${OUT_DIR}/offutt/{offutt-ed25519.key,update-payload-key.pem} (ML-DSA-87 skipped; re-run with --offutt-ctl)"
 fi
-echo "Keep private keys (*.key, *.pem) offline; deploy only public keys/certificates."
+echo "Keep private keys (*.key, *.pem, id_ecdsa) offline; run scripts/encrypt-keys.sh to protect keys at rest."
