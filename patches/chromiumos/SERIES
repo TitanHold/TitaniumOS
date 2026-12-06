@@ -6,3 +6,5 @@ src/platform2 0002-update-engine-offutt-pinning.patch
 src/platform2 0003-disable-telemetry-metrics-rlz.patch
 src/third_party/chromium/src 0004-chromium-vanadium-hardening.patch
 src/platform2 0005-degoogle-captive-portal-and-time.patch
+src/platform/minigbm 0006-minigbm-hyperv-simpledrm.patch
+src/third_party/mesa-reven 0007-mesa-reven-dmabuf-mmap.patch

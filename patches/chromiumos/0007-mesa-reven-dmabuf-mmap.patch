@@ -1,0 +1,105 @@
+From 5cf3305b482f4e6b1e6aec7fc7f1837871373817 Mon Sep 17 00:00:00 2001
+From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
+Date: Sun, 6 Dec 2026 14:38:16 -0500
+Subject: [PATCH] kms_dri: fall back to dmabuf fd mmap on Linux 6.6 PRIME
+ buffers
+
+On Linux 6.6+, drm_gem_dumb_map_offset() returns -EINVAL for PRIME-imported
+objects (obj->import_attach != NULL). Duplicate the incoming PRIME fd on
+import and fall back to mmap() on the dmabuf fd when DRM_IOCTL_MODE_MAP_DUMB
+fails.
+
+Applies to: src/third_party/mesa-reven
+
+Change-Id: I3438ae9321d5bef6439c1a3c8e98a4d8901972b8
+---
+ .../winsys/sw/kms-dri/kms_dri_sw_winsys.c     | 34 +++++++++++++++----
+ 1 file changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c b/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c
+index 206ec90..90473e7 100644
+--- a/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c
++++ b/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c
+@@ -81,6 +81,7 @@ struct kms_sw_displaytarget
+    unsigned size;
+ 
+    uint32_t handle;
++   int dmabuf_fd;
+    void *mapped;
+    void *ro_mapped;
+ 
+@@ -181,6 +182,7 @@ kms_sw_displaytarget_create(struct sw_winsys *ws,
+ 
+    list_inithead(&kms_sw_dt->planes);
+    kms_sw_dt->ref_count = 1;
++   kms_sw_dt->dmabuf_fd = -1;
+    kms_sw_dt->mapped = MAP_FAILED;
+    kms_sw_dt->ro_mapped = MAP_FAILED;
+ 
+@@ -242,6 +244,11 @@ kms_sw_displaytarget_destroy(struct sw_winsys *ws,
+    destroy_req.handle = kms_sw_dt->handle;
+    drmIoctl(kms_sw->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy_req);
+ 
++   if (kms_sw_dt->dmabuf_fd >= 0) {
++      close(kms_sw_dt->dmabuf_fd);
++      kms_sw_dt->dmabuf_fd = -1;
++   }
++
+    list_del(&kms_sw_dt->link);
+ 
+    mtx_destroy(&kms_sw_dt->map_lock);
+@@ -267,17 +274,22 @@ kms_sw_displaytarget_map(struct sw_winsys *ws,
+    int prot, ret;
+ 
+    mtx_lock(&kms_sw_dt->map_lock);
+-   memset(&map_req, 0, sizeof map_req);
+-   map_req.handle = kms_sw_dt->handle;
+-   ret = drmIoctl(kms_sw->fd, DRM_IOCTL_MODE_MAP_DUMB, &map_req);
+-   if (ret)
+-      goto fail_locked;
+ 
+    prot = (flags == PIPE_MAP_READ) ? PROT_READ : (PROT_READ | PROT_WRITE);
+    void **ptr = (flags == PIPE_MAP_READ) ? &kms_sw_dt->ro_mapped : &kms_sw_dt->mapped;
+    if (*ptr == MAP_FAILED) {
+-      void *tmp = mmap(NULL, kms_sw_dt->size, prot, MAP_SHARED,
+-                       kms_sw->fd, map_req.offset);
++      void *tmp = MAP_FAILED;
++
++      memset(&map_req, 0, sizeof map_req);
++      map_req.handle = kms_sw_dt->handle;
++      ret = drmIoctl(kms_sw->fd, DRM_IOCTL_MODE_MAP_DUMB, &map_req);
++      if (!ret) {
++         tmp = mmap(NULL, kms_sw_dt->size, prot, MAP_SHARED,
++                    kms_sw->fd, map_req.offset);
++      } else if (kms_sw_dt->dmabuf_fd >= 0) {
++         tmp = mmap(NULL, kms_sw_dt->size, prot, MAP_SHARED,
++                    kms_sw_dt->dmabuf_fd, 0);
++      }
+       if (tmp == MAP_FAILED)
+          goto fail_locked;
+       *ptr = tmp;
+@@ -350,6 +362,12 @@ kms_sw_displaytarget_add_from_prime(struct kms_sw_winsys *kms_sw, int fd,
+       FREE(kms_sw_dt);
+       return NULL;
+    }
++   kms_sw_dt->dmabuf_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
++   if (kms_sw_dt->dmabuf_fd < 0) {
++      FREE(kms_sw_dt);
++      return NULL;
++   }
++   mtx_init(&kms_sw_dt->map_lock, mtx_plain);
+    kms_sw_dt->mapped = MAP_FAILED;
+    kms_sw_dt->ro_mapped = MAP_FAILED;
+    kms_sw_dt->size = lseek_ret;
+@@ -359,6 +377,8 @@ kms_sw_displaytarget_add_from_prime(struct kms_sw_winsys *kms_sw, int fd,
+    lseek(fd, 0, SEEK_SET);
+    plane = get_plane(kms_sw_dt, format, width, height, stride, offset);
+    if (!plane) {
++      close(kms_sw_dt->dmabuf_fd);
++      mtx_destroy(&kms_sw_dt->map_lock);
+       FREE(kms_sw_dt);
+       return NULL;
+    }
+-- 
+2.43.0
+

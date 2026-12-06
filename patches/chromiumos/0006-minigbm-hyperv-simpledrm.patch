@@ -1,0 +1,57 @@
+From cd21c6d688c67d2f7730893612212171360e1566 Mon Sep 17 00:00:00 2001
+From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
+Date: Sun, 6 Dec 2026 13:01:54 -0500
+Subject: [PATCH] minigbm: register hyperv_drm and simpledrm dumb backends
+
+Enables Chromium Ozone/GBM device creation on Hyper-V synthetic DRM (hyperv_drm) and UEFI SimpleDRM (simpledrm) scanout devices alongside vgem.
+
+Change-Id: I032c21dc183bd2de2dda4ac3aeebd5fe05eaca24
+Applies to: src/platform/minigbm
+---
+diff --git a/drv.c b/drv.c
+index 4f5f74a..88fbc39 100644
+--- a/drv.c
++++ b/drv.c
+@@ -50,6 +50,7 @@ extern const struct backend backend_vc4;
+ 
+ // Dumb / generic drivers
+ extern const struct backend backend_evdi;
++extern const struct backend backend_hyperv_drm;
+ extern const struct backend backend_marvell;
+ extern const struct backend backend_mediatek;
+ extern const struct backend backend_meson;
+@@ -57,6 +58,7 @@ extern const struct backend backend_nouveau;
+ extern const struct backend backend_komeda;
+ extern const struct backend backend_radeon;
+ extern const struct backend backend_rockchip;
++extern const struct backend backend_simpledrm;
+ extern const struct backend backend_sun4i_drm;
+ extern const struct backend backend_synaptics;
+ extern const struct backend backend_virtgpu;
+@@ -81,10 +83,11 @@ static const struct backend *drv_backend_list[] = {
+ #ifdef DRV_XE
+ 	&backend_xe,
+ #endif
+-	&backend_evdi,	    &backend_komeda,	&backend_marvell, &backend_mediatek,
++	&backend_evdi,	    &backend_hyperv_drm, &backend_komeda,  &backend_marvell,
++	&backend_mediatek,
+ 	&backend_meson,	    &backend_nouveau,	&backend_radeon,  &backend_rockchip,
+ 	&backend_sun4i_drm, &backend_synaptics, &backend_udl,	  &backend_virtgpu,
+-	&backend_vkms,	    &backend_mock
++	&backend_simpledrm, &backend_vkms,	&backend_mock
+ };
+ 
+ void drv_preload(bool load)
+diff --git a/dumb_driver.c b/dumb_driver.c
+index 98c9ba7..e579bea 100644
+--- a/dumb_driver.c
++++ b/dumb_driver.c
+@@ -74,6 +74,8 @@ INIT_DUMB_DRIVER(radeon)
+ INIT_DUMB_DRIVER_WITH_NAME(sun4i_drm, "sun4i-drm")
+ INIT_DUMB_DRIVER(synaptics)
+ INIT_DUMB_DRIVER(udl)
++INIT_DUMB_DRIVER(hyperv_drm)
++INIT_DUMB_DRIVER(simpledrm)
+ INIT_DUMB_DRIVER(vkms)
+ 
+ #ifndef DRV_ROCKCHIP

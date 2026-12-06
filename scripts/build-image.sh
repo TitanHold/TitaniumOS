@@ -16,6 +16,7 @@ JOBS=""
 WITH_DEBUG="false"
 REUSE_EXISTING_IMAGE="false"
 RELEASE_IDENTITY="release@titaniumos.org"
+ENABLE_HYPERV="false"
 
 usage() {
   cat <<'EOF'
@@ -33,6 +34,7 @@ Options:
   --withdebug               Build with debug binpkgs enabled (default: --no-withdebug)
   --reuse-existing-image    Skip [4/6] and sign existing chromiumos_base_image.bin
   --release-identity <mail> OpenSSH allowed_signers principal (default: release@titaniumos.org)
+  --hyperv                  Enable Hyper-V guest drivers + SimpleDRM/serial console for VM testing
 EOF
 }
 
@@ -49,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --withdebug) WITH_DEBUG="true"; shift ;;
     --reuse-existing-image) REUSE_EXISTING_IMAGE="true"; shift ;;
     --release-identity) RELEASE_IDENTITY="${2:?}"; shift 2 ;;
+    --hyperv) ENABLE_HYPERV="true"; shift ;;
     -h|--help) usage; exit 0 ;;
     *)
       if [[ "$1" == *"noenable_rootfs_verification"* || "$1" == *"no-enable-rootfs-verification"* ]]; then
@@ -139,9 +142,25 @@ install -m 0644 "${KEYS_DIR}/offutt/offutt-mldsa87.pub" \
   "${OFFUTT_STAGE_DIR}/offutt-mldsa87.pub"
 
 KCONFIG_SRC="${REPO_ROOT}/kernel/configs/titaniumos-amd64-hardening.config"
+KCONFIG_HYPERV_SRC="${REPO_ROOT}/kernel/configs/titaniumos-hyperv.config"
 KCONFIG_STAGE="${CROS_ROOT}/.cache/titaniumos-kernel-hardening.config"
 if [[ -f "${KCONFIG_SRC}" ]]; then
   install -m 0644 "${KCONFIG_SRC}" "${KCONFIG_STAGE}"
+  if [[ "${ENABLE_HYPERV}" == "true" && -f "${KCONFIG_HYPERV_SRC}" ]]; then
+    printf '\n' >> "${KCONFIG_STAGE}"
+    cat "${KCONFIG_HYPERV_SRC}" >> "${KCONFIG_STAGE}"
+  fi
+fi
+
+KPATCH_SRC_DIR="${REPO_ROOT}/kernel/patches"
+KPATCH_STAGE_DIR="${CROS_ROOT}/.cache/titaniumos-kernel-patches"
+rm -rf "${KPATCH_STAGE_DIR}"
+if [[ -d "${KPATCH_SRC_DIR}" ]]; then
+  mkdir -p "${KPATCH_STAGE_DIR}"
+  for kp in "${KPATCH_SRC_DIR}"/*.patch; do
+    [[ -f "${kp}" ]] || continue
+    install -m 0644 "${kp}" "${KPATCH_STAGE_DIR}/$(basename "${kp}")"
+  done
 fi
 
 GN_ARGS_FILE="${REPO_ROOT}/gn/chromium-titanium.args"
@@ -154,8 +173,13 @@ fi
 CMDLINE_FILE="${REPO_ROOT}/kernel/cmdline-hardening.txt"
 HARDENED_BOOT_ARGS=""
 if [[ -f "${CMDLINE_FILE}" ]]; then
-  HARDENED_BOOT_ARGS="$(sed -e 's/#.*//' "${CMDLINE_FILE}" | awk 'NF {printf "%s ", $0}')"
-  HARDENED_BOOT_ARGS="${HARDENED_BOOT_ARGS% }"
+  if [[ "${ENABLE_HYPERV}" == "true" ]]; then
+    HARDENED_BOOT_ARGS="$(sed -e 's/#.*//' "${CMDLINE_FILE}" | awk 'NF && $0 != "iommu=force" {printf "%s ", $0}')"
+    HARDENED_BOOT_ARGS="${HARDENED_BOOT_ARGS}console=ttyS0,115200n8"
+  else
+    HARDENED_BOOT_ARGS="$(sed -e 's/#.*//' "${CMDLINE_FILE}" | awk 'NF {printf "%s ", $0}')"
+    HARDENED_BOOT_ARGS="${HARDENED_BOOT_ARGS% }"
+  fi
 fi
 
 if [[ "${REUSE_EXISTING_IMAGE}" == "true" ]]; then
@@ -182,6 +206,14 @@ else
       chromeos-base/shill \
       chromeos-base/cros-disks
 
+    if [[ -d "${CROS_ROOT}/src/third_party/mesa-reven" ]]; then
+      cros_sdk -- "cros-workon-${BOARD}" start media-libs/mesa-reven
+    fi
+
+    # Keep media-libs/minigbm out of cros-workon during cros build-packages so Portage
+    # reuses cached chromeos-chrome binpkgs instead of rebuilding Chromium from source.
+    cros_sdk -- "cros-workon-${BOARD}" stop media-libs/minigbm >/dev/null 2>&1 || true
+
     # Wire Offutt public key staging dir and Chromium GN hardening args via Portage
     # /build/${BOARD}/etc/portage/package.env/ + env/ without mutating tracked repo files.
     cros_sdk -- sudo mkdir -p \
@@ -203,7 +235,7 @@ else
     printf '%s\n' "${package_env_content}" | \
       cros_sdk -- sudo tee "/build/${BOARD}/etc/portage/package.env/titaniumos.conf" >/dev/null
 
-    if [[ -f "${KCONFIG_STAGE}" ]]; then
+    if [[ -f "${KCONFIG_STAGE}" || -d "${KPATCH_STAGE_DIR}" ]]; then
       cros_sdk -- sudo python3 - "${BOARD}" <<'PY'
 import pathlib, re, sys
 board = sys.argv[1]
@@ -212,6 +244,20 @@ text = p.read_text(encoding="utf-8") if p.exists() else ""
 text = re.sub(r"\n?# TITANIUMOS_KERNEL_HARDENING_HOOK_BEGIN\b.*?# TITANIUMOS_KERNEL_HARDENING_HOOK_END\n?", "\n", text, flags=re.S)
 text = re.sub(r"\n?# TITANIUMOS_KERNEL_HARDENING_HOOK\b.*?\n\}\n?", "\n", text, flags=re.S)
 hook = """# TITANIUMOS_KERNEL_HARDENING_HOOK_BEGIN
+post_src_prepare() {
+  if [[ "${CATEGORY:-}" == "sys-kernel" && "${PN:-}" == chromeos-kernel-* ]]; then
+    local pdir="/mnt/host/source/.cache/titaniumos-kernel-patches"
+    if [[ -d "${pdir}" ]]; then
+      local p
+      for p in "${pdir}"/*.patch; do
+        [[ -f "${p}" ]] || continue
+        einfo "Applying TitaniumOS kernel patch: ${p}"
+        patch -d "${S}" -p1 -N --batch < "${p}" || die "Failed to apply kernel patch ${p}"
+      done
+    fi
+  fi
+}
+
 post_src_configure() {
   if [[ "${CATEGORY:-}" == "sys-kernel" && "${PN:-}" == chromeos-kernel-* ]]; then
     local frag="/mnt/host/source/.cache/titaniumos-kernel-hardening.config"
@@ -256,12 +302,47 @@ PY
     cros_sdk -- env "${build_pkg_env[@]}" \
       cros build-packages "${build_pkg_args[@]}"
 
+    if [[ -d "${CROS_ROOT}/src/platform/minigbm" ]]; then
+      cros_sdk -- "cros-workon-${BOARD}" start media-libs/minigbm
+      MINIGBM_HASH="$(sha256sum "${CROS_ROOT}/src/platform/minigbm/drv.c" "${CROS_ROOT}/src/platform/minigbm/dumb_driver.c" | sha256sum | awk '{print $1}')"
+      MINIGBM_STAMP="/build/${BOARD}/etc/portage/.titaniumos-minigbm.sha256"
+      PREV_MINIGBM_HASH="$(cros_sdk -- bash -c "cat '${MINIGBM_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
+      HAS_MINIGBM_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/media-libs/minigbm-9999.tbz2' && echo yes || echo no" | tr -d '[:space:]')"
+      if [[ "${MINIGBM_HASH}" != "${PREV_MINIGBM_HASH}" || "${HAS_MINIGBM_9999}" != "yes" ]]; then
+        echo "Building patched media-libs/minigbm-9999 standalone (--nodeps)..."
+        cros_sdk -- env "${build_pkg_env[@]}" \
+          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps media-libs/minigbm
+        printf '%s\n' "${MINIGBM_HASH}" | cros_sdk -- sudo tee "${MINIGBM_STAMP}" >/dev/null
+      fi
+    fi
+
+    if [[ -f "${KCONFIG_STAGE}" ]]; then
+      khash_inputs=("${KCONFIG_STAGE}")
+      if [[ -d "${KPATCH_STAGE_DIR}" ]]; then
+        for kp in "${KPATCH_STAGE_DIR}"/*.patch; do
+          [[ -f "${kp}" ]] && khash_inputs+=("${kp}")
+        done
+      fi
+      KCONFIG_HASH="$(sha256sum "${khash_inputs[@]}" | sha256sum | awk '{print $1}')"
+      STAMP_FILE="/build/${BOARD}/etc/portage/.titaniumos-kconfig.sha256"
+      PREV_KCONFIG_HASH="$(cros_sdk -- bash -c "cat '${STAMP_FILE}' 2>/dev/null || true" | tr -d '[:space:]')"
+      if [[ "${KCONFIG_HASH}" != "${PREV_KCONFIG_HASH}" ]]; then
+        echo "Kernel config/patch hash changed; rebuilding sys-kernel/chromeos-kernel-6_6..."
+        cros_sdk -- env "${build_pkg_env[@]}" \
+          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot sys-kernel/chromeos-kernel-6_6
+        printf '%s\n' "${KCONFIG_HASH}" | cros_sdk -- sudo tee "${STAMP_FILE}" >/dev/null
+      fi
+    fi
+
     build_image_args=(
       --board="${BOARD}"
       --enable-rootfs-verification
       --version="${VERSION}"
       --replace
     )
+    if [[ "${ENABLE_HYPERV}" == "true" ]]; then
+      build_image_args+=(--enable-serial="tty0")
+    fi
     if [[ -n "${HARDENED_BOOT_ARGS}" ]]; then
       build_image_args+=(--boot-args="noinitrd ${HARDENED_BOOT_ARGS}")
     fi

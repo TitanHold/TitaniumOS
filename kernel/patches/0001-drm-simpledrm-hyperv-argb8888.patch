@@ -1,0 +1,52 @@
+From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
+Subject: [PATCH] drm: allow ARGB8888 scanout on simpledrm and hyperv_drm
+
+Chromium's Viz SkiaOutputDeviceBufferQueue on ChromeOS requires ARGB8888 (AR24)
+primary-plane scanout support. Allow ARGB8888 framebuffers in simpledrm and
+hyperv_drm alongside XRGB8888 and blit ARGB8888 -> XRGB8888 without extra
+conversion overhead in drm_fb_blit().
+
+---
+--- a/drivers/gpu/drm/drm_format_helper.c	2026-12-06 16:36:53.700583691 -0500
++++ b/drivers/gpu/drm/drm_format_helper.c	2026-12-06 16:36:53.818774404 -0500
+@@ -900,6 +900,9 @@
+ {
+ 	uint32_t fb_format = fb->format->format;
+ 
++	if (fb_format == DRM_FORMAT_ARGB8888 && dst_format != DRM_FORMAT_ARGB8888)
++		fb_format = DRM_FORMAT_XRGB8888;
++
+ 	if (fb_format == dst_format) {
+ 		drm_fb_memcpy(dst, dst_pitch, src, fb, clip);
+ 		return 0;
+--- a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c	2026-12-06 16:36:53.792583689 -0500
++++ b/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c	2026-12-06 16:36:53.819053633 -0500
+@@ -120,7 +120,8 @@
+ 	struct hyperv_drm_device *hv = to_hv(pipe->crtc.dev);
+ 	struct drm_framebuffer *fb = plane_state->fb;
+ 
+-	if (fb->format->format != DRM_FORMAT_XRGB8888)
++	if (fb->format->format != DRM_FORMAT_XRGB8888 &&
++	    fb->format->format != DRM_FORMAT_ARGB8888)
+ 		return -EINVAL;
+ 
+ 	if (fb->pitches[0] * fb->height > hv->fb_size) {
+@@ -155,6 +156,7 @@
+ 
+ static const uint32_t hyperv_formats[] = {
+ 	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_ARGB8888,
+ };
+ 
+ static const uint64_t hyperv_modifiers[] = {
+--- a/drivers/gpu/drm/tiny/simpledrm.c	2026-12-06 16:36:53.760583691 -0500
++++ b/drivers/gpu/drm/tiny/simpledrm.c	2026-12-06 16:36:53.818930239 -0500
+@@ -792,6 +792,8 @@
+ 
+ 	nformats = drm_fb_build_fourcc_list(dev, &format->format, 1,
+ 					    sdev->formats, ARRAY_SIZE(sdev->formats));
++	if (nformats < ARRAY_SIZE(sdev->formats))
++		sdev->formats[nformats++] = DRM_FORMAT_ARGB8888;
+ 
+ 	primary_plane = &sdev->primary_plane;
+ 	ret = drm_universal_plane_init(dev, primary_plane, 0, &simpledrm_primary_plane_funcs,

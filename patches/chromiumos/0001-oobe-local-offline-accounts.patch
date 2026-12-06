@@ -13,8 +13,8 @@ Applies to: src/platform2
 ---
  cryptohome/userdataauth.cc    | 14 ++++++++++++++
  cryptohome/userdataauth.h     |  4 ++++
- login_manager/chrome_setup.cc |  8 ++++++++
- 3 files changed, 26 insertions(+)
+ login_manager/chrome_setup.cc |  5 +++++
+ 3 files changed, 23 insertions(+)
 
 diff --git a/cryptohome/userdataauth.cc b/cryptohome/userdataauth.cc
 index e6c8196..6a33344 100644
@@ -60,7 +60,7 @@ diff --git a/login_manager/chrome_setup.cc b/login_manager/chrome_setup.cc
 index 4dc797c..959688a 100644
 --- a/login_manager/chrome_setup.cc
 +++ b/login_manager/chrome_setup.cc
-@@ -404,6 +404,14 @@ void AddUiFlags(ChromiumCommandBuilder* builder,
+@@ -404,6 +404,11 @@ void AddUiFlags(ChromiumCommandBuilder* builder,
  
    builder->AddArg("--login-manager");
    builder->AddArg("--login-profile=user");
@@ -69,9 +69,6 @@ index 4dc797c..959688a 100644
 +  builder->AddArg("--disable-gaia-services");
 +  builder->AddArg("--disable-cloud-import");
 +  builder->AddArg("--disable-sync");
-+  if (!builder->UseFlagIsSet("oobe_skip_to_login")) {
-+    builder->AddArg("--oobe-skip-to-login");
-+  }
  
    if (builder->UseFlagIsSet("natural_scroll_default")) {
      builder->AddArg("--enable-natural-scroll-default");

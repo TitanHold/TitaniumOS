@@ -10,15 +10,16 @@ SERIES_FILE="${REPO_ROOT}/patches/chromiumos/SERIES"
 CROS_ROOT="${1:-}"
 DRY_RUN="${DRY_RUN:-false}"
 REQUIRE_CHROMIUM_SRC="${REQUIRE_CHROMIUM_SRC:-false}"
+REQUIRE_MINIGBM_SRC="${REQUIRE_MINIGBM_SRC:-false}"
+REQUIRE_MESA_REVEN_SRC="${REQUIRE_MESA_REVEN_SRC:-false}"
 
 if [[ -z "${CROS_ROOT}" || "${CROS_ROOT}" == "-h" || "${CROS_ROOT}" == "--help" ]]; then
   cat <<'EOF'
-Usage: DRY_RUN=true|false [REQUIRE_CHROMIUM_SRC=true|false] apply-patches.sh <chromiumos-checkout-root>
+Usage: DRY_RUN=true|false [REQUIRE_CHROMIUM_SRC=true|false] [REQUIRE_MINIGBM_SRC=true|false] [REQUIRE_MESA_REVEN_SRC=true|false] apply-patches.sh <chromiumos-checkout-root>
 
 Reads patches/chromiumos/SERIES and applies each patch cleanly with `git apply`.
-When src/third_party/chromium/src is not checked out locally (e.g., CHROME_ORIGIN
-uses prebuilt/SERVER_SOURCE), optional Chromium source patches are skipped with a
-notice unless REQUIRE_CHROMIUM_SRC=true is set.
+When src/third_party/chromium/src, src/platform/minigbm, or src/third_party/mesa-reven is not checked out locally,
+optional patches targeting those trees are skipped with a notice unless REQUIRE_*_SRC=true.
 EOF
   exit 2
 fi
@@ -44,6 +45,16 @@ while IFS= read -r line || [[ -n "${line}" ]]; do
     if [[ "${target_rel}" == "src/third_party/chromium/src" && "${REQUIRE_CHROMIUM_SRC}" != "true" ]]; then
       echo "Notice: optional Chromium source tree absent at ${target_dir}; skipping ${patch_name}."
       echo "        (Pass REQUIRE_CHROMIUM_SRC=true to treat missing Chromium source as fatal.)"
+      continue
+    fi
+    if [[ "${target_rel}" == "src/platform/minigbm" && "${REQUIRE_MINIGBM_SRC}" != "true" ]]; then
+      echo "Notice: optional minigbm source tree absent at ${target_dir}; skipping ${patch_name}."
+      echo "        (Pass REQUIRE_MINIGBM_SRC=true to treat missing minigbm source as fatal.)"
+      continue
+    fi
+    if [[ "${target_rel}" == "src/third_party/mesa-reven" && "${REQUIRE_MESA_REVEN_SRC}" != "true" ]]; then
+      echo "Notice: optional mesa-reven source tree absent at ${target_dir}; skipping ${patch_name}."
+      echo "        (Pass REQUIRE_MESA_REVEN_SRC=true to treat missing mesa-reven source as fatal.)"
       continue
     fi
     echo "Error: target checkout directory missing: ${target_dir}" >&2

@@ -15,3 +15,4 @@ chromeos-base/shill -cellular
 net-firewall/nftables -doc
 sys-kernel/chromeos-kernel-6_6 kcfi lockdown module_sign
 sys-libs/hardened_malloc -light
+media-libs/mesa-reven egl gles2 shared-glapi

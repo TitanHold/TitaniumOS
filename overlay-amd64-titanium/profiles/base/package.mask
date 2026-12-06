@@ -49,3 +49,6 @@ chromeos-base/cups_proxy
 chromeos-base/lorgnette
 media-gfx/sane-backends
 chromeos-base/cros-camera
+
+# Replaced by media-libs/mesa-reven (Mesa 24.0.9) for Linux 6.6 dma-buf mmap compatibility
+media-libs/mesa-llvmpipe
