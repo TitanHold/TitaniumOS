@@ -4,5 +4,5 @@ CHROMEOS_RELEASE_DESCRIPTION=TitaniumOS (amd64-titanium)
 CHROMEOS_RELEASE_NAME=TitaniumOS
 CHROMEOS_RELEASE_TRACK=stable-channel
 CHROMEOS_RELEASE_VERSION=2026.12.05.0
-CHROMEOS_AUSERVER=https://offutt.titaniumos.org/service/update2
+CHROMEOS_AUSERVER=https://offutt.ca/service/update2
 CHROMEOS_DEVSERVER=

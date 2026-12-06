@@ -13,7 +13,7 @@ TitaniumOS (`amd64-titanium`) builds directly on upstream ChromiumOS (`amd64-gen
 4. **Encrypted User State (`cryptohome` + TPM 2.0)**
    User data resides on stateful storage encrypted via `cryptohome` with TPM 2.0 PCR-bound local AuthFactors. No Google Gaia OAuth tokens or cloud escrow keys are created.
 5. **A/B Slot Atomic Updates via Offutt**
-   `update_engine` polls `https://offutt.titaniumos.org/service/update2` (`{717A4105-A3D6-46E2-9E41-717A41050001}`), verifies RSA-4096 metadata signatures and SHA-256 payload digests, writes to the inactive root/kernel slot, and atomically switches boot priority on reboot.
+   `update_engine` polls `https://offutt.ca/service/update2` (`{717A4105-A3D6-46E2-9E41-717A41050001}`), verifies RSA-4096 metadata signatures and SHA-256 payload digests, writes to the inactive root/kernel slot, and atomically switches boot priority on reboot.
 
 ## Userspace Allocator Strategy
 

@@ -13,7 +13,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 REQUIRED_APP_ID = "{717A4105-A3D6-46E2-9E41-717A41050001}"
-REQUIRED_AUSERVER = "https://offutt.titaniumos.org/service/update2"
+REQUIRED_AUSERVER = "https://offutt.ca/service/update2"
 
 
 def fail(msg: str) -> None:

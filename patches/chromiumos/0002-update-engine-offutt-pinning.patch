@@ -2,7 +2,7 @@ From: Andrew D. Paolucci <adpaolucci@titaniumos.org>
 Subject: [PATCH 2/4] update_engine: redirect Omaha endpoint to Offutt with HTTPS + key pinning
 
 Redirects ChromiumOS update_engine from upstream Omaha servers exclusively to
-https://offutt.titaniumos.org/service/update2, disables non-TLS fallback and
+https://offutt.ca/service/update2, disables non-TLS fallback and
 LAN P2P update sharing, and enforces verification against Offutt's RSA-4096
 payload key and Ed25519 signed catalog key in /usr/share/update_engine/.
 
@@ -29,7 +29,7 @@ index 1111111..2222222 100644
  
 -const char kOmahaDefaultProductionURL[] = "https://updates.example.invalid/service/update2";
 +const char kOmahaDefaultProductionURL[] =
-+    "https://offutt.titaniumos.org/service/update2";
++    "https://offutt.ca/service/update2";
 +const char kTitaniumOsDefaultAppId[] =
 +    "{717A4105-A3D6-46E2-9E41-717A41050001}";
  
@@ -42,8 +42,8 @@ index 3333333..4444444 100644
    // TitaniumOS / Offutt hardening:
    // 1. Refuse non-HTTPS update or payload URLs unconditionally.
    // 2. Strip hardware/machine identifiers; send only appid, board, track, version.
-   // 3. Enforce pinned TLS / SPKI validation for offutt.titaniumos.org.
-+  if (!base::StartsWith(url, "https://offutt.titaniumos.org/",
+   // 3. Enforce pinned TLS / SPKI validation for offutt.ca.
++  if (!base::StartsWith(url, "https://offutt.ca/",
 +                        base::CompareCase::SENSITIVE)) {
 +    LOG(ERROR) << "Refusing non-Offutt update endpoint: " << url;
 +    processor_->ActionComplete(this, ErrorCode::kOmahaRequestHTTPResponseError);

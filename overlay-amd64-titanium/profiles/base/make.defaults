@@ -20,5 +20,5 @@ CXXFLAGS="${CXXFLAGS} ${TITANIUMOS_HARDEN_CFLAGS}"
 LDFLAGS="${LDFLAGS} ${TITANIUMOS_HARDEN_LDFLAGS}"
 
 # Disable upstream Google Omaha devserver fallback during image build
-CHROMEOS_AUSERVER="https://offutt.titaniumos.org/service/update2"
+CHROMEOS_AUSERVER="https://offutt.ca/service/update2"
 CHROMEOS_DEVSERVER=""
