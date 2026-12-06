@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  TitaniumOS repo local manifest.
+  Drop into .repo/local_manifests/titaniumos.xml of an upstream ChromiumOS checkout
+  before running `repo sync -j$(nproc)`.
+-->
+<manifest>
+  <remote name="titaniumos"
+          fetch="https://github.com/adpaolucci/" />
+  <remote name="grapheneos"
+          fetch="https://github.com/GrapheneOS/" />
+
+  <project path="src/overlays/overlay-amd64-titanium-repo"
+           name="TitaniumOS"
+           remote="titaniumos"
+           revision="main" />
+
+  <project path="src/third_party/hardened_malloc"
+           name="hardened_malloc"
+           remote="grapheneos"
+           revision="13" />
+</manifest>

@@ -1,0 +1,46 @@
+From: Andrew D. Paolucci <adpaolucci@titaniumos.org>
+Subject: [PATCH 1/4] cryptohome/login_manager: enforce offline local-only accounts without Gaia OAuth
+
+Configures ChromiumOS login_manager and cryptohome UserDataAuth to create
+and authenticate TPM2-backed local password/PIN AuthFactors directly during
+OOBE, bypassing Google Gaia sign-in and disallowing cloud account recovery
+key escrow.
+
+Applies to: src/platform2
+---
+ cryptohome/userdataauth.cc                  | 15 +++++++++++++++
+ login_manager/chrome_setup.cc               | 10 ++++++++++
+ 2 files changed, 25 insertions(+)
+
+diff --git a/cryptohome/userdataauth.cc b/cryptohome/userdataauth.cc
+index 1111111..2222222 100644
+--- a/cryptohome/userdataauth.cc
++++ b/cryptohome/userdataauth.cc
+@@ -120,6 +120,21 @@ void UserDataAuth::Initialize() {
+   // TitaniumOS: bind user home vault exclusively to local TPM2 PCR-sealed
+   // AuthFactors and scrypt passphrase derivation; prohibit remote Gaia escrow.
++  allow_gaia_auth_factors_ = false;
++  require_local_auth_factor_ = true;
+ }
++
++bool UserDataAuth::IsLocalAccountOnlyMode() const {
++  // TitaniumOS enforces local-only offline cryptohome creation across all
++  // non-ephemeral user profiles.
++  return true;
++}
+diff --git a/login_manager/chrome_setup.cc b/login_manager/chrome_setup.cc
+index 3333333..4444444 100644
+--- a/login_manager/chrome_setup.cc
++++ b/login_manager/chrome_setup.cc
+@@ -240,6 +240,16 @@ void PerformChromeSetup(ChromiumCommandBuilder* builder) {
+   // TitaniumOS: route OOBE straight to local offline account provisioning,
+   // stripping Gaia endpoints and online OAuth account sync flows.
++  builder->AddArg("--disable-gaia-services");
++  builder->AddArg("--oobe-skip-to-login");
++  builder->AddArg("--login-profile=user");
++  builder->AddArg("--disable-cloud-import");
++  builder->AddArg("--disable-sync");
++  builder->AddArg("--enable-local-account-creation");
+ }
+-- 
+2.43.0

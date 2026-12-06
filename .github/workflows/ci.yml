@@ -1,0 +1,29 @@
+name: TitaniumOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Repository Policy, Kconfig, and Script Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 scripts/verify-repo.py
+      - name: Smoke-test air-gapped key generation
+        run: |
+          tmp_keys="$(mktemp -d)"
+          bash scripts/generate-keys.sh --out-dir "$tmp_keys" --bits 2048
+          test -f "$tmp_keys/uefi/PK.crt"
+          test -f "$tmp_keys/uefi/KEK.der"
+          test -f "$tmp_keys/uefi/db.key"
+          test -f "$tmp_keys/vboot/root_key.pem"
+          test -f "$tmp_keys/offutt/offutt-ed25519.pub"
+          test -f "$tmp_keys/offutt/update-payload-key.pub.pem"
+          rm -rf "$tmp_keys"

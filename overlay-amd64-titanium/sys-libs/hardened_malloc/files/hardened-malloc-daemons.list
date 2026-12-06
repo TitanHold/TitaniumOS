@@ -1,0 +1,9 @@
+# Daemons configured to preload /usr/lib64/libhardened_malloc.so via Upstart env overrides
+# (Chromium browser processes use PartitionAlloc MiraclePtr directly)
+update_engine
+shill
+cryptohomed
+chapsd
+crosvm
+trunksd
+attestationd

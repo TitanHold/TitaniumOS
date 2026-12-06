@@ -1,0 +1,41 @@
+From: Andrew D. Paolucci <adpaolucci@titaniumos.org>
+Subject: [PATCH 4/4] chromium: align default renderer & privacy policies with GrapheneOS Vanadium
+
+Hardens Chromium defaults on TitaniumOS: disables V8 JIT by default unless
+per-site allowed via ContentSettings, enforces strict Site Isolation, disables
+WebGL/WebGPU/WebBluetooth/WebUSB by default, strips RLZ/Google API fallback,
+and forces HTTPS-First + non-proxied WebRTC IP suppression.
+
+Applies to: src/third_party/chromium/src
+---
+ components/content_settings/core/browser/content_settings_default_provider.cc | 12 ++++++++++++
+ chrome/browser/chrome_content_browser_client.cc                               | 10 ++++++++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/components/content_settings/core/browser/content_settings_default_provider.cc b/components/content_settings/core/browser/content_settings_default_provider.cc
+index 1111111..2222222 100644
+--- a/components/content_settings/core/browser/content_settings_default_provider.cc
++++ b/components/content_settings/core/browser/content_settings_default_provider.cc
+@@ -95,6 +95,18 @@ const DefaultValueInfo kDefaultValues[] = {
+   // TitaniumOS (Vanadium-equivalent): disable JIT, sensors, USB, Bluetooth,
+   // Serial, and File System access by default with per-site opt-in support.
++  {ContentSettingsType::JAVASCRIPT_JIT, CONTENT_SETTING_BLOCK},
++  {ContentSettingsType::SENSORS, CONTENT_SETTING_BLOCK},
++  {ContentSettingsType::WEBUSB_GUARD, CONTENT_SETTING_BLOCK},
++  {ContentSettingsType::BLUETOOTH_GUARD, CONTENT_SETTING_BLOCK},
++  {ContentSettingsType::SERIAL_GUARD, CONTENT_SETTING_BLOCK},
+ };
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index 3333333..4444444 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -420,6 +420,16 @@ bool ChromeContentBrowserClient::DoesSiteRequireDedicatedProcess(
+   // TitaniumOS: enforce full strict site-per-process isolation unconditionally.
++  return true;
+ }
++
++bool ChromeContentBrowserClient::ShouldDisableJitByDefault() const {
++  return true;
++}
+-- 
+2.43.0

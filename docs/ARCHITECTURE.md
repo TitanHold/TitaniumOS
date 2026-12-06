@@ -1,0 +1,20 @@
+# TitaniumOS Architecture
+
+TitaniumOS (`amd64-titanium`) builds directly on upstream ChromiumOS (`amd64-generic`) through a self-contained Portage board overlay, kernel hardening fragment, Chromium GN profile, and minimal upstream patch series.
+
+## Boot & Integrity Chain
+
+1. **UEFI Secure Boot (Owner-Enrolled `PK` / `KEK` / `db`)**
+   Firmware verifies the EFI stub/bootloader signature against the owner-enrolled `db` certificate (`scripts/generate-keys.sh`) before executing kernel code.
+2. **ChromiumOS Verified Boot (`vboot`) & Kernel Lockdown**
+   The Linux 6.6 LTS kernel boots with `lockdown=confidentiality`, `CONFIG_MODULE_SIG_FORCE=y`, `CONFIG_CFI_CLANG=y` (non-permissive), `CONFIG_DM_VERITY=y`, and `CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG=y`.
+3. **Immutable `dm-verity` Root Filesystem (`vroot`)**
+   The entire root filesystem—including `/etc/chromium/policies/managed/titaniumos-hardening.json`, `/etc/sysctl.d/99-titaniumos-kspp.conf`, `/etc/nftables/titaniumos-firewall.nft`, and `/usr/share/update_engine/{update-payload-key.pub.pem,offutt-ed25519.pub}`—is read-only and block-verified on every read via `dm-verity`.
+4. **Encrypted User State (`cryptohome` + TPM 2.0)**
+   User data resides on stateful storage encrypted via `cryptohome` with TPM 2.0 PCR-bound local AuthFactors. No Google Gaia OAuth tokens or cloud escrow keys are created.
+5. **A/B Slot Atomic Updates via Offutt**
+   `update_engine` polls `https://offutt.titaniumos.org/service/update2` (`{717A4105-A3D6-46E2-9E41-717A41050001}`), verifies RSA-4096 metadata signatures and SHA-256 payload digests, writes to the inactive root/kernel slot, and atomically switches boot priority on reboot.
+
+## Userspace Allocator Strategy
+
+Chromium's renderer and browser processes already use **PartitionAlloc** with **BackupRefPtr (MiraclePtr)** enabled at build time (`gn/chromium-titanium.args`). Applying `LD_PRELOAD=libhardened_malloc.so` globally across `/etc/ld.so.preload` would conflict with PartitionAlloc. Instead, TitaniumOS installs GrapheneOS `hardened_malloc` (`CONFIG_SEAL_METADATA=true`) and provides `/usr/bin/with-hardened-malloc` plus a daemon target list (`/etc/titaniumos/hardened-malloc-daemons.list`) for security-sensitive system daemons (`update_engine`, `shill`, `cryptohomed`, `chapsd`, `crosvm`, `trunksd`, `attestationd`).

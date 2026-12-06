@@ -1,0 +1,17 @@
+# TitaniumOS strict crosvm seccomp-bpf policy supplement
+# Blocks io_uring, userfaultfd, bpf, kexec, and ptrace inside crosvm device jails.
+
+io_uring_setup: return EPERM
+io_uring_enter: return EPERM
+io_uring_register: return EPERM
+userfaultfd: return EPERM
+bpf: return EPERM
+kexec_load: return EPERM
+kexec_file_load: return EPERM
+ptrace: return EPERM
+process_vm_readv: return EPERM
+process_vm_writev: return EPERM
+perf_event_open: return EPERM
+keyctl: return EPERM
+add_key: return EPERM
+request_key: return EPERM

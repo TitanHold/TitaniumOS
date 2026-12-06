@@ -1,0 +1,23 @@
+#!/bin/sh
+# Copyright (c) 2026 Andrew D. Paolucci
+# Selective LD_PRELOAD wrapper for GrapheneOS hardened_malloc.
+# Chromium itself retains PartitionAlloc (MiraclePtr/BRP) and is excluded
+# from global /etc/ld.so.preload to avoid allocator interference.
+
+set -eu
+
+HARDENED_LIB="/usr/lib64/libhardened_malloc.so"
+if [ ! -r "${HARDENED_LIB}" ]; then
+    HARDENED_LIB="/usr/lib/libhardened_malloc.so"
+fi
+
+if [ "$#" -lt 1 ]; then
+    echo "Usage: with-hardened-malloc <command> [args...]" >&2
+    exit 64
+fi
+
+if [ -r "${HARDENED_LIB}" ]; then
+    export LD_PRELOAD="${HARDENED_LIB}${LD_PRELOAD:+:${LD_PRELOAD}}"
+fi
+
+exec "$@"

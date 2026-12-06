@@ -1,0 +1,24 @@
+# Copyright (c) 2026 Andrew D. Paolucci
+# Distributed under the terms of the MIT License.
+
+CHROMEOS_KERNEL_SPLITCONFIG="chromiumos-x86_64"
+CHROMEOS_KERNEL_ARCH="x86_64"
+
+BOARD_COMPILER_FLAGS="-march=x86-64-v2"
+BOARD_USE="amd64-titanium"
+
+# TitaniumOS hardening & de-Googling USE flags
+USE="${USE} hardened seccomp tpm2 cfi hardened_malloc offutt_updates crosvm_strict_isolation"
+USE="${USE} -metrics_uploader -rlz -crash_reporting -google_apis -feedback -chromecast -arc"
+
+# Hardened toolchain flags applied across board packages
+TITANIUMOS_HARDEN_CFLAGS="-fstack-protector-strong -D_FORTIFY_SOURCE=3 -fstack-clash-protection -fcf-protection=full"
+TITANIUMOS_HARDEN_LDFLAGS="-Wl,-z,relro,-z,now,-z,noexecstack"
+
+CFLAGS="${CFLAGS} ${TITANIUMOS_HARDEN_CFLAGS}"
+CXXFLAGS="${CXXFLAGS} ${TITANIUMOS_HARDEN_CFLAGS}"
+LDFLAGS="${LDFLAGS} ${TITANIUMOS_HARDEN_LDFLAGS}"
+
+# Disable upstream Google Omaha devserver fallback during image build
+CHROMEOS_AUSERVER="https://offutt.titaniumos.org/service/update2"
+CHROMEOS_DEVSERVER=""

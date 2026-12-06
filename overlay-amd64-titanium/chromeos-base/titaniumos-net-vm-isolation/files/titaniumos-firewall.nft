@@ -1,0 +1,72 @@
+#!/usr/sbin/nft -f
+# TitaniumOS host & guest VM (crosvm / vmtap) strict firewall policy.
+
+table inet titaniumos_fw {
+  set guest_ifaces {
+    type ifname
+    flags interval
+    elements = { "arcbr0", "vmtap*" }
+  }
+
+  set private_ipv4 {
+    type ipv4_addr
+    flags interval
+    elements = {
+      10.0.0.0/8,
+      100.64.0.0/10,
+      127.0.0.0/8,
+      169.254.0.0/16,
+      172.16.0.0/12,
+      192.168.0.0/16,
+      224.0.0.0/4,
+      240.0.0.0/4
+    }
+  }
+
+  set private_ipv6 {
+    type ipv6_addr
+    flags interval
+    elements = {
+      ::1/128,
+      fc00::/7,
+      fe80::/10,
+      ff00::/8
+    }
+  }
+
+  chain input {
+    type filter hook input priority filter; policy drop;
+
+    iifname "lo" accept
+    ct state established,related accept
+    ct state invalid drop
+
+    # Rate-limited ICMPv6 neighbor discovery / basic ICMP
+    ip6 nexthdr ipv6-icmp icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert, packet-too-big, time-exceeded } limit rate 10/second accept
+    ip protocol icmp icmp type { destination-unreachable, time-exceeded } limit rate 10/second accept
+
+    # DHCPv4 client replies
+    udp sport 67 udp dport 68 accept
+
+    # Reject all unsolicited inbound TCP/UDP/ICMP echo cleanly
+    counter drop
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+
+    ct state established,related accept
+    ct state invalid drop
+
+    # Guest VMs / containers may reach external routed internet (excluding DNS/LAN probing),
+    # but are strictly blocked from host loopback, RFC1918, CGNAT, link-local, and IPv6 ULA.
+    iifname @guest_ifaces ip daddr @private_ipv4 counter reject with icmp type admin-prohibited
+    iifname @guest_ifaces ip6 daddr @private_ipv6 counter reject with icmpv6 type admin-prohibited
+    iifname @guest_ifaces oifname != @guest_ifaces accept
+  }
+
+  chain output {
+    type filter hook output priority filter; policy accept;
+    ct state invalid drop
+  }
+}

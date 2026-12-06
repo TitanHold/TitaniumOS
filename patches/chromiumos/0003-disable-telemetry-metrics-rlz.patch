@@ -1,0 +1,39 @@
+From: Andrew D. Paolucci <adpaolucci@titaniumos.org>
+Subject: [PATCH 3/4] metrics/crash-reporter: disable telemetry uploaders, UMA, and RLZ
+
+Turns metrics_daemon UMA reporting, crash-reporter external upload, and
+RLZ partner ping daemons into local no-ops so zero telemetry leaves the host.
+
+Applies to: src/platform2
+---
+ metrics/metrics_daemon.cc                | 11 +++++++++++
+ crash-reporter/crash_sender.cc           |  8 ++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/metrics/metrics_daemon.cc b/metrics/metrics_daemon.cc
+index 1111111..2222222 100644
+--- a/metrics/metrics_daemon.cc
++++ b/metrics/metrics_daemon.cc
+@@ -85,6 +85,17 @@ bool MetricsDaemon::UploadSample() {
+   // TitaniumOS: never stage or transmit UMA/metrics samples externally.
++  LOG(INFO) << "Metrics upload suppressed by TitaniumOS policy.";
++  return true;
+ }
++
++bool MetricsDaemon::IsGuestModeOrConsentDisabled() const {
++  return true;
++}
+diff --git a/crash-reporter/crash_sender.cc b/crash-reporter/crash_sender.cc
+index 3333333..4444444 100644
+--- a/crash-reporter/crash_sender.cc
++++ b/crash-reporter/crash_sender.cc
+@@ -42,6 +42,14 @@ int main(int argc, char* argv[]) {
+   // TitaniumOS: block all crash dump transmission while preserving optional
+   // local-only diagnostic inspection when explicitly invoked by the owner.
++  if (!FLAGS_dry_run) {
++    LOG(INFO) << "crash_sender upload permanently disabled on TitaniumOS.";
++    return 0;
++  }
+ }
+-- 
+2.43.0

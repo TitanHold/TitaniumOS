@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "crosvm": {
+    "sandbox_enabled": true,
+    "seccomp_policy_path": "/usr/share/policy/crosvm-seccomp-strict.policy",
+    "enable_gpu_virgl": false,
+    "enable_vulkan": false,
+    "enable_usb_passthrough": false,
+    "enable_audio_capture": false,
+    "enable_clipboard_sharing": false,
+    "shared_folder_default": "none",
+    "balloon_deflate_on_oom": true,
+    "disable_smt": true
+  },
+  "network": {
+    "firewall_policy": "/etc/nftables/titaniumos-firewall.nft",
+    "block_guest_to_lan_rfc1918": true,
+    "block_guest_to_link_local": true,
+    "wifi_mac_randomization": "per_connection_and_scan"
+  }
+}

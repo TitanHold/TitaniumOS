@@ -1,0 +1,26 @@
+# TitaniumOS hardened kernel command line parameters (amd64-titanium)
+# Enforces slab hardening, allocator zeroing, IOMMU DMA isolation, lock-down,
+# PTI/Spectre/SMT mitigations, and strict dm-verity root verification.
+
+slab_nomerge
+init_on_alloc=1
+init_on_free=1
+page_alloc.shuffle=1
+randomize_kstack_offset=on
+vsyscall=none
+debugfs=off
+lockdown=confidentiality
+iommu=force
+intel_iommu=on
+amd_iommu=on
+efi=disable_early_pci_dma
+pti=on
+mitigations=auto,nosmt
+spectre_v2=on
+spec_store_bypass_disable=on
+l1tf=full,force
+mds=full,nosmt
+gather_data_sampling=force
+oops=panic
+panic=10
+dm_verity.error_behavior=eio

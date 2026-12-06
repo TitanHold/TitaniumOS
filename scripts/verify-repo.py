@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Automated compliance and configuration verifier for the TitaniumOS repository."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+REQUIRED_APP_ID = "{717A4105-A3D6-46E2-9E41-717A41050001}"
+REQUIRED_AUSERVER = "https://offutt.titaniumos.org/service/update2"
+
+
+def fail(msg: str) -> None:
+    print(f"[FAIL] {msg}", file=sys.stderr)
+
+
+def check_json_policies(errors: list[str]) -> None:
+    browser_policy_path = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-browser-policy/files/titaniumos-hardening.json"
+    )
+    try:
+        policy = json.loads(browser_policy_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        errors.append(f"Invalid JSON in {browser_policy_path}: {exc}")
+        return
+
+    expected_policy = {
+        "BrowserSignin": 0,
+        "SyncDisabled": True,
+        "MetricsReportingEnabled": False,
+        "UrlKeyedAnonymizedDataCollectionEnabled": False,
+        "FeedbackAllowed": False,
+        "CloudReportingEnabled": False,
+        "DeviceMetricsReportingEnabled": False,
+        "SafeBrowsingExtendedReportingEnabled": False,
+        "SitePerProcess": True,
+        "DefaultJavaScriptJitSetting": 2,
+        "HttpsOnlyMode": "force_enabled",
+        "DnsOverHttpsMode": "secure",
+        "BlockThirdPartyCookies": True,
+        "WebRtcIPHandling": "disable_non_proxied_udp",
+        "DefaultWebBluetoothGuardSetting": 2,
+        "DefaultWebUsbGuardSetting": 2,
+        "DefaultSerialGuardSetting": 2,
+        "DefaultGeolocationSetting": 2,
+        "DefaultSensorsSetting": 2,
+        "PrivacySandboxPromptEnabled": False,
+    }
+    for key, expected_val in expected_policy.items():
+        if policy.get(key) != expected_val:
+            errors.append(
+                f"Browser policy '{key}' expected {expected_val!r}, got {policy.get(key)!r}"
+            )
+
+    vm_policy_path = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-net-vm-isolation/files/vm-hardening.json"
+    )
+    try:
+        vm = json.loads(vm_policy_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        errors.append(f"Invalid JSON in {vm_policy_path}: {exc}")
+        return
+
+    crosvm = vm.get("crosvm", {})
+    if crosvm.get("sandbox_enabled") is not True:
+        errors.append("vm-hardening.json: crosvm.sandbox_enabled must be true")
+    if crosvm.get("enable_gpu_virgl") is not False:
+        errors.append("vm-hardening.json: crosvm.enable_gpu_virgl must be false by default")
+    if crosvm.get("enable_usb_passthrough") is not False:
+        errors.append("vm-hardening.json: crosvm.enable_usb_passthrough must be false by default")
+
+
+def check_manifest(errors: list[str]) -> None:
+    manifest_path = REPO_ROOT / "manifests/local_manifest.xml"
+    try:
+        tree = ET.parse(manifest_path)
+    except Exception as exc:
+        errors.append(f"Invalid XML in {manifest_path}: {exc}")
+        return
+
+    root = tree.getroot()
+    if root.tag != "manifest":
+        errors.append(f"local_manifest.xml root tag must be 'manifest', got '{root.tag}'")
+
+    projects = {p.attrib.get("name"): p.attrib for p in root.findall("project")}
+    if "TitaniumOS" not in projects:
+        errors.append("local_manifest.xml must include TitaniumOS project")
+    if "hardened_malloc" not in projects:
+        errors.append("local_manifest.xml must include GrapheneOS hardened_malloc project")
+
+
+def check_kernel_config(errors: list[str]) -> None:
+    kconfig_path = REPO_ROOT / "kernel/configs/titaniumos-amd64-hardening.config"
+    lines = kconfig_path.read_text(encoding="utf-8").splitlines()
+    states: dict[str, str] = {}
+
+    set_re = re.compile(r"^(CONFIG_[A-Z0-9_]+)=(.+)$")
+    unset_re = re.compile(r"^# (CONFIG_[A-Z0-9_]+) is not set$")
+
+    for lineno, raw in enumerate(lines, start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        if m := set_re.match(line):
+            key, val = m.group(1), m.group(2)
+        elif m := unset_re.match(line):
+            key, val = m.group(1), "n"
+        elif line.startswith("#"):
+            continue
+        else:
+            errors.append(f"Unrecognized line {lineno} in kconfig: {line}")
+            continue
+
+        if key in states:
+            errors.append(f"Duplicate/contradictory kconfig key '{key}' at line {lineno}")
+        states[key] = val
+
+    mandatory_yes = [
+        "CONFIG_CFI_CLANG",
+        "CONFIG_STACKPROTECTOR_STRONG",
+        "CONFIG_FORTIFY_SOURCE",
+        "CONFIG_HARDENED_USERCOPY",
+        "CONFIG_STRICT_KERNEL_RWX",
+        "CONFIG_INIT_ON_ALLOC_DEFAULT_ON",
+        "CONFIG_INIT_ON_FREE_DEFAULT_ON",
+        "CONFIG_SLAB_FREELIST_RANDOM",
+        "CONFIG_SLAB_FREELIST_HARDENED",
+        "CONFIG_SHUFFLE_PAGE_ALLOCATOR",
+        "CONFIG_SECURITY_LOCKDOWN_LSM",
+        "CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY",
+        "CONFIG_MODULE_SIG_FORCE",
+        "CONFIG_DM_VERITY",
+        "CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG",
+        "CONFIG_INTEL_IOMMU_DEFAULT_ON",
+        "CONFIG_AMD_IOMMU",
+        "CONFIG_LEGACY_VSYSCALL_NONE",
+    ]
+    for key in mandatory_yes:
+        if states.get(key) != "y":
+            errors.append(f"Kernel config '{key}' must be '=y' (got {states.get(key)!r})")
+
+    mandatory_disabled = [
+        "CONFIG_CFI_PERMISSIVE",
+        "CONFIG_HARDENED_USERCOPY_FALLBACK",
+        "CONFIG_DEVMEM",
+        "CONFIG_DEVKMEM",
+        "CONFIG_KEXEC",
+        "CONFIG_KEXEC_FILE",
+        "CONFIG_HIBERNATION",
+        "CONFIG_IO_URING",
+        "CONFIG_USERFAULTFD",
+        "CONFIG_MODIFY_LDT_SYSCALL",
+        "CONFIG_LEGACY_VSYSCALL_EMULATE",
+    ]
+    for key in mandatory_disabled:
+        if states.get(key) != "n":
+            errors.append(f"Kernel config '{key}' must be explicitly disabled ('is not set')")
+
+
+def check_shell_scripts(errors: list[str]) -> None:
+    sh_files = sorted(REPO_ROOT.rglob("*.sh")) + [
+        REPO_ROOT
+        / "overlay-amd64-titanium/sys-libs/hardened_malloc/files/with-hardened-malloc"
+    ]
+    for script in sh_files:
+        if not script.exists():
+            errors.append(f"Missing script {script}")
+            continue
+        interp = "sh" if script.name == "with-hardened-malloc" else "bash"
+        res = subprocess.run([interp, "-n", str(script)], capture_output=True, text=True)
+        if res.returncode != 0:
+            errors.append(f"Syntax error in {script}: {res.stderr.strip()}")
+
+
+def check_offutt_and_degoogling(errors: list[str]) -> None:
+    lsb_path = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-offutt-config/files/lsb-release.template"
+    )
+    lsb_text = lsb_path.read_text(encoding="utf-8")
+    if f"CHROMEOS_AUSERVER={REQUIRED_AUSERVER}" not in lsb_text:
+        errors.append(f"lsb-release.template missing CHROMEOS_AUSERVER={REQUIRED_AUSERVER}")
+    if f"CHROMEOS_RELEASE_APPID={REQUIRED_APP_ID}" not in lsb_text:
+        errors.append(f"lsb-release.template missing CHROMEOS_RELEASE_APPID={REQUIRED_APP_ID}")
+    if "CHROMEOS_RELEASE_BOARD=amd64-titanium" not in lsb_text:
+        errors.append("lsb-release.template missing CHROMEOS_RELEASE_BOARD=amd64-titanium")
+
+    forbidden_domains = [
+        "tools.google.com",
+        "clients2.google.com",
+        "clients4.google.com",
+        "safebrowsing.googleapis.com",
+    ]
+    overlay_root = REPO_ROOT / "overlay-amd64-titanium"
+    for path in overlay_root.rglob("*"):
+        if not path.is_file():
+            continue
+        content = path.read_text(encoding="utf-8", errors="ignore")
+        for dom in forbidden_domains:
+            if dom in content:
+                errors.append(
+                    f"Forbidden upstream Google endpoint '{dom}' found in {path.relative_to(REPO_ROOT)}"
+                )
+
+
+def check_firewall(errors: list[str]) -> None:
+    nft_path = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-net-vm-isolation/files/titaniumos-firewall.nft"
+    )
+    nft = nft_path.read_text(encoding="utf-8")
+    if "type filter hook input priority filter; policy drop;" not in nft:
+        errors.append("titaniumos-firewall.nft input chain must use 'policy drop'")
+    for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"):
+        if cidr not in nft:
+            errors.append(f"titaniumos-firewall.nft missing guest isolation range {cidr}")
+
+
+def check_required_files(errors: list[str]) -> None:
+    required = [
+        "LICENSE",
+        "README.md",
+        "SECURITY.md",
+        "CONTRIBUTING.md",
+        "docs/ARCHITECTURE.md",
+        "docs/THREAT_MODEL.md",
+        "docs/HARDENING.md",
+        "docs/BUILDING.md",
+        "patches/chromiumos/SERIES",
+        "patches/chromiumos/0001-oobe-local-offline-accounts.patch",
+        "patches/chromiumos/0002-update-engine-offutt-pinning.patch",
+        "patches/chromiumos/0003-disable-telemetry-metrics-rlz.patch",
+        "patches/chromiumos/0004-chromium-vanadium-hardening.patch",
+        "gn/chromium-titanium.args",
+    ]
+    for rel in required:
+        if not (REPO_ROOT / rel).is_file():
+            errors.append(f"Missing required repository file: {rel}")
+
+
+def main() -> int:
+    errors: list[str] = []
+    check_required_files(errors)
+    check_json_policies(errors)
+    check_manifest(errors)
+    check_kernel_config(errors)
+    check_shell_scripts(errors)
+    check_offutt_and_degoogling(errors)
+    check_firewall(errors)
+
+    if errors:
+        for err in errors:
+            fail(err)
+        print(f"Verification failed with {len(errors)} error(s).", file=sys.stderr)
+        return 1
+
+    print("[OK] TitaniumOS repository verification passed (JSON policies, XML manifest, Kconfig, scripts, Offutt pinning, firewall).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

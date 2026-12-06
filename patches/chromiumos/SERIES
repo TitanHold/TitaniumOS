@@ -1,0 +1,7 @@
+# TitaniumOS ChromiumOS Patch Series (ordered)
+# Format: <target-repo-relative-path> <patch-file>
+
+src/platform2 0001-oobe-local-offline-accounts.patch
+src/platform2 0002-update-engine-offutt-pinning.patch
+src/platform2 0003-disable-telemetry-metrics-rlz.patch
+src/third_party/chromium/src 0004-chromium-vanadium-hardening.patch

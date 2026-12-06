@@ -1,0 +1,12 @@
+/titaniumos-keys/
+/build/
+*.key
+*.pem
+*.der
+*.esl
+*.auth
+*.bin
+*.img
+!overlay-amd64-titanium/**/*.conf
+.DS_Store
+__pycache__/

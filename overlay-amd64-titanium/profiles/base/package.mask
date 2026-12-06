@@ -1,0 +1,9 @@
+# TitaniumOS package.mask
+# Blocks telemetry, RLZ brand tracking, and Google crash reporting uploaders.
+# TitaniumOS provides no-op stub ebuilds or stripped USE targets so virtual/target-os
+# dependency graphs resolve cleanly without Google telemetry daemons.
+
+chromeos-base/crash-reporter
+chromeos-base/google-breakpad
+chromeos-base/rlz
+chromeos-base/feedback

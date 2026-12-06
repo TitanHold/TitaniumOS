@@ -1,0 +1,39 @@
+# TitaniumOS Chromium GN build arguments (Vanadium-aligned amd64-titanium)
+
+is_official_build = true
+is_debug = false
+dcheck_always_on = false
+symbol_level = 1
+
+# Memory safety & control flow integrity
+is_cfi = true
+use_cfi_cast = true
+use_cfi_icall = true
+use_cfi_diag = false
+use_thin_lto = true
+use_partition_alloc = true
+use_partition_alloc_as_malloc = true
+enable_backup_ref_ptr_support = true
+enable_dangling_raw_ptr_checks = false
+
+# De-Googling & telemetry removal
+google_api_key = ""
+google_default_client_id = ""
+google_default_client_secret = ""
+use_official_google_api_keys = false
+enable_reporting = false
+enable_crash_dialog = false
+enable_rlz = false
+enable_mdns = false
+enable_remoting = false
+enable_hangout_services_extension = false
+enable_widevine = false
+proprietary_codecs = false
+ffmpeg_branding = "Chromium"
+
+# Safe Browsing / cloud lookups disabled by default unless opted into offline lists
+safe_browsing_mode = 0
+
+# Strict site isolation & sandbox enforcement
+use_seccomp_bpf = true
+use_linux_boot_config = true
