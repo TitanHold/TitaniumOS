@@ -29,4 +29,7 @@ src_install() {
 	if [[ -f "${FILESDIR}/offutt-ed25519.pub" ]]; then
 		doins "${FILESDIR}/offutt-ed25519.pub"
 	fi
+	if [[ -f "${FILESDIR}/offutt-mldsa87.pub" ]]; then
+		doins "${FILESDIR}/offutt-mldsa87.pub"
+	fi
 }

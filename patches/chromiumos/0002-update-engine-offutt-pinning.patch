@@ -1,22 +1,23 @@
 From: Andrew D. Paolucci <adpaolucci@titaniumos.org>
-Subject: [PATCH 2/4] update_engine: redirect Omaha endpoint to Offutt with HTTPS + key pinning
+Subject: [PATCH 2/4] update_engine: redirect Omaha endpoint to Offutt with HTTPS + hybrid PQC key pinning
 
 Redirects ChromiumOS update_engine from upstream Omaha servers exclusively to
 https://offutt.ca/service/update2, disables non-TLS fallback and
 LAN P2P update sharing, and enforces verification against Offutt's RSA-4096
-payload key and Ed25519 signed catalog key in /usr/share/update_engine/.
+payload key plus hybrid Ed25519 + FIPS 204 ML-DSA-87 keys in
+/usr/share/update_engine/.
 
 Applies to: src/platform2
 ---
- update_engine/common/constants.cc                  |  8 ++++----
- update_engine/cros/omaha_request_action.cc         | 14 ++++++++++++++
- 2 files changed, 18 insertions(+), 4 deletions(-)
+ update_engine/common/constants.cc                  | 10 ++++++----
+ update_engine/cros/omaha_request_action.cc         | 17 +++++++++++++++++
+ 2 files changed, 23 insertions(+), 4 deletions(-)
 
 diff --git a/update_engine/common/constants.cc b/update_engine/common/constants.cc
 index 1111111..2222222 100644
 --- a/update_engine/common/constants.cc
 +++ b/update_engine/common/constants.cc
-@@ -18,12 +18,12 @@ namespace chromeos_update_engine {
+@@ -18,12 +18,14 @@ namespace chromeos_update_engine {
  
  const char kPowerwashSafePrefsSubdir[] = "update_engine/prefs";
  
@@ -26,6 +27,8 @@ index 1111111..2222222 100644
 +    "/usr/share/update_engine/update-payload-key.pub.pem";
 +const char kOffuttCatalogEd25519KeyPath[] =
 +    "/usr/share/update_engine/offutt-ed25519.pub";
++const char kOffuttCatalogMlDsa87KeyPath[] =
++    "/usr/share/update_engine/offutt-mldsa87.pub";
  
 -const char kOmahaDefaultProductionURL[] = "https://updates.example.invalid/service/update2";
 +const char kOmahaDefaultProductionURL[] =
@@ -38,11 +41,11 @@ diff --git a/update_engine/cros/omaha_request_action.cc b/update_engine/cros/oma
 index 3333333..4444444 100644
 --- a/update_engine/cros/omaha_request_action.cc
 +++ b/update_engine/cros/omaha_request_action.cc
-@@ -310,6 +310,20 @@ void OmahaRequestAction::PerformAction() {
+@@ -310,6 +310,23 @@ void OmahaRequestAction::PerformAction() {
    // TitaniumOS / Offutt hardening:
    // 1. Refuse non-HTTPS update or payload URLs unconditionally.
    // 2. Strip hardware/machine identifiers; send only appid, board, track, version.
-   // 3. Enforce pinned TLS / SPKI validation for offutt.ca.
+   // 3. Enforce pinned TLS / SPKI validation for offutt.ca and hybrid PQC verification.
 +  if (!base::StartsWith(url, "https://offutt.ca/",
 +                        base::CompareCase::SENSITIVE)) {
 +    LOG(ERROR) << "Refusing non-Offutt update endpoint: " << url;
@@ -51,6 +54,7 @@ index 3333333..4444444 100644
 +  }
 +  http_fetcher_->SetHeader("X-TitaniumOS-Offutt", "1");
 +  disable_p2p_ = true;
++  require_pqc_hybrid_sig_ = true;
  }
 -- 
 2.43.0

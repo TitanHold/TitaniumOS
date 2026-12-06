@@ -19,12 +19,13 @@ repo sync -j"$(nproc)"
 
 ## 2. Generate Offline Signing Keys
 
-Generate UEFI Secure Boot (`PK`/`KEK`/`db`), `vboot`, and Offutt RSA-4096 + Ed25519 keys on an offline host:
+Generate UEFI Secure Boot (`PK`/`KEK`/`db`), `vboot`, and Offutt hybrid `Ed25519 + ML-DSA-87` + `RSA-4096` keys on an offline host (pass `--offutt-ctl /path/to/offutt-ctl` when using OpenSSL `< 3.5` so FIPS 204 `offutt-mldsa87.{key,pub}` are generated):
 
 ```bash
 ./src/overlays/overlay-amd64-titanium-repo/scripts/generate-keys.sh \
   --out-dir ./titaniumos-keys \
-  --bits 4096
+  --bits 4096 \
+  --offutt-ctl /path/to/offutt-ctl
 ```
 
 ## 3. Build Verified Image & Sign Update Payload

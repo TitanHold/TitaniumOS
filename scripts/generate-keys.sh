@@ -16,7 +16,7 @@ Usage: generate-keys.sh [--out-dir <dir>] [--bits <2048|4096>] [--offutt-ctl <pa
 Generates air-gapped key hierarchy for TitaniumOS (amd64-titanium):
   <out-dir>/uefi/    PK, KEK, db RSA private keys, X.509 PEMs, and DER certificates
   <out-dir>/vboot/   root_key, recovery_key, kernel_data_key PEMs (plus .vbprivk/.vbpubk if futility exists)
-  <out-dir>/offutt/  offutt-ed25519.key/.pub and update-payload-key.pem/.pub.pem
+  <out-dir>/offutt/  offutt-ed25519.key/.pub, offutt-mldsa87.key/.pub, and update-payload-key.pem/.pub.pem
 EOF
 }
 
@@ -109,13 +109,29 @@ else
   openssl pkey -in "${OUT_DIR}/offutt/offutt-ed25519.key" -pubout -out "${OUT_DIR}/offutt/offutt-ed25519.pub" >/dev/null 2>&1
   openssl genpkey -algorithm RSA -pkeyopt "rsa_keygen_bits:${RSA_BITS}" -out "${OUT_DIR}/offutt/update-payload-key.pem" >/dev/null 2>&1
   openssl pkey -in "${OUT_DIR}/offutt/update-payload-key.pem" -pubout -out "${OUT_DIR}/offutt/update-payload-key.pub.pem" >/dev/null 2>&1
+  if openssl genpkey -algorithm ML-DSA-87 -out "${OUT_DIR}/offutt/offutt-mldsa87.key" >/dev/null 2>&1; then
+    openssl pkey -in "${OUT_DIR}/offutt/offutt-mldsa87.key" -pubout -out "${OUT_DIR}/offutt/offutt-mldsa87.pub" >/dev/null 2>&1
+  else
+    rm -f "${OUT_DIR}/offutt/offutt-mldsa87.key"
+    echo "Notice: OpenSSL lacks native ML-DSA-87 (requires OpenSSL >= 3.5); pass --offutt-ctl <path> to generate FIPS 204 offutt-mldsa87.{key,pub}." >&2
+  fi
 fi
 
 chmod 0600 "${OUT_DIR}/offutt/offutt-ed25519.key" "${OUT_DIR}/offutt/update-payload-key.pem"
 chmod 0644 "${OUT_DIR}/offutt/offutt-ed25519.pub" "${OUT_DIR}/offutt/update-payload-key.pub.pem"
+if [[ -f "${OUT_DIR}/offutt/offutt-mldsa87.key" ]]; then
+  chmod 0600 "${OUT_DIR}/offutt/offutt-mldsa87.key"
+fi
+if [[ -f "${OUT_DIR}/offutt/offutt-mldsa87.pub" ]]; then
+  chmod 0644 "${OUT_DIR}/offutt/offutt-mldsa87.pub"
+fi
 
-echo "Generated TitaniumOS key hierarchy (RSA-${RSA_BITS} + Ed25519) in: ${OUT_DIR}"
+echo "Generated TitaniumOS key hierarchy (RSA-${RSA_BITS} + Ed25519 + ML-DSA-87) in: ${OUT_DIR}"
 echo "  UEFI Secure Boot : ${OUT_DIR}/uefi/{PK,KEK,db}.{key,crt,der}"
 echo "  vboot keys       : ${OUT_DIR}/vboot/{root_key,recovery_key,kernel_data_key}.pem"
-echo "  Offutt keys      : ${OUT_DIR}/offutt/{offutt-ed25519.key,update-payload-key.pem}"
+if [[ -f "${OUT_DIR}/offutt/offutt-mldsa87.key" ]]; then
+  echo "  Offutt keys      : ${OUT_DIR}/offutt/{offutt-ed25519.key,offutt-mldsa87.key,update-payload-key.pem}"
+else
+  echo "  Offutt keys      : ${OUT_DIR}/offutt/{offutt-ed25519.key,update-payload-key.pem} (ML-DSA-87 skipped; re-run with --offutt-ctl)"
+fi
 echo "Keep private keys (*.key, *.pem) offline; deploy only public keys/certificates."

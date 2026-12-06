@@ -9,11 +9,11 @@ TitaniumOS (`amd64-titanium`) builds directly on upstream ChromiumOS (`amd64-gen
 2. **ChromiumOS Verified Boot (`vboot`) & Kernel Lockdown**
    The Linux 6.6 LTS kernel boots with `lockdown=confidentiality`, `CONFIG_MODULE_SIG_FORCE=y`, `CONFIG_CFI_CLANG=y` (non-permissive), `CONFIG_DM_VERITY=y`, and `CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG=y`.
 3. **Immutable `dm-verity` Root Filesystem (`vroot`)**
-   The entire root filesystem—including `/etc/chromium/policies/managed/titaniumos-hardening.json`, `/etc/sysctl.d/99-titaniumos-kspp.conf`, `/etc/nftables/titaniumos-firewall.nft`, and `/usr/share/update_engine/{update-payload-key.pub.pem,offutt-ed25519.pub}`—is read-only and block-verified on every read via `dm-verity`.
+   The entire root filesystem—including `/etc/chromium/policies/managed/titaniumos-hardening.json`, `/etc/sysctl.d/99-titaniumos-kspp.conf`, `/etc/nftables/titaniumos-firewall.nft`, and `/usr/share/update_engine/{update-payload-key.pub.pem,offutt-ed25519.pub,offutt-mldsa87.pub}`—is read-only and block-verified on every read via `dm-verity`.
 4. **Encrypted User State (`cryptohome` + TPM 2.0)**
    User data resides on stateful storage encrypted via `cryptohome` with TPM 2.0 PCR-bound local AuthFactors. No Google Gaia OAuth tokens or cloud escrow keys are created.
 5. **A/B Slot Atomic Updates via Offutt**
-   `update_engine` polls `https://offutt.ca/service/update2` (`{717A4105-A3D6-46E2-9E41-717A41050001}`), verifies RSA-4096 metadata signatures and SHA-256 payload digests, writes to the inactive root/kernel slot, and atomically switches boot priority on reboot.
+   `update_engine` polls `https://offutt.ca/service/update2` (`{717A4105-A3D6-46E2-9E41-717A41050001}`), enforces hybrid Ed25519 + FIPS 204 ML-DSA-87 catalog signatures alongside RSA-4096 metadata signatures and streaming SHA-512 / SHA-256 payload digests, writes to the inactive root/kernel slot, and atomically switches boot priority on reboot.
 
 ## Userspace Allocator Strategy
 

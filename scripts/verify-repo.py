@@ -323,6 +323,7 @@ def check_required_files(errors: list[str]) -> None:
         "docs/HARDENING.md",
         "docs/BUILDING.md",
         "docs/EXCLUSIONS.md",
+        "docs/PQC.md",
         "patches/chromiumos/SERIES",
         "patches/chromiumos/0001-oobe-local-offline-accounts.patch",
         "patches/chromiumos/0002-update-engine-offutt-pinning.patch",
@@ -336,6 +337,70 @@ def check_required_files(errors: list[str]) -> None:
             errors.append(f"Missing required repository file: {rel}")
 
 
+def check_pqc_defenses(errors: list[str]) -> None:
+    pqc_doc = REPO_ROOT / "docs" / "PQC.md"
+    if pqc_doc.is_file():
+        doc_text = pqc_doc.read_text(encoding="utf-8")
+        for token in ("ML-DSA-87", "X25519MLKEM768", "SHA-512"):
+            if token not in doc_text:
+                errors.append(f"docs/PQC.md missing required token '{token}'")
+
+    policy_path = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-browser-policy/files/titaniumos-hardening.json"
+    )
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    if policy.get("PostQuantumKeyAgreementEnabled") is not True:
+        errors.append("titaniumos-hardening.json must set PostQuantumKeyAgreementEnabled=true")
+    if policy.get("SSLVersionMin") != "tls1.2":
+        errors.append("titaniumos-hardening.json must set SSLVersionMin='tls1.2'")
+
+    chrome_dev = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-browser-policy/files/chrome_dev.conf"
+    ).read_text(encoding="utf-8")
+    if "--enable-features=EncryptedClientHello" not in chrome_dev:
+        errors.append("chrome_dev.conf must enable EncryptedClientHello")
+
+    kconfig_text = (
+        REPO_ROOT / "kernel/configs/titaniumos-amd64-hardening.config"
+    ).read_text(encoding="utf-8")
+    for line in (
+        "CONFIG_CRYPTO_SHA512=y",
+        "CONFIG_CRYPTO_SHA3=y",
+        "CONFIG_CRYPTO_AES=y",
+        "CONFIG_CRYPTO_XTS=y",
+        "CONFIG_CRYPTO_CHACHA20POLY1305=y",
+        "# CONFIG_CRYPTO_MD4 is not set",
+        "# CONFIG_CRYPTO_DES is not set",
+        "# CONFIG_CRYPTO_DES3_EDE_X86_64 is not set",
+        "# CONFIG_CRYPTO_BLOWFISH is not set",
+        "# CONFIG_CRYPTO_CAST5 is not set",
+        "# CONFIG_CRYPTO_CAST6 is not set",
+        "# CONFIG_CRYPTO_ARC4 is not set",
+    ):
+        if line not in kconfig_text:
+            errors.append(f"Kernel hardening config missing PQC hygiene line: {line}")
+
+    ue_conf = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-offutt-config/files/update_engine.conf"
+    ).read_text(encoding="utf-8")
+    for line in (
+        "OFFUTT_MLDSA87_PUBKEY_PATH=/usr/share/update_engine/offutt-mldsa87.pub",
+        "REQUIRE_PQC_HYBRID_SIG=true",
+    ):
+        if line not in ue_conf:
+            errors.append(f"update_engine.conf missing PQC setting: {line}")
+
+    patch_text = (
+        REPO_ROOT / "patches/chromiumos/0002-update-engine-offutt-pinning.patch"
+    ).read_text(encoding="utf-8")
+    for token in ("kOffuttCatalogMlDsa87KeyPath", "require_pqc_hybrid_sig_"):
+        if token not in patch_text:
+            errors.append(f"0002-update-engine-offutt-pinning.patch missing {token}")
+
+
 def main() -> int:
     errors: list[str] = []
     check_required_files(errors)
@@ -347,6 +412,7 @@ def main() -> int:
     check_shell_scripts(errors)
     check_offutt_and_degoogling(errors)
     check_firewall(errors)
+    check_pqc_defenses(errors)
 
     if errors:
         for err in errors:
@@ -354,7 +420,7 @@ def main() -> int:
         print(f"Verification failed with {len(errors)} error(s).", file=sys.stderr)
         return 1
 
-    print("[OK] TitaniumOS repository verification passed (JSON policies, GN args, XML manifest, Kconfig, masks/profiles, scripts, Offutt pinning, firewall).")
+    print("[OK] TitaniumOS repository verification passed (JSON policies, GN args, XML manifest, Kconfig, masks/profiles, scripts, Offutt pinning, firewall, PQC).")
     return 0
 
 

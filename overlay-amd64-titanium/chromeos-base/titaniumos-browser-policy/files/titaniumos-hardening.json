@@ -56,5 +56,7 @@
   "PhoneHubAllowed": false,
   "SmartLockSigninAllowed": false,
   "InstantTetheringAllowed": false,
-  "ExternalStorageDisabled": true
+  "ExternalStorageDisabled": true,
+  "SSLVersionMin": "tls1.2",
+  "PostQuantumKeyAgreementEnabled": true
 }

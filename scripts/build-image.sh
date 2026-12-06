@@ -63,6 +63,7 @@ required_keys=(
   "${KEYS_DIR}/vboot/kernel_data_key.pem"
   "${KEYS_DIR}/offutt/update-payload-key.pub.pem"
   "${KEYS_DIR}/offutt/offutt-ed25519.pub"
+  "${KEYS_DIR}/offutt/offutt-mldsa87.pub"
 )
 for kf in "${required_keys[@]}"; do
   if [[ ! -f "${kf}" ]]; then
@@ -89,6 +90,8 @@ install -m 0644 "${KEYS_DIR}/offutt/update-payload-key.pub.pem" \
   "${OFFUTT_FILES_DIR}/update-payload-key.pub.pem"
 install -m 0644 "${KEYS_DIR}/offutt/offutt-ed25519.pub" \
   "${OFFUTT_FILES_DIR}/offutt-ed25519.pub"
+install -m 0644 "${KEYS_DIR}/offutt/offutt-mldsa87.pub" \
+  "${OFFUTT_FILES_DIR}/offutt-mldsa87.pub"
 
 echo "[4/6] Building packages and verified base image inside cros_sdk (BOARD=${BOARD})..."
 export CHROMEOS_VERSION_STRING="${VERSION}"
@@ -133,6 +136,8 @@ if [[ -n "${PUBLISH_CATALOG}" && -f "${PAYLOAD_OUT}" ]]; then
     --file "${PAYLOAD_OUT}"
     --rsa-key "${KEYS_DIR}/offutt/update-payload-key.pem"
     --ed25519-key "${KEYS_DIR}/offutt/offutt-ed25519.key"
+    --mldsa87-key "${KEYS_DIR}/offutt/offutt-mldsa87.key"
+    --mldsa87-pubkey "${KEYS_DIR}/offutt/offutt-mldsa87.pub"
   )
   if [[ -n "${STORAGE_DIR}" ]]; then
     pub_args+=(--storage-dir "${STORAGE_DIR}")
