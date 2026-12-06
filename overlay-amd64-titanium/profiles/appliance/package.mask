@@ -1,0 +1,6 @@
+# Browser-Appliance profile: exclude all crosvm / Crostini / VM host tools
+chromeos-base/crosvm
+chromeos-base/vm_host_tools
+chromeos-base/chunnel
+chromeos-base/seneschal
+chromeos-base/termina-dlc

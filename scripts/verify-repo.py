@@ -52,6 +52,12 @@ def check_json_policies(errors: list[str]) -> None:
         "DefaultGeolocationSetting": 2,
         "DefaultSensorsSetting": 2,
         "PrivacySandboxPromptEnabled": False,
+        "ExtensionInstallBlocklist": ["*"],
+        "PrintingEnabled": False,
+        "VideoCaptureAllowed": False,
+        "AudioCaptureAllowed": False,
+        "ExternalStorageDisabled": True,
+        "NearbyShareAllowed": False,
     }
     for key, expected_val in expected_policy.items():
         if policy.get(key) != expected_val:
@@ -76,6 +82,37 @@ def check_json_policies(errors: list[str]) -> None:
         errors.append("vm-hardening.json: crosvm.enable_gpu_virgl must be false by default")
     if crosvm.get("enable_usb_passthrough") is not False:
         errors.append("vm-hardening.json: crosvm.enable_usb_passthrough must be false by default")
+
+
+def check_gn_args(errors: list[str]) -> None:
+    gn_path = REPO_ROOT / "gn/chromium-titanium.args"
+    text = gn_path.read_text(encoding="utf-8")
+    gn_values: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" in stripped:
+            k, v = [part.strip() for part in stripped.split("=", 1)]
+            gn_values[k] = v
+
+    expected_gn = {
+        "is_cfi": "true",
+        "use_partition_alloc_as_malloc": "true",
+        "enable_backup_ref_ptr_support": "true",
+        "use_official_google_api_keys": "false",
+        "safe_browsing_mode": "0",
+        "pdf_enable_v8": "false",
+        "pdf_enable_xfa": "false",
+        "enable_nacl": "false",
+        "enable_printing": "false",
+        "enable_captive_portal_detection": "false",
+        "enable_nearby_sharing": "false",
+        "use_kerberos": "false",
+    }
+    for key, val in expected_gn.items():
+        if gn_values.get(key) != val:
+            errors.append(f"chromium-titanium.args '{key}' expected {val!r}, got {gn_values.get(key)!r}")
 
 
 def check_manifest(errors: list[str]) -> None:
@@ -134,6 +171,9 @@ def check_kernel_config(errors: list[str]) -> None:
         "CONFIG_SLAB_FREELIST_RANDOM",
         "CONFIG_SLAB_FREELIST_HARDENED",
         "CONFIG_SHUFFLE_PAGE_ALLOCATOR",
+        "CONFIG_USER_NS",
+        "CONFIG_SECCOMP",
+        "CONFIG_SECCOMP_FILTER",
         "CONFIG_SECURITY_LOCKDOWN_LSM",
         "CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY",
         "CONFIG_MODULE_SIG_FORCE",
@@ -159,10 +199,55 @@ def check_kernel_config(errors: list[str]) -> None:
         "CONFIG_USERFAULTFD",
         "CONFIG_MODIFY_LDT_SYSCALL",
         "CONFIG_LEGACY_VSYSCALL_EMULATE",
+        "CONFIG_IA32_EMULATION",
+        "CONFIG_COMPAT",
+        "CONFIG_STAGING",
+        "CONFIG_DEBUG_FS",
+        "CONFIG_KPROBES",
+        "CONFIG_FTRACE",
+        "CONFIG_X86_MSR",
+        "CONFIG_NTFS3_FS",
+        "CONFIG_CIFS",
+        "CONFIG_BT",
+        "CONFIG_USB4",
+        "CONFIG_USB_VIDEO_CLASS",
     ]
     for key in mandatory_disabled:
         if states.get(key) != "n":
             errors.append(f"Kernel config '{key}' must be explicitly disabled ('is not set')")
+
+
+def check_package_masks_and_profiles(errors: list[str]) -> None:
+    mask_path = REPO_ROOT / "overlay-amd64-titanium/profiles/base/package.mask"
+    mask_entries = {
+        line.strip()
+        for line in mask_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    required_masks = [
+        "chromeos-base/crash-reporter",
+        "chromeos-base/google-breakpad",
+        "chromeos-base/rlz",
+        "chromeos-base/feedback",
+        "chromeos-base/missive",
+        "chromeos-base/featured",
+        "chromeos-base/private_computing",
+        "chromeos-base/drivefs",
+        "chromeos-base/hiberman",
+        "chromeos-base/p2p",
+        "net-dns/avahi",
+        "net-wireless/bluez",
+        "net-print/cups",
+        "chromeos-base/cros-camera",
+    ]
+    for pkg in required_masks:
+        if pkg not in mask_entries:
+            errors.append(f"profiles/base/package.mask missing required masked package '{pkg}'")
+
+    appliance_dir = REPO_ROOT / "overlay-amd64-titanium/profiles/appliance"
+    for fname in ("parent", "make.defaults", "package.mask"):
+        if not (appliance_dir / fname).is_file():
+            errors.append(f"Missing Browser-Appliance profile file: profiles/appliance/{fname}")
 
 
 def check_shell_scripts(errors: list[str]) -> None:
@@ -196,8 +281,11 @@ def check_offutt_and_degoogling(errors: list[str]) -> None:
     forbidden_domains = [
         "tools.google.com",
         "clients2.google.com",
+        "clients3.google.com",
         "clients4.google.com",
         "safebrowsing.googleapis.com",
+        "time.google.com",
+        "gstatic.com",
     ]
     overlay_root = REPO_ROOT / "overlay-amd64-titanium"
     for path in overlay_root.rglob("*"):
@@ -234,11 +322,13 @@ def check_required_files(errors: list[str]) -> None:
         "docs/THREAT_MODEL.md",
         "docs/HARDENING.md",
         "docs/BUILDING.md",
+        "docs/EXCLUSIONS.md",
         "patches/chromiumos/SERIES",
         "patches/chromiumos/0001-oobe-local-offline-accounts.patch",
         "patches/chromiumos/0002-update-engine-offutt-pinning.patch",
         "patches/chromiumos/0003-disable-telemetry-metrics-rlz.patch",
         "patches/chromiumos/0004-chromium-vanadium-hardening.patch",
+        "patches/chromiumos/0005-degoogle-captive-portal-and-time.patch",
         "gn/chromium-titanium.args",
     ]
     for rel in required:
@@ -250,8 +340,10 @@ def main() -> int:
     errors: list[str] = []
     check_required_files(errors)
     check_json_policies(errors)
+    check_gn_args(errors)
     check_manifest(errors)
     check_kernel_config(errors)
+    check_package_masks_and_profiles(errors)
     check_shell_scripts(errors)
     check_offutt_and_degoogling(errors)
     check_firewall(errors)
@@ -262,7 +354,7 @@ def main() -> int:
         print(f"Verification failed with {len(errors)} error(s).", file=sys.stderr)
         return 1
 
-    print("[OK] TitaniumOS repository verification passed (JSON policies, XML manifest, Kconfig, scripts, Offutt pinning, firewall).")
+    print("[OK] TitaniumOS repository verification passed (JSON policies, GN args, XML manifest, Kconfig, masks/profiles, scripts, Offutt pinning, firewall).")
     return 0
 
 

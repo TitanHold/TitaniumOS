@@ -18,3 +18,9 @@ TitaniumOS (`amd64-titanium`) builds directly on upstream ChromiumOS (`amd64-gen
 ## Userspace Allocator Strategy
 
 Chromium's renderer and browser processes already use **PartitionAlloc** with **BackupRefPtr (MiraclePtr)** enabled at build time (`gn/chromium-titanium.args`). Applying `LD_PRELOAD=libhardened_malloc.so` globally across `/etc/ld.so.preload` would conflict with PartitionAlloc. Instead, TitaniumOS installs GrapheneOS `hardened_malloc` (`CONFIG_SEAL_METADATA=true`) and provides `/usr/bin/with-hardened-malloc` plus a daemon target list (`/etc/titaniumos/hardened-malloc-daemons.list`) for security-sensitive system daemons (`update_engine`, `shill`, `cryptohomed`, `chapsd`, `crosvm`, `trunksd`, `attestationd`).
+
+## Profiles & Reduced Attack Surface
+
+- **Default Workstation Profile (`profiles/base`)**: Drops all Tier 1 telemetry, cloud, enterprise AD/SMB, Chromebook MCU, 32-bit syscall compat, and PDFium V8/XFA code, plus Tier 2 hardened defaults (`-bluetooth -cups -scanner -camera -thunderbolt`, USBGuard peripheral allowlisting, NTS-authenticated `chrony`).
+- **Browser-Appliance Profile (`profiles/appliance`)**: Inherits `profiles/base` and strips `kvm_host`, `crosvm`, `vm_host_tools`, `chunnel`, `seneschal`, and `termina-dlc` when Linux guest VMs are not required.
+- See [EXCLUSIONS.md](EXCLUSIONS.md) for the complete exclusion list and preserved sandboxing invariants (`CONFIG_USER_NS`, `CONFIG_SECCOMP_FILTER`, `minijail`, TPM2 `cryptohomed`).

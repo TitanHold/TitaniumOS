@@ -1,0 +1,4 @@
+# Copyright (c) 2026 Andrew D. Paolucci
+# Browser-Appliance profile: removes KVM/crosvm guest VM host capabilities completely.
+
+USE="${USE} -kvm_host -crosvm -vm_host -crosvm_strict_isolation"

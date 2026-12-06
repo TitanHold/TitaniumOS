@@ -36,6 +36,7 @@
   "DefaultFileSystemWriteGuardSetting": 2,
   "DefaultHidGuardSetting": 2,
   "DefaultNotificationsSetting": 2,
+  "DefaultPopupsSetting": 2,
   "Disable3DAPIs": true,
   "RemoteAccessHostAllowRemoteAccessConnections": false,
   "EnableMediaRouter": false,
@@ -43,5 +44,17 @@
   "SpellCheckServiceEnabled": false,
   "TranslateEnabled": false,
   "PromotionalTabsEnabled": false,
-  "ShoppingListEnabled": false
+  "ShoppingListEnabled": false,
+  "ExtensionInstallBlocklist": [
+    "*"
+  ],
+  "PrintingEnabled": false,
+  "VideoCaptureAllowed": false,
+  "AudioCaptureAllowed": false,
+  "AssistantEnabled": false,
+  "NearbyShareAllowed": false,
+  "PhoneHubAllowed": false,
+  "SmartLockSigninAllowed": false,
+  "InstantTetheringAllowed": false,
+  "ExternalStorageDisabled": true
 }

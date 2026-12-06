@@ -1,6 +1,7 @@
 # Per-package USE configuration for TitaniumOS (amd64-titanium)
 
-chromeos-base/chromeos-chrome -google_apis -crash_reporting -rlz cfi
+chromeos-base/chromeos-chrome -google_apis -crash_reporting -rlz -assistant -bluetooth -cups -nearby -nacl cfi
+chromeos-base/cros-disks -rar -zip -ntfs
 chromeos-base/update_engine offutt_updates -p2p
 chromeos-base/metrics -metrics_uploader
 chromeos-base/crosvm seccomp

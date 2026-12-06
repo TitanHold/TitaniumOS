@@ -8,8 +8,18 @@ BOARD_COMPILER_FLAGS="-march=x86-64-v2"
 BOARD_USE="amd64-titanium"
 
 # TitaniumOS hardening & de-Googling USE flags
-USE="${USE} hardened seccomp tpm2 cfi hardened_malloc offutt_updates crosvm_strict_isolation"
-USE="${USE} -metrics_uploader -rlz -crash_reporting -google_apis -feedback -chromecast -arc"
+USE="${USE} hardened seccomp tpm2 cfi hardened_malloc offutt_updates crosvm_strict_isolation usbguard"
+
+# Tier 1 exclusions: telemetry, Google identity/cloud services, enterprise/AD,
+# dead hardware/hibernate, LAN discovery, and ChromeOS cross-device bridges
+USE="${USE} -metrics_uploader -rlz -crash_reporting -google_apis -feedback -chromecast"
+USE="${USE} -arc -arcvm -arcpp -featured -ml_service -ondevice_speech -ondevice_text_suggestions"
+USE="${USE} -federated_service -kerberos -samba -diagnostics -avahi -zeroconf -hiberman"
+USE="${USE} -cros_ec -ec_efs -hammerd -hps -nearby -phonehub -smart_lock -fast_pair"
+USE="${USE} -assistant -cellular -modemmanager -fusebox"
+
+# Tier 2 hardened defaults (re-enable selectively in custom sub-profiles if needed)
+USE="${USE} -bluetooth -cups -scanner -camera -thunderbolt"
 
 # Hardened toolchain flags applied across board packages
 TITANIUMOS_HARDEN_CFLAGS="-fstack-protector-strong -D_FORTIFY_SOURCE=3 -fstack-clash-protection -fcf-protection=full"

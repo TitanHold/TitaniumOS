@@ -31,8 +31,39 @@ enable_widevine = false
 proprietary_codecs = false
 ffmpeg_branding = "Chromium"
 
-# Safe Browsing / cloud lookups disabled by default unless opted into offline lists
+# Safe Browsing / cloud lookups & captive portal Google probes disabled
 safe_browsing_mode = 0
+enable_captive_portal_detection = false
+
+# Tier 1 high-CVE Chromium & ChromeOS Ash subsystem exclusions
+pdf_enable_v8 = false
+pdf_enable_xfa = false
+enable_nacl = false
+enable_plugins = false
+enable_ppapi = false
+enable_assistant = false
+enable_cros_libassistant = false
+enable_soda = false
+enable_speech_service = false
+enable_web_speech = false
+enable_nearby_sharing = false
+enable_phonehub = false
+enable_fast_pair = false
+enable_smart_lock = false
+enable_service_discovery = false
+enable_dial_discovery = false
+enable_cast_receiver = false
+enable_vr = false
+enable_openxr = false
+enable_background_mode = false
+enable_background_contents = false
+enable_supervised_users = false
+use_kerberos = false
+
+# Tier 2 hardened defaults (printing disabled by default)
+enable_printing = false
+enable_print_preview = false
+use_cups = false
 
 # Strict site isolation & sandbox enforcement
 use_seccomp_bpf = true

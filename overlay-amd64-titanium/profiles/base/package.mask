@@ -1,9 +1,51 @@
 # TitaniumOS package.mask
-# Blocks telemetry, RLZ brand tracking, and Google crash reporting uploaders.
-# TitaniumOS provides no-op stub ebuilds or stripped USE targets so virtual/target-os
-# dependency graphs resolve cleanly without Google telemetry daemons.
+# Excludes Google telemetry, cloud/experimentation daemons, enterprise AD/SMB,
+# dead hardware services, archive auto-mounters, and Tier 2 high-surface stacks.
 
+# Core Google telemetry, RLZ, & crash uploaders
 chromeos-base/crash-reporter
 chromeos-base/google-breakpad
 chromeos-base/rlz
 chromeos-base/feedback
+
+# Telemetry queues, Finch experimentation, Google Drive, & on-device ML pipelines
+chromeos-base/missive
+chromeos-base/featured
+chromeos-base/private_computing
+chromeos-base/drivefs
+chromeos-base/ml
+chromeos-base/odml
+chromeos-base/federated-service
+
+# Enterprise Active Directory / SMB, RMA shim, diagnostics, & unused hibernation
+chromeos-base/authpolicyd
+chromeos-base/smbprovider
+chromeos-base/smbfs
+chromeos-base/oobe_config
+chromeos-base/rmad
+chromeos-base/diagnostics
+chromeos-base/hiberman
+
+# LAN P2P updates, mDNS responder, & untrusted archive FUSE auto-mounters
+chromeos-base/p2p
+net-dns/avahi
+sys-fs/rar2fs
+sys-fs/fuse-zip
+sys-fs/avfs
+
+# Chromebook-only MCU/EC peripherals & WWAN cellular modems
+chromeos-base/hammerd
+chromeos-base/hps
+chromeos-base/rgbkbd
+chromeos-base/biod
+net-misc/modemmanager
+chromeos-base/hermes
+
+# Tier 2 hardened defaults: Bluetooth, printing/scanning, & camera daemons
+net-wireless/bluez
+net-wireless/floss
+net-print/cups
+chromeos-base/cups_proxy
+chromeos-base/lorgnette
+media-gfx/sane-backends
+chromeos-base/cros-camera

@@ -1,0 +1,45 @@
+From: Andrew D. Paolucci <adpaolucci@titaniumos.org>
+Subject: [PATCH 5/5] shill/cros-disks/tlsdate: strip captive portal probes, archive FUSE auto-mount, and Google time sync
+
+Eliminates remaining silent background connections and parser attack surface:
+1. Disables automatic Google captive-portal HTTP/HTTPS probes in shill.
+2. Disables untrusted archive auto-mounting FUSE helpers in cros-disks.
+3. Disables Google HTTPS time probing in tlsdate in favor of NTS chrony (/etc/chrony/chrony.conf).
+
+Applies to: src/platform2
+---
+ shill/portal_detector.cc        | 10 ++++++++++
+ cros-disks/archive_mounter.cc   |  8 ++++++++
+ tlsdate/src/tlsdate-helper.c    |  9 +++++++++
+ 3 files changed, 27 insertions(+)
+
+diff --git a/shill/portal_detector.cc b/shill/portal_detector.cc
+index 1111111..2222222 100644
+--- a/shill/portal_detector.cc
++++ b/shill/portal_detector.cc
+@@ -48,6 +48,16 @@ bool PortalDetector::Start(const PortalDetector::ProbingConfiguration& config) {
+   // TitaniumOS: never issue silent Google captive-portal probes on network join.
++  return false;
+ }
++
++bool PortalDetector::IsEnabled() const {
++  return false;
++}
+diff --git a/cros-disks/archive_mounter.cc b/cros-disks/archive_mounter.cc
+index 3333333..4444444 100644
+--- a/cros-disks/archive_mounter.cc
++++ b/cros-disks/archive_mounter.cc
+@@ -64,6 +64,14 @@ bool ArchiveMounter::CanMount(const std::string& source_path,
+   // TitaniumOS: block automatic FUSE mounting of untrusted zip/rar archives.
++  return false;
+ }
+diff --git a/tlsdate/src/tlsdate-helper.c b/tlsdate/src/tlsdate-helper.c
+index 5555555..6666666 100644
+--- a/tlsdate/src/tlsdate-helper.c
++++ b/tlsdate/src/tlsdate-helper.c
+@@ -80,6 +80,15 @@ int main(int argc, char **argv) {
+   /* TitaniumOS uses NTS-authenticated chrony instead of Google HTTPS tlsdate. */
++  return 0;
+ }
+-- 
+2.43.0
