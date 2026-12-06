@@ -1,0 +1,86 @@
+{
+  "_comment": "See http://www.chromium.org/chromium-os/developer-guide/disk-layout-format",
+  "parent": "legacy_disk_layout.json",
+  "layouts": {
+    "common": [
+      {
+        "num": 2,
+        "size": "64 MiB"
+      },
+      {
+        "num": 4,
+        "size": "64 MiB"
+      },
+      {
+        "num": 12,
+        "size": "128 MiB"
+      },
+      {
+        "num": 3,
+        "fs_format": "ext4",
+        "fs_options": {
+          "ext4": "-O ^has_journal,^metadata_csum -i 65536"
+        }
+      }
+    ],
+    "base": [
+      {
+        "num": 3,
+        "fs_size": "2000 MiB"
+      },
+      {
+        "num": 1,
+        "size": "8 GiB"
+      }
+    ],
+    "usb": [
+      {
+        "num": 3,
+        "fs_size": "2000 MiB"
+      },
+      {
+        "num": 1,
+        "size": "8 GiB"
+      }
+    ],
+    "usb-updatable": [
+      {
+        "num": 3,
+        "fs_size": "2000 MiB"
+      },
+      {
+        "num": 1,
+        "size": "8 GiB"
+      }
+    ],
+    "factory_install": [
+      {
+        "num": 3,
+        "size": "560 MiB",
+        "fs_size": "552 MiB"
+      },
+      {
+        "num": 1,
+        "size": "200 MiB"
+      }
+    ],
+    "recovery": [
+      {
+        "num": 3,
+        "fs_size": "2000 MiB"
+      }
+    ],
+    "4gb-rootfs": [
+      {
+        "num": 1,
+        "size": "8 GiB"
+      }
+    ],
+    "16gb-rootfs": [
+      {
+        "num": 1,
+        "size": "9 GiB"
+      }
+    ]
+  }
+}

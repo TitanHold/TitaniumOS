@@ -1,5 +1,8 @@
-From: Andrew D. Paolucci <adpaolucci@titaniumos.org>
-Subject: [PATCH 1/4] cryptohome/login_manager: enforce offline local-only accounts without Gaia OAuth
+From 0c0a723e174a0074afaae738e69af850675ae82e Mon Sep 17 00:00:00 2001
+From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
+Date: Sun, 6 Dec 2026 03:18:05 -0500
+Subject: [PATCH] cryptohome/login_manager: enforce offline local-only accounts
+ without Gaia OAuth
 
 Configures ChromiumOS login_manager and cryptohome UserDataAuth to create
 and authenticate TPM2-backed local password/PIN AuthFactors directly during
@@ -8,39 +11,70 @@ key escrow.
 
 Applies to: src/platform2
 ---
- cryptohome/userdataauth.cc                  | 15 +++++++++++++++
- login_manager/chrome_setup.cc               | 10 ++++++++++
- 2 files changed, 25 insertions(+)
+ cryptohome/userdataauth.cc    | 14 ++++++++++++++
+ cryptohome/userdataauth.h     |  4 ++++
+ login_manager/chrome_setup.cc |  8 ++++++++
+ 3 files changed, 26 insertions(+)
 
 diff --git a/cryptohome/userdataauth.cc b/cryptohome/userdataauth.cc
-index 1111111..2222222 100644
+index e6c8196..6a33344 100644
 --- a/cryptohome/userdataauth.cc
 +++ b/cryptohome/userdataauth.cc
-@@ -120,6 +120,21 @@ void UserDataAuth::Initialize() {
-   // TitaniumOS: bind user home vault exclusively to local TPM2 PCR-sealed
-   // AuthFactors and scrypt passphrase derivation; prohibit remote Gaia escrow.
-+  allow_gaia_auth_factors_ = false;
-+  require_local_auth_factor_ = true;
- }
+@@ -3300,6 +3300,20 @@ void UserDataAuth::AddAuthFactorWithSession(
+             user_data_auth::CRYPTOHOME_ERROR_UNAUTHENTICATED_AUTH_SESSION));
+     return;
+   }
++  // TitaniumOS: bind user home vault exclusively to local TPM2 PCR-sealed
++  // AuthFactors and prohibit cloud/Gaia cryptohome recovery escrow factors.
++  if (IsLocalAccountOnlyMode() &&
++      request.auth_factor().type() ==
++          user_data_auth::AUTH_FACTOR_TYPE_CRYPTOHOME_RECOVERY) {
++    LOG(WARNING) << "TitaniumOS: blocking cloud cryptohome recovery AuthFactor.";
++    ReplyWithError(
++        std::move(on_done_wrapped_with_signal_), reply,
++        MakeStatus<CryptohomeError>(
++            CRYPTOHOME_ERR_LOC(kLocUserDataAuthUnauthedInAddAuthFactor),
++            ErrorActionSet({PossibleAction::kDevCheckUnexpectedState}),
++            user_data_auth::CRYPTOHOME_ERROR_INVALID_ARGUMENT));
++    return;
++  }
+   const Username& username = auth_session->username();
+   session_decrypt->AddAuthFactor(
+       request,
+diff --git a/cryptohome/userdataauth.h b/cryptohome/userdataauth.h
+index 37df657..04b0397 100644
+--- a/cryptohome/userdataauth.h
++++ b/cryptohome/userdataauth.h
+@@ -144,6 +144,10 @@ class UserDataAuth {
+   bool IsMounted(const Username& username = Username(),
+                  bool* is_ephemeral_out = nullptr);
+ 
++  // TitaniumOS: returns true when local-only offline cryptohome mode is
++  // enforced across all persistent user vaults.
++  bool IsLocalAccountOnlyMode() const { return true; }
 +
-+bool UserDataAuth::IsLocalAccountOnlyMode() const {
-+  // TitaniumOS enforces local-only offline cryptohome creation across all
-+  // non-ephemeral user profiles.
-+  return true;
-+}
+   // If the user mount does not exist or is ephemeral, function
+   // will return INVALID_ARGUMENT error. When the mount exists, the function
+   // will return the appropriate encryption type.
 diff --git a/login_manager/chrome_setup.cc b/login_manager/chrome_setup.cc
-index 3333333..4444444 100644
+index 4dc797c..959688a 100644
 --- a/login_manager/chrome_setup.cc
 +++ b/login_manager/chrome_setup.cc
-@@ -240,6 +240,16 @@ void PerformChromeSetup(ChromiumCommandBuilder* builder) {
-   // TitaniumOS: route OOBE straight to local offline account provisioning,
-   // stripping Gaia endpoints and online OAuth account sync flows.
+@@ -404,6 +404,14 @@ void AddUiFlags(ChromiumCommandBuilder* builder,
+ 
+   builder->AddArg("--login-manager");
+   builder->AddArg("--login-profile=user");
++  // TitaniumOS: route OOBE straight to local offline account provisioning,
++  // stripping Gaia endpoints and online OAuth account sync flows.
 +  builder->AddArg("--disable-gaia-services");
-+  builder->AddArg("--oobe-skip-to-login");
-+  builder->AddArg("--login-profile=user");
 +  builder->AddArg("--disable-cloud-import");
 +  builder->AddArg("--disable-sync");
-+  builder->AddArg("--enable-local-account-creation");
- }
++  if (!builder->UseFlagIsSet("oobe_skip_to_login")) {
++    builder->AddArg("--oobe-skip-to-login");
++  }
+ 
+   if (builder->UseFlagIsSet("natural_scroll_default")) {
+     builder->AddArg("--enable-natural-scroll-default");
 -- 
 2.43.0
+

@@ -4,13 +4,14 @@
 EAPI=7
 
 DESCRIPTION="TitaniumOS virtual OS target extending amd64-generic"
+HOMEPAGE="https://titaniumos.org"
+LICENSE="metapackage"
 SLOT="0"
 KEYWORDS="amd64"
 
 RDEPEND="
+	virtual/target-chromium-os
 	chromeos-base/titaniumos-base
-	chromeos-base/chromeos-chrome
-	chromeos-base/update_engine
 	net-firewall/nftables
 	sys-apps/flashrom
 "

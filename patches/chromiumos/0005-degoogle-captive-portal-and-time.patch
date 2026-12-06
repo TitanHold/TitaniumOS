@@ -1,45 +1,79 @@
-From: Andrew D. Paolucci <adpaolucci@titaniumos.org>
-Subject: [PATCH 5/5] shill/cros-disks/tlsdate: strip captive portal probes, archive FUSE auto-mount, and Google time sync
+From 259d19737250afe8f6f44c88a1ba1f262dad092d Mon Sep 17 00:00:00 2001
+From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
+Date: Sun, 6 Dec 2026 03:18:06 -0500
+Subject: [PATCH] shill/cros-disks: strip captive portal probes and archive
+ FUSE auto-mount
 
-Eliminates remaining silent background connections and parser attack surface:
-1. Disables automatic Google captive-portal HTTP/HTTPS probes in shill.
-2. Disables untrusted archive auto-mounting FUSE helpers in cros-disks.
-3. Disables Google HTTPS time probing in tlsdate in favor of NTS chrony (/etc/chrony/chrony.conf).
+Eliminates silent Google captive-portal network probes in shill and blocks
+untrusted archive auto-mounting FUSE helpers in cros-disks.
+(Google HTTPS tlsdate is replaced by NTS-authenticated chrony via
+titaniumos-hardening.)
 
 Applies to: src/platform2
 ---
- shill/portal_detector.cc        | 10 ++++++++++
- cros-disks/archive_mounter.cc   |  8 ++++++++
- tlsdate/src/tlsdate-helper.c    |  9 +++++++++
- 3 files changed, 27 insertions(+)
+ cros-disks/archive_mounter.cc    |  2 +-
+ shill/network/portal_detector.cc | 10 ++++++++++
+ shill/network/portal_detector.h  |  5 ++++-
+ 3 files changed, 15 insertions(+), 2 deletions(-)
 
-diff --git a/shill/portal_detector.cc b/shill/portal_detector.cc
-index 1111111..2222222 100644
---- a/shill/portal_detector.cc
-+++ b/shill/portal_detector.cc
-@@ -48,6 +48,16 @@ bool PortalDetector::Start(const PortalDetector::ProbingConfiguration& config) {
-   // TitaniumOS: never issue silent Google captive-portal probes on network join.
-+  return false;
- }
-+
-+bool PortalDetector::IsEnabled() const {
-+  return false;
-+}
 diff --git a/cros-disks/archive_mounter.cc b/cros-disks/archive_mounter.cc
-index 3333333..4444444 100644
+index e32126d..4254614 100644
 --- a/cros-disks/archive_mounter.cc
 +++ b/cros-disks/archive_mounter.cc
-@@ -64,6 +64,14 @@ bool ArchiveMounter::CanMount(const std::string& source_path,
-   // TitaniumOS: block automatic FUSE mounting of untrusted zip/rar archives.
-+  return false;
+@@ -56,8 +56,8 @@ bool ArchiveMounter::CanMount(const std::string& source,
+   if (path.IsAbsolute() && base::CompareCaseInsensitiveASCII(
+                                path.FinalExtension(), extension_) == 0) {
+     *suggested_dir_name = path.BaseName();
+-    return true;
+   }
++  // TitaniumOS: block automatic FUSE mounting of untrusted zip/rar archives.
+   return false;
  }
-diff --git a/tlsdate/src/tlsdate-helper.c b/tlsdate/src/tlsdate-helper.c
-index 5555555..6666666 100644
---- a/tlsdate/src/tlsdate-helper.c
-+++ b/tlsdate/src/tlsdate-helper.c
-@@ -80,6 +80,15 @@ int main(int argc, char **argv) {
-   /* TitaniumOS uses NTS-authenticated chrony instead of Google HTTPS tlsdate. */
-+  return 0;
- }
+ 
+diff --git a/shill/network/portal_detector.cc b/shill/network/portal_detector.cc
+index ebdb286..f1202a4 100644
+--- a/shill/network/portal_detector.cc
++++ b/shill/network/portal_detector.cc
+@@ -145,6 +145,16 @@ void PortalDetector::Start(bool http_only,
+   result_->num_attempts = attempt_count_;
+   result_->ip_family = ip_family;
+   result_callback_ = std::move(callback);
++  if (!IsEnabled()) {
++    // TitaniumOS: never issue silent Google captive-portal probes on network join.
++    result_->http_result = ProbeResult::kSuccess;
++    result_->http_status_code = 204;
++    if (!http_only) {
++      result_->https_result = ProbeResult::kSuccess;
++    }
++    StopTrialIfComplete(*result_);
++    return;
++  }
+   const base::TimeTicks start_time = base::TimeTicks::Now();
+   StartHttpProbe(start_time, dns_list);
+   if (!http_only) {
+diff --git a/shill/network/portal_detector.h b/shill/network/portal_detector.h
+index 04f9ec1..d1a4c25 100644
+--- a/shill/network/portal_detector.h
++++ b/shill/network/portal_detector.h
+@@ -76,7 +76,7 @@ class PortalDetector {
+       "https://clients3.google.com/generate_204"};
+   // Default comma separated list of technologies for which portal detection is
+   // enabled.
+-  static constexpr char kDefaultCheckPortalList[] = "ethernet,wifi,cellular";
++  static constexpr char kDefaultCheckPortalList[] = "";
+ 
+   // List of URLs to use for portal detection probes.
+   struct ProbingConfiguration {
+@@ -269,6 +269,9 @@ class PortalDetector {
+   // Returns the total number of detection attempts scheduled so far.
+   mockable int attempt_count() const { return attempt_count_; }
+ 
++  // TitaniumOS: captive-portal probing is disabled.
++  bool IsEnabled() const { return false; }
++
+   // To use in unit tests only.
+   void set_probing_configuration_for_testing(
+       const ProbingConfiguration& probing_configuration) {
 -- 
 2.43.0
+

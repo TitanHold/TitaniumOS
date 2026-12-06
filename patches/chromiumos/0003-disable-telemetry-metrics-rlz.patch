@@ -1,39 +1,103 @@
-From: Andrew D. Paolucci <adpaolucci@titaniumos.org>
-Subject: [PATCH 3/4] metrics/crash-reporter: disable telemetry uploaders, UMA, and RLZ
+From cb703e190c114b010eef779ee4e2a3a1764f0ec1 Mon Sep 17 00:00:00 2001
+From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
+Date: Sun, 6 Dec 2026 03:18:05 -0500
+Subject: [PATCH] metrics/crash-reporter: disable telemetry uploaders, UMA, and
+ crash upload
 
-Turns metrics_daemon UMA reporting, crash-reporter external upload, and
-RLZ partner ping daemons into local no-ops so zero telemetry leaves the host.
+Turns metrics_daemon UMA reporting and crash-reporter external upload
+into local no-ops so zero telemetry leaves the host.
 
 Applies to: src/platform2
 ---
- metrics/metrics_daemon.cc                | 11 +++++++++++
- crash-reporter/crash_sender.cc           |  8 ++++++++
- 2 files changed, 19 insertions(+)
+ crash-reporter/crash_sender.cc |  7 +++++++
+ metrics/metrics_daemon.cc      | 31 +++++++++++++------------------
+ 2 files changed, 20 insertions(+), 18 deletions(-)
 
-diff --git a/metrics/metrics_daemon.cc b/metrics/metrics_daemon.cc
-index 1111111..2222222 100644
---- a/metrics/metrics_daemon.cc
-+++ b/metrics/metrics_daemon.cc
-@@ -85,6 +85,17 @@ bool MetricsDaemon::UploadSample() {
-   // TitaniumOS: never stage or transmit UMA/metrics samples externally.
-+  LOG(INFO) << "Metrics upload suppressed by TitaniumOS policy.";
-+  return true;
- }
-+
-+bool MetricsDaemon::IsGuestModeOrConsentDisabled() const {
-+  return true;
-+}
 diff --git a/crash-reporter/crash_sender.cc b/crash-reporter/crash_sender.cc
-index 3333333..4444444 100644
+index c23f8a2..3478ed4 100644
 --- a/crash-reporter/crash_sender.cc
 +++ b/crash-reporter/crash_sender.cc
-@@ -42,6 +42,14 @@ int main(int argc, char* argv[]) {
-   // TitaniumOS: block all crash dump transmission while preserving optional
-   // local-only diagnostic inspection when explicitly invoked by the owner.
-+  if (!FLAGS_dry_run) {
+@@ -122,6 +122,13 @@ int RunChildMain(int argc, const char* argv[]) {
+   util::CommandLineFlags flags;
+   util::ParseCommandLine(argc, argv, &flags);
+ 
++  // TitaniumOS: block all crash dump transmission while preserving optional
++  // local-only dry_run inspection when explicitly invoked by the owner.
++  if (!flags.dry_run) {
 +    LOG(INFO) << "crash_sender upload permanently disabled on TitaniumOS.";
-+    return 0;
++    return EXIT_SUCCESS;
 +  }
++
+   if (util::DoesPauseFileExist() && !flags.ignore_pause_file) {
+     // Ignore pause file in dry_run mode. This is a bit of a workaround for
+     // health.MonitorUnuploadedCrashEvent. We do it because:
+diff --git a/metrics/metrics_daemon.cc b/metrics/metrics_daemon.cc
+index d862f71..f141c58 100644
+--- a/metrics/metrics_daemon.cc
++++ b/metrics/metrics_daemon.cc
+@@ -301,11 +301,8 @@ int MetricsDaemon::Run() {
  }
+ 
+ void MetricsDaemon::RunUploaderTest() {
+-  upload_service_.reset(new UploadService(
+-      new SystemProfileCache(true, config_root_), metrics_lib_, server_));
+-  upload_service_->Init(upload_interval_, metrics_file_, metrics_dir_,
+-                        early_metrics_dir_, true /* uploads_enabled */);
+-  upload_service_->UploadEvent();
++  // TitaniumOS: never stage or transmit UMA/metrics samples externally.
++  LOG(INFO) << "Metrics upload suppressed by TitaniumOS policy.";
+ }
+ 
+ uint32_t MetricsDaemon::GetOsVersionHash() {
+@@ -549,13 +546,13 @@ int MetricsDaemon::OnInit() {
+ 
+   if (uploader_active_) {
+     bool is_official = IsOnOfficialBuild();
+-    LOG(INFO) << "uploader enabled"
+-              << (is_official ? "" : " (dummy mode for unofficial build)");
++    LOG(INFO) << "uploader disabled by TitaniumOS policy"
++              << (is_official ? "" : " (unofficial build)");
+     upload_service_.reset(
+         new UploadService(new SystemProfileCache(), metrics_lib_, server_));
+     upload_service_->Init(upload_interval_, metrics_file_, metrics_dir_,
+                           early_metrics_dir_,
+-                          /* uploads_enabled */ is_official);
++                          /* uploads_enabled */ false);
+   }
+ 
+   return EX_OK;
+@@ -1382,8 +1379,9 @@ bool MetricsDaemon::ProcessMemuse(const string& meminfo_raw) {
+ }
+ 
+ void MetricsDaemon::SendSample(
+-    const string& name, int sample, int min, int max, int nbuckets) {
+-  metrics_lib_->SendToUMA(name, sample, min, max, nbuckets);
++    const string& /*name*/, int /*sample*/, int /*min*/, int /*max*/,
++    int /*nbuckets*/) {
++  // TitaniumOS: never stage or transmit UMA/metrics samples externally.
+ }
+ 
+ void MetricsDaemon::SendKernelCrashesCumulativeCountStats() {
+@@ -1532,14 +1530,11 @@ void MetricsDaemon::SendFdCount() {
+   ProcessFileNr(file_nr_raw);
+ }
+ 
+-void MetricsDaemon::SendLinearSample(const string& name,
+-                                     int sample,
+-                                     int max,
+-                                     int nbuckets) {
+-  // TODO(semenzato): add a proper linear histogram to the Chrome external
+-  // metrics API.
+-  LOG_IF(FATAL, nbuckets != max + 1) << "unsupported histogram scale";
+-  metrics_lib_->SendEnumToUMA(name, sample, max);
++void MetricsDaemon::SendLinearSample(const string& /*name*/,
++                                     int /*sample*/,
++                                     int /*max*/,
++                                     int /*nbuckets*/) {
++  // TitaniumOS: never stage or transmit UMA/metrics samples externally.
+ }
+ 
+ void MetricsDaemon::SendCroutonStats() {
 -- 
 2.43.0
+

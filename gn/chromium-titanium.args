@@ -67,4 +67,3 @@ use_cups = false
 
 # Strict site isolation & sandbox enforcement
 use_seccomp_bpf = true
-use_linux_boot_config = true

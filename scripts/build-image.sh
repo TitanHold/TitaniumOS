@@ -11,7 +11,10 @@ VERSION="$(date -u +%Y.%m.%d).0"
 CHANNEL="stable"
 PUBLISH_CATALOG=""
 STORAGE_DIR=""
-ALLOW_DEV_KEYS="false"
+OFFUTT_CTL="${OFFUTT_CTL:-}"
+JOBS=""
+WITH_DEBUG="false"
+REUSE_EXISTING_IMAGE="false"
 
 usage() {
   cat <<'EOF'
@@ -24,6 +27,10 @@ Options:
   --channel <name>          Release channel: stable|beta|alpha|canary (default: stable)
   --catalog <file>          Optional Offutt catalog.json to publish payload into
   --storage-dir <dir>       Optional Offutt payload storage directory
+  --offutt-ctl <path>       Optional path to offutt-ctl binary
+  --jobs <N>                Optional parallel build jobs (--jobs / MAKEOPTS=-jN)
+  --withdebug               Build with debug binpkgs enabled (default: --no-withdebug)
+  --reuse-existing-image    Skip [4/6] and sign existing chromiumos_base_image.bin
 EOF
 }
 
@@ -35,9 +42,13 @@ while [[ $# -gt 0 ]]; do
     --channel) CHANNEL="${2:?}"; shift 2 ;;
     --catalog) PUBLISH_CATALOG="${2:?}"; shift 2 ;;
     --storage-dir) STORAGE_DIR="${2:?}"; shift 2 ;;
+    --offutt-ctl) OFFUTT_CTL="${2:?}"; shift 2 ;;
+    --jobs) JOBS="${2:?}"; shift 2 ;;
+    --withdebug) WITH_DEBUG="true"; shift ;;
+    --reuse-existing-image) REUSE_EXISTING_IMAGE="true"; shift ;;
     -h|--help) usage; exit 0 ;;
     *)
-      if [[ "$1" == *"noenable_rootfs_verification"* ]]; then
+      if [[ "$1" == *"noenable_rootfs_verification"* || "$1" == *"no-enable-rootfs-verification"* ]]; then
         echo "SECURITY ERROR: Disabling rootfs dm-verity verification is prohibited in TitaniumOS." >&2
         exit 1
       fi
@@ -53,6 +64,22 @@ if [[ -z "${CROS_ROOT}" || -z "${KEYS_DIR}" ]]; then
   exit 2
 fi
 
+if [[ -n "${JOBS}" && ! "${JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: --jobs must be a positive integer (got '${JOBS}')" >&2
+  exit 2
+fi
+
+if [[ ! -d "${CROS_ROOT}" ]]; then
+  echo "Error: --cros-root directory does not exist: ${CROS_ROOT}" >&2
+  exit 1
+fi
+if [[ ! -d "${KEYS_DIR}" ]]; then
+  echo "Error: --keys-dir directory does not exist: ${KEYS_DIR}" >&2
+  exit 1
+fi
+
+CROS_ROOT="$(cd "${CROS_ROOT}" && pwd)"
+KEYS_DIR="$(cd "${KEYS_DIR}" && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -77,33 +104,174 @@ if [[ ! -d "${CROS_ROOT}/src/scripts" ]]; then
   exit 1
 fi
 
-echo "[1/6] Linking TitaniumOS overlay and kernel/GN configurations..."
-ln -sfn "${REPO_ROOT}/overlay-amd64-titanium" \
-  "${CROS_ROOT}/src/overlays/overlay-${BOARD}"
+SIGNING_STAGE_DIR="${CROS_ROOT}/.cache/titaniumos-signing"
+cleanup_staging() {
+  rm -rf "${SIGNING_STAGE_DIR}"
+}
+trap cleanup_staging EXIT
+
+echo "[1/6] Linking TitaniumOS overlay (relative symlink for cros_sdk)..."
+OVERLAY_SRC="${REPO_ROOT}/overlay-amd64-titanium"
+OVERLAY_LINK="${CROS_ROOT}/src/overlays/overlay-${BOARD}"
+if command -v realpath >/dev/null 2>&1; then
+  OVERLAY_REL="$(realpath --relative-to="${CROS_ROOT}/src/overlays" "${OVERLAY_SRC}")"
+else
+  OVERLAY_REL="$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "${OVERLAY_SRC}" "${CROS_ROOT}/src/overlays")"
+fi
+ln -sfn "${OVERLAY_REL}" "${OVERLAY_LINK}"
 
 echo "[2/6] Applying TitaniumOS patch series..."
 "${SCRIPT_DIR}/apply-patches.sh" "${CROS_ROOT}"
 
-echo "[3/6] Installing Offutt public verification keys into overlay sysroot..."
-OFFUTT_FILES_DIR="${REPO_ROOT}/overlay-amd64-titanium/chromeos-base/titaniumos-offutt-config/files"
+echo "[3/6] Staging Offutt public verification keys & board hardening configs..."
+OFFUTT_STAGE_DIR="${CROS_ROOT}/.cache/titaniumos-offutt-keys"
+mkdir -p "${OFFUTT_STAGE_DIR}"
 install -m 0644 "${KEYS_DIR}/offutt/update-payload-key.pub.pem" \
-  "${OFFUTT_FILES_DIR}/update-payload-key.pub.pem"
+  "${OFFUTT_STAGE_DIR}/update-payload-key.pub.pem"
 install -m 0644 "${KEYS_DIR}/offutt/offutt-ed25519.pub" \
-  "${OFFUTT_FILES_DIR}/offutt-ed25519.pub"
+  "${OFFUTT_STAGE_DIR}/offutt-ed25519.pub"
 install -m 0644 "${KEYS_DIR}/offutt/offutt-mldsa87.pub" \
-  "${OFFUTT_FILES_DIR}/offutt-mldsa87.pub"
+  "${OFFUTT_STAGE_DIR}/offutt-mldsa87.pub"
 
-echo "[4/6] Building packages and verified base image inside cros_sdk (BOARD=${BOARD})..."
-export CHROMEOS_VERSION_STRING="${VERSION}"
-(
-  cd "${CROS_ROOT}"
-  cros_sdk -- setup_board --board="${BOARD}"
-  cros_sdk -- build_packages --board="${BOARD}" --nowithdebug
-  cros_sdk -- build_image --board="${BOARD}" \
-    --enable_rootfs_verification \
-    --noenable_boot_cache \
-    base
-)
+KCONFIG_SRC="${REPO_ROOT}/kernel/configs/titaniumos-amd64-hardening.config"
+KCONFIG_STAGE="${CROS_ROOT}/.cache/titaniumos-kernel-hardening.config"
+if [[ -f "${KCONFIG_SRC}" ]]; then
+  install -m 0644 "${KCONFIG_SRC}" "${KCONFIG_STAGE}"
+fi
+
+GN_ARGS_FILE="${REPO_ROOT}/gn/chromium-titanium.args"
+EXTRA_GN_ARGS_VAL=""
+if [[ -f "${GN_ARGS_FILE}" ]]; then
+  EXTRA_GN_ARGS_VAL="$(sed -e 's/#.*//' -e 's/[[:space:]]*=[[:space:]]*/=/g' "${GN_ARGS_FILE}" | awk 'NF {printf "%s ", $0}')"
+  EXTRA_GN_ARGS_VAL="${EXTRA_GN_ARGS_VAL% }"
+fi
+
+CMDLINE_FILE="${REPO_ROOT}/kernel/cmdline-hardening.txt"
+HARDENED_BOOT_ARGS=""
+if [[ -f "${CMDLINE_FILE}" ]]; then
+  HARDENED_BOOT_ARGS="$(sed -e 's/#.*//' "${CMDLINE_FILE}" | awk 'NF {printf "%s ", $0}')"
+  HARDENED_BOOT_ARGS="${HARDENED_BOOT_ARGS% }"
+fi
+
+if [[ "${REUSE_EXISTING_IMAGE}" == "true" ]]; then
+  EXISTING_RAW_IMAGE="${CROS_ROOT}/src/build/images/${BOARD}/latest/chromiumos_base_image.bin"
+  if [[ ! -f "${EXISTING_RAW_IMAGE}" ]]; then
+    echo "Error: --reuse-existing-image set but image not found: ${EXISTING_RAW_IMAGE}" >&2
+    exit 1
+  fi
+  echo "[4/6] Reusing existing base image at ${EXISTING_RAW_IMAGE} (skipping build)..."
+else
+  echo "[4/6] Configuring board, Portage hooks, packages, and verified base image inside cros_sdk (BOARD=${BOARD})..."
+  (
+    cd "${CROS_ROOT}"
+    cros_sdk -- env CHROMEOS_VERSION_STRING="${VERSION}" \
+      setup_board --board="${BOARD}"
+
+    # Enable cros-workon for patched platform2 packages so Portage compiles the
+    # patched working tree rather than upstream CROS_WORKON_COMMIT snapshots.
+    cros_sdk -- "cros-workon-${BOARD}" start \
+      chromeos-base/cryptohome \
+      chromeos-base/chromeos-login \
+      chromeos-base/update_engine \
+      chromeos-base/metrics \
+      chromeos-base/shill \
+      chromeos-base/cros-disks
+
+    # Wire Offutt public key staging dir and Chromium GN hardening args via Portage
+    # /build/${BOARD}/etc/portage/package.env/ + env/ without mutating tracked repo files.
+    cros_sdk -- sudo mkdir -p \
+      "/build/${BOARD}/etc/portage/env" \
+      "/build/${BOARD}/etc/portage/package.env"
+
+    printf 'TITANIUMOS_OFFUTT_KEYS_DIR="/mnt/host/source/.cache/titaniumos-offutt-keys"\n' | \
+      cros_sdk -- sudo tee "/build/${BOARD}/etc/portage/env/titaniumos-offutt-config.conf" >/dev/null
+
+    package_env_content="chromeos-base/titaniumos-offutt-config titaniumos-offutt-config.conf"
+    if [[ -n "${EXTRA_GN_ARGS_VAL}" ]]; then
+      escaped_gn_args="${EXTRA_GN_ARGS_VAL//\\/\\\\}"
+      escaped_gn_args="${escaped_gn_args//\"/\\\"}"
+      escaped_gn_args="${escaped_gn_args//\$/\\\$}"
+      printf 'EXTRA_GN_ARGS="%s"\n' "${escaped_gn_args}" | \
+        cros_sdk -- sudo tee "/build/${BOARD}/etc/portage/env/chromeos-chrome.conf" >/dev/null
+      package_env_content+=$'\n'"chromeos-base/chromeos-chrome chromeos-chrome.conf"
+    fi
+    printf '%s\n' "${package_env_content}" | \
+      cros_sdk -- sudo tee "/build/${BOARD}/etc/portage/package.env/titaniumos.conf" >/dev/null
+
+    if [[ -f "${KCONFIG_STAGE}" ]]; then
+      cros_sdk -- sudo python3 - "${BOARD}" <<'PY'
+import pathlib, re, sys
+board = sys.argv[1]
+p = pathlib.Path(f"/build/{board}/etc/portage/bashrc")
+text = p.read_text(encoding="utf-8") if p.exists() else ""
+text = re.sub(r"\n?# TITANIUMOS_KERNEL_HARDENING_HOOK_BEGIN\b.*?# TITANIUMOS_KERNEL_HARDENING_HOOK_END\n?", "\n", text, flags=re.S)
+text = re.sub(r"\n?# TITANIUMOS_KERNEL_HARDENING_HOOK\b.*?\n\}\n?", "\n", text, flags=re.S)
+hook = """# TITANIUMOS_KERNEL_HARDENING_HOOK_BEGIN
+post_src_configure() {
+  if [[ "${CATEGORY:-}" == "sys-kernel" && "${PN:-}" == chromeos-kernel-* ]]; then
+    local frag="/mnt/host/source/.cache/titaniumos-kernel-hardening.config"
+    local build_cfg
+    build_cfg="$(cros-workon_get_build_dir)/.config"
+    if [[ -f "${frag}" && -f "${build_cfg}" ]]; then
+      einfo "Applying TitaniumOS kernel hardening fragment: ${frag}"
+      cat "${frag}" >> "${build_cfg}" || die
+      kmake olddefconfig || die
+    fi
+  fi
+}
+# TITANIUMOS_KERNEL_HARDENING_HOOK_END
+"""
+new_text = (text.rstrip("\n") + "\n\n" + hook) if text.strip() else hook
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(new_text, encoding="utf-8")
+PY
+    fi
+
+    build_pkg_env=(
+      CHROMEOS_VERSION_STRING="${VERSION}"
+    )
+    build_pkg_args=(
+      --board="${BOARD}"
+      --skip-setup-board
+      --no-withdev
+      --no-withtest
+      --no-withautotest
+      --no-withfactory
+    )
+    if [[ "${WITH_DEBUG}" == "true" ]]; then
+      build_pkg_args+=(--withdebug)
+    else
+      build_pkg_args+=(--no-withdebug)
+    fi
+    if [[ -n "${JOBS}" ]]; then
+      build_pkg_env+=(MAKEOPTS="-j${JOBS}")
+      build_pkg_args+=(--jobs="${JOBS}")
+    fi
+
+    cros_sdk -- env "${build_pkg_env[@]}" \
+      cros build-packages "${build_pkg_args[@]}"
+
+    build_image_args=(
+      --board="${BOARD}"
+      --enable-rootfs-verification
+      --version="${VERSION}"
+      --replace
+    )
+    if [[ -n "${HARDENED_BOOT_ARGS}" ]]; then
+      build_image_args+=(--boot-args="noinitrd ${HARDENED_BOOT_ARGS}")
+    fi
+    if [[ -n "${JOBS}" ]]; then
+      build_image_args+=(--jobs="${JOBS}")
+    fi
+
+    cros_sdk -- env \
+      CHROMEOS_VERSION_STRING="${VERSION}" \
+      CHROMEOS_VERSION_AUSERVER="https://offutt.ca/service/update2" \
+      CHROMEOS_VERSION_DEVSERVER="" \
+      CHROMEOS_VERSION_TRACK="${CHANNEL}-channel" \
+      cros build-image "${build_image_args[@]}" base
+  )
+fi
 
 IMAGE_DIR="${CROS_ROOT}/src/build/images/${BOARD}/latest"
 RAW_IMAGE="${IMAGE_DIR}/chromiumos_base_image.bin"
@@ -115,19 +283,87 @@ if command -v sbsign >/dev/null 2>&1 && [[ -f "${IMAGE_DIR}/esp.img" ]]; then
 fi
 
 if [[ -f "${RAW_IMAGE}" ]]; then
-  cp "${RAW_IMAGE}" "${OUT_IMAGE}"
+  cp --sparse=auto "${RAW_IMAGE}" "${OUT_IMAGE}"
 fi
 
 PAYLOAD_OUT="${IMAGE_DIR}/titaniumos-${VERSION}-full.bin"
-if [[ -f "${RAW_IMAGE}" ]] && command -v cros_generate_update_payload >/dev/null 2>&1; then
-  cros_generate_update_payload \
-    --image "${RAW_IMAGE}" \
-    --output "${PAYLOAD_OUT}" \
-    --private_key "${KEYS_DIR}/offutt/update-payload-key.pem"
+PAYLOAD_METADATA_SIZE=""
+if [[ -f "${RAW_IMAGE}" ]]; then
+  rm -rf "${SIGNING_STAGE_DIR}"
+  mkdir -p "${SIGNING_STAGE_DIR}"
+  chmod 0700 "${SIGNING_STAGE_DIR}"
+  install -m 0600 "${KEYS_DIR}/offutt/update-payload-key.pem" \
+    "${SIGNING_STAGE_DIR}/update-payload-key.pem"
+  install -m 0644 "${KEYS_DIR}/offutt/update-payload-key.pub.pem" \
+    "${SIGNING_STAGE_DIR}/update-payload-key.pub.pem"
+
+  CHROOT_IMAGE_DIR="/mnt/host/source/src/build/images/${BOARD}/latest"
+  CHROOT_SIGNING_DIR="/mnt/host/source/.cache/titaniumos-signing"
+  (
+    cd "${CROS_ROOT}"
+    cros_sdk -- cros_generate_update_payload \
+      --tgt-image "${CHROOT_IMAGE_DIR}/chromiumos_base_image.bin" \
+      --output "${CHROOT_SIGNING_DIR}/unsigned-payload.bin" || true
+    if [[ ! -s "${SIGNING_STAGE_DIR}/unsigned-payload.bin" ]]; then
+      echo "Error: unsigned payload generation failed (${SIGNING_STAGE_DIR}/unsigned-payload.bin missing or empty)." >&2
+      exit 1
+    fi
+
+    cros_sdk -- delta_generator \
+      --private_key="${CHROOT_SIGNING_DIR}/update-payload-key.pem" \
+      --out_maximum_signature_size_file="${CHROOT_SIGNING_DIR}/sig_size.txt"
+    SIG_BYTES="$(tr -d '[:space:]' < "${SIGNING_STAGE_DIR}/sig_size.txt")"
+
+    cros_sdk -- delta_generator \
+      --in_file="${CHROOT_SIGNING_DIR}/unsigned-payload.bin" \
+      --signature_size="${SIG_BYTES}" \
+      --out_hash_file="${CHROOT_SIGNING_DIR}/payload.hash" \
+      --out_metadata_hash_file="${CHROOT_SIGNING_DIR}/metadata.hash"
+
+    openssl pkeyutl -sign \
+      -inkey "${SIGNING_STAGE_DIR}/update-payload-key.pem" \
+      -pkeyopt rsa_padding_mode:pkcs1 \
+      -pkeyopt digest:sha256 \
+      -in "${SIGNING_STAGE_DIR}/payload.hash" \
+      -out "${SIGNING_STAGE_DIR}/payload.sig"
+    openssl pkeyutl -sign \
+      -inkey "${SIGNING_STAGE_DIR}/update-payload-key.pem" \
+      -pkeyopt rsa_padding_mode:pkcs1 \
+      -pkeyopt digest:sha256 \
+      -in "${SIGNING_STAGE_DIR}/metadata.hash" \
+      -out "${SIGNING_STAGE_DIR}/metadata.sig"
+
+    cros_sdk -- delta_generator \
+      --in_file="${CHROOT_SIGNING_DIR}/unsigned-payload.bin" \
+      --signature_size="${SIG_BYTES}" \
+      --payload_signature_file="${CHROOT_SIGNING_DIR}/payload.sig" \
+      --metadata_signature_file="${CHROOT_SIGNING_DIR}/metadata.sig" \
+      --out_metadata_size_file="${CHROOT_SIGNING_DIR}/metadata_size.txt" \
+      --out_file="${CHROOT_IMAGE_DIR}/titaniumos-${VERSION}-full.bin"
+
+    cros_sdk -- delta_generator \
+      --in_file="${CHROOT_IMAGE_DIR}/titaniumos-${VERSION}-full.bin" \
+      --public_key="${CHROOT_SIGNING_DIR}/update-payload-key.pub.pem"
+  )
+  PAYLOAD_METADATA_SIZE="$(tr -d '[:space:]' < "${SIGNING_STAGE_DIR}/metadata_size.txt")"
+  rm -f "${SIGNING_STAGE_DIR}/update-payload-key.pem" "${SIGNING_STAGE_DIR}/unsigned-payload.bin"
 fi
 
 echo "[6/6] Optional Offutt catalog publication..."
 if [[ -n "${PUBLISH_CATALOG}" && -f "${PAYLOAD_OUT}" ]]; then
+  if [[ -z "${OFFUTT_CTL}" ]]; then
+    OFFUTT_CTL="offutt-ctl"
+  fi
+  if [[ ! -f "${PUBLISH_CATALOG}" ]]; then
+    mkdir -p "$(dirname "${PUBLISH_CATALOG}")"
+    "${OFFUTT_CTL}" init-catalog \
+      --board "${BOARD}" \
+      --ed25519-key "${KEYS_DIR}/offutt/offutt-ed25519.key" \
+      --mldsa87-key "${KEYS_DIR}/offutt/offutt-mldsa87.key" \
+      --mldsa87-pubkey "${KEYS_DIR}/offutt/offutt-mldsa87.pub" \
+      --rsa-pubkey "${KEYS_DIR}/offutt/update-payload-key.pub.pem" \
+      --out "${PUBLISH_CATALOG}"
+  fi
   pub_args=(
     publish
     --catalog "${PUBLISH_CATALOG}"
@@ -139,10 +375,13 @@ if [[ -n "${PUBLISH_CATALOG}" && -f "${PAYLOAD_OUT}" ]]; then
     --mldsa87-key "${KEYS_DIR}/offutt/offutt-mldsa87.key"
     --mldsa87-pubkey "${KEYS_DIR}/offutt/offutt-mldsa87.pub"
   )
+  if [[ -n "${PAYLOAD_METADATA_SIZE}" ]]; then
+    pub_args+=(--metadata-size "${PAYLOAD_METADATA_SIZE}")
+  fi
   if [[ -n "${STORAGE_DIR}" ]]; then
     pub_args+=(--storage-dir "${STORAGE_DIR}")
   fi
-  offutt-ctl "${pub_args[@]}"
+  "${OFFUTT_CTL}" "${pub_args[@]}"
 fi
 
 echo "TitaniumOS build pipeline complete for ${BOARD} version ${VERSION}."

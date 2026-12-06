@@ -1,41 +1,38 @@
-From: Andrew D. Paolucci <adpaolucci@titaniumos.org>
-Subject: [PATCH 4/4] chromium: align default renderer & privacy policies with GrapheneOS Vanadium
+From 973e3fe6b70b1fbdf57df0ade645e827a8907887 Mon Sep 17 00:00:00 2001
+From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
+Date: Sun, 6 Dec 2026 03:18:06 -0500
+Subject: [PATCH] chromium: enforce strict site-per-process isolation
+ (Vanadium-aligned)
 
-Hardens Chromium defaults on TitaniumOS: disables V8 JIT by default unless
-per-site allowed via ContentSettings, enforces strict Site Isolation, disables
-WebGL/WebGPU/WebBluetooth/WebUSB by default, strips RLZ/Google API fallback,
-and forces HTTPS-First + non-proxied WebRTC IP suppression.
+Hardens Chromium renderer isolation defaults on TitaniumOS by enforcing
+strict dedicated site-per-process isolation unconditionally (paired with
+Vanadium-aligned browser policies and gn/chromium-titanium.args).
 
-Applies to: src/third_party/chromium/src
+Applies to: src/third_party/chromium/src (optional when building with LOCAL_SOURCE)
 ---
- components/content_settings/core/browser/content_settings_default_provider.cc | 12 ++++++++++++
- chrome/browser/chrome_content_browser_client.cc                               | 10 ++++++++++
- 2 files changed, 22 insertions(+)
+ chrome/browser/chrome_content_browser_client.cc | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
 
-diff --git a/components/content_settings/core/browser/content_settings_default_provider.cc b/components/content_settings/core/browser/content_settings_default_provider.cc
-index 1111111..2222222 100644
---- a/components/content_settings/core/browser/content_settings_default_provider.cc
-+++ b/components/content_settings/core/browser/content_settings_default_provider.cc
-@@ -95,6 +95,18 @@ const DefaultValueInfo kDefaultValues[] = {
-   // TitaniumOS (Vanadium-equivalent): disable JIT, sensors, USB, Bluetooth,
-   // Serial, and File System access by default with per-site opt-in support.
-+  {ContentSettingsType::JAVASCRIPT_JIT, CONTENT_SETTING_BLOCK},
-+  {ContentSettingsType::SENSORS, CONTENT_SETTING_BLOCK},
-+  {ContentSettingsType::WEBUSB_GUARD, CONTENT_SETTING_BLOCK},
-+  {ContentSettingsType::BLUETOOTH_GUARD, CONTENT_SETTING_BLOCK},
-+  {ContentSettingsType::SERIAL_GUARD, CONTENT_SETTING_BLOCK},
- };
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
-index 3333333..4444444 100644
+index d908a4f..3613f14 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
-@@ -420,6 +420,16 @@ bool ChromeContentBrowserClient::DoesSiteRequireDedicatedProcess(
-   // TitaniumOS: enforce full strict site-per-process isolation unconditionally.
+@@ -2261,13 +2261,14 @@ bool ChromeContentBrowserClient::DoesSiteRequireDedicatedProcess(
+     content::BrowserContext* browser_context,
+     const GURL& effective_site_url) {
+   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M163);
++  // TitaniumOS: enforce strict site-per-process isolation unconditionally.
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   if (ChromeContentBrowserClientExtensionsPart::DoesSiteRequireDedicatedProcess(
+           browser_context, effective_site_url)) {
+     return true;
+   }
+ #endif
+-  return false;
 +  return true;
  }
-+
-+bool ChromeContentBrowserClient::ShouldDisableJitByDefault() const {
-+  return true;
-+}
+ 
+ bool ChromeContentBrowserClient::
 -- 
 2.43.0
+

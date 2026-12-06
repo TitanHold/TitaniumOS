@@ -230,7 +230,6 @@ def check_package_masks_and_profiles(errors: list[str]) -> None:
         "chromeos-base/rlz",
         "chromeos-base/feedback",
         "chromeos-base/missive",
-        "chromeos-base/featured",
         "chromeos-base/private_computing",
         "chromeos-base/drivefs",
         "chromeos-base/hiberman",
@@ -243,6 +242,22 @@ def check_package_masks_and_profiles(errors: list[str]) -> None:
     for pkg in required_masks:
         if pkg not in mask_entries:
             errors.append(f"profiles/base/package.mask missing required masked package '{pkg}'")
+
+    featured_dir = REPO_ROOT / "overlay-amd64-titanium/chromeos-base/featured"
+    featured_ebuilds = sorted(featured_dir.glob("featured-*.ebuild"))
+    if not featured_ebuilds:
+        errors.append("Missing library-only override ebuild under overlay-amd64-titanium/chromeos-base/featured/")
+    else:
+        feat_lines = [
+            line for line in featured_ebuilds[0].read_text(encoding="utf-8").splitlines()
+            if not line.strip().startswith("#")
+        ]
+        feat_text = "\n".join(feat_lines)
+        if "libfeatures.so" not in feat_text:
+            errors.append(f"{featured_ebuilds[0].name} must install libfeatures.so ABI")
+        for forbidden_daemon in ('dosbin "${OUT}"/featured', "featured.conf", "platform-features.json"):
+            if forbidden_daemon in feat_text:
+                errors.append(f"{featured_ebuilds[0].name} must strip Finch daemon artifact '{forbidden_daemon}'")
 
     appliance_dir = REPO_ROOT / "overlay-amd64-titanium/profiles/appliance"
     for fname in ("parent", "make.defaults", "package.mask"):

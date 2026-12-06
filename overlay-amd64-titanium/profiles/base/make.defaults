@@ -1,28 +1,34 @@
 # Copyright (c) 2026 Andrew D. Paolucci
 # Distributed under the terms of the MIT License.
 
-CHROMEOS_KERNEL_SPLITCONFIG="chromiumos-x86_64"
+CHROMEOS_KERNEL_SPLITCONFIG="chromiumos-x86_64-generic"
 CHROMEOS_KERNEL_ARCH="x86_64"
 
 BOARD_COMPILER_FLAGS="-march=x86-64-v2"
 BOARD_USE="amd64-titanium"
 
 # TitaniumOS hardening & de-Googling USE flags
-USE="${USE} hardened seccomp tpm2 cfi hardened_malloc offutt_updates crosvm_strict_isolation usbguard"
+# Note: CFI is scoped per-package (e.g. chrome_cfi_thinlto on chromeos-chrome,
+# kcfi on chromeos-kernel-6_6) so cros-sanitizers REQUIRED_USE="cfi? ( thinlto )"
+# does not break toolchain bootstrap (sys-libs/llvm-libunwind).
+USE="${USE} hardened seccomp tpm2 hardened_malloc offutt_updates crosvm_strict_isolation usbguard"
+USE="${USE} -kernel-5_15 kernel-6_6"
 
 # Tier 1 exclusions: telemetry, Google identity/cloud services, enterprise/AD,
 # dead hardware/hibernate, LAN discovery, and ChromeOS cross-device bridges
 USE="${USE} -metrics_uploader -rlz -crash_reporting -google_apis -feedback -chromecast"
 USE="${USE} -arc -arcvm -arcpp -featured -ml_service -ondevice_speech -ondevice_text_suggestions"
-USE="${USE} -federated_service -kerberos -samba -diagnostics -avahi -zeroconf -hiberman"
+USE="${USE} -ondevice_document_scanner -ondevice_grammar -ondevice_handwriting -odml"
+USE="${USE} -federated_service -kerberos -kerberos_daemon -samba -diagnostics -diagnostics-minidiag -avahi -zeroconf -hiberman"
 USE="${USE} -cros_ec -ec_efs -hammerd -hps -nearby -phonehub -smart_lock -fast_pair"
 USE="${USE} -assistant -cellular -modemmanager -fusebox"
+USE="${USE} -cros_p2p -missive -secagent -racc -smbprovider -rgbkbd -biod -rmad -private_computing"
 
 # Tier 2 hardened defaults (re-enable selectively in custom sub-profiles if needed)
-USE="${USE} -bluetooth -cups -scanner -camera -thunderbolt"
+USE="${USE} -bluetooth -floss -flex_bluetooth -cups -scanner -printscanmgr -camera -arc-camera3 -camera_diagnostics -thunderbolt"
 
 # Hardened toolchain flags applied across board packages
-TITANIUMOS_HARDEN_CFLAGS="-fstack-protector-strong -D_FORTIFY_SOURCE=3 -fstack-clash-protection -fcf-protection=full"
+TITANIUMOS_HARDEN_CFLAGS="-fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fstack-clash-protection -fcf-protection=full"
 TITANIUMOS_HARDEN_LDFLAGS="-Wl,-z,relro,-z,now,-z,noexecstack"
 
 CFLAGS="${CFLAGS} ${TITANIUMOS_HARDEN_CFLAGS}"

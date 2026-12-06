@@ -1,0 +1,9 @@
+# TitaniumOS package.provided
+# Satisfies unconditional upstream RDEPEND/COMMON_DEPEND atoms for masked
+# telemetry, crash-reporting, archive-FUSE, and printing packages without
+# building or installing them into the TitaniumOS rootfs.
+chromeos-base/crash-reporter-0.0.1-r9999
+chromeos-base/google-breakpad-2026.12.04.074438-r9999
+chromeos-base/userfeedback-0.0.1-r9999
+sys-fs/rar2fs-1.29.7-r99
+net-print/cups-2.4.19-r999

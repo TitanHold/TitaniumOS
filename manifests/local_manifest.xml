@@ -2,7 +2,15 @@
 <!--
   TitaniumOS repo local manifest.
   Drop into .repo/local_manifests/titaniumos.xml of an upstream ChromiumOS checkout
-  before running `repo sync -j$(nproc)`.
+  before running repo sync.
+
+  Note on SHA-256 Git repository compatibility:
+  `adpaolucci/TitaniumOS` uses `extensions.objectformat=sha256`. Older `git-repo`
+  clients initialize new bare mirrors as SHA-1 by default and fail with
+  "fatal: mismatched algorithms: client sha1; server sha256" when fetching
+  TitaniumOS. If your `repo` client hits that error, clone TitaniumOS directly
+  into `src/overlays/overlay-amd64-titanium-repo` (or pre-initialize its `.repo`
+  bare project with SHA-256 object format) alongside `repo sync`.
 -->
 <manifest>
   <remote name="titaniumos"
@@ -18,5 +26,5 @@
   <project path="src/third_party/hardened_malloc"
            name="hardened_malloc"
            remote="grapheneos"
-           revision="13" />
+           revision="refs/tags/13" />
 </manifest>

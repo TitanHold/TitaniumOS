@@ -8,9 +8,10 @@ chromeos-base/google-breakpad
 chromeos-base/rlz
 chromeos-base/feedback
 
-# Telemetry queues, Finch experimentation, Google Drive, & on-device ML pipelines
+# Telemetry queues, Google Drive, & on-device ML pipelines
+# (Note: chromeos-base/featured is overridden by a library-only ebuild in
+# overlay-amd64-titanium/chromeos-base/featured/ with daemon/Upstart/DBus stripped.)
 chromeos-base/missive
-chromeos-base/featured
 chromeos-base/private_computing
 chromeos-base/drivefs
 chromeos-base/ml
@@ -21,7 +22,6 @@ chromeos-base/federated-service
 chromeos-base/authpolicyd
 chromeos-base/smbprovider
 chromeos-base/smbfs
-chromeos-base/oobe_config
 chromeos-base/rmad
 chromeos-base/diagnostics
 chromeos-base/hiberman

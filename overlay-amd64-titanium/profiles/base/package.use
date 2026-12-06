@@ -1,10 +1,17 @@
 # Per-package USE configuration for TitaniumOS (amd64-titanium)
 
-chromeos-base/chromeos-chrome -google_apis -crash_reporting -rlz -assistant -bluetooth -cups -nearby -nacl cfi
-chromeos-base/cros-disks -rar -zip -ntfs
-chromeos-base/update_engine offutt_updates -p2p
+# Match amd64-generic R161 binpkg USE flags so chromeos-chrome / chrome-icu
+# can use prebuilt binpkgs when building without a full Chromium source checkout
+# (bluez/floss/cups daemons remain masked; titaniumos-browser-policy + 0001
+# enforce policy/flags; full source builds use gn/chromium-titanium.args).
+chromeos-base/chromeos-chrome bluetooth chrome_remoting oobe_config
+chromeos-base/chrome-icu cups
+chromeos-base/chromeos-init -oobe_config
+chromeos-base/cros-disks seccomp
+chromeos-base/update_engine -cros_p2p
 chromeos-base/metrics -metrics_uploader
-chromeos-base/crosvm seccomp
-net-wireless/shill -cellular
+chromeos-base/crosvm tpm2
+chromeos-base/shill -cellular
 net-firewall/nftables -doc
-sys-libs/hardened_malloc -test
+sys-kernel/chromeos-kernel-6_6 kcfi lockdown module_sign
+sys-libs/hardened_malloc -light

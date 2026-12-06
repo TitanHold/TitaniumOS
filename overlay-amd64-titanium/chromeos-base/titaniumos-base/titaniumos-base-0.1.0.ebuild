@@ -5,7 +5,7 @@ EAPI=7
 
 DESCRIPTION="Meta-package pulling in all TitaniumOS security, de-Googling, and Offutt packages"
 HOMEPAGE="https://titaniumos.org"
-LICENSE="MIT"
+LICENSE="metapackage"
 SLOT="0"
 KEYWORDS="amd64"
 IUSE="+hardened_malloc +offutt_updates +crosvm_strict_isolation"
