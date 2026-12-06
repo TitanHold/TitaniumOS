@@ -17,7 +17,7 @@
 - `gn/chromium-titanium.args` — Vanadium-aligned hardened Chromium GN build args.
 - `patches/chromiumos/` — Ordered patch series (`SERIES`, `0001`–`0005`) for local OOBE accounts, Offutt pinning, telemetry removal, Chromium hardening, and captive-portal/time de-Googling.
 - `scripts/` — Air-gapped key generator (`generate-keys.sh`), patch applicator (`apply-patches.sh`), verified build pipeline (`build-image.sh`), and automated compliance verifier (`verify-repo.py`).
-- `docs/` — [Architecture](docs/ARCHITECTURE.md), [Threat Model](docs/THREAT_MODEL.md), [Hardening Matrix](docs/HARDENING.md), [Post-Quantum Cryptography](docs/PQC.md), [Dropped Features & Profiles](docs/EXCLUSIONS.md), and [Building Guide](docs/BUILDING.md).
+- `docs/` — [Architecture](docs/ARCHITECTURE.md), [Threat Model](docs/THREAT_MODEL.md), [Hardening Matrix](docs/HARDENING.md), [Post-Quantum Cryptography](docs/PQC.md), [Dropped Features & Profiles](docs/EXCLUSIONS.md), [Updates, Patching, & CVE Monitoring](docs/UPDATES_AND_PATCHING.md), and [Building Guide](docs/BUILDING.md).
 
 ## Related Repositories
 

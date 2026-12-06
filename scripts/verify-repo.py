@@ -324,6 +324,7 @@ def check_required_files(errors: list[str]) -> None:
         "docs/BUILDING.md",
         "docs/EXCLUSIONS.md",
         "docs/PQC.md",
+        "docs/UPDATES_AND_PATCHING.md",
         "patches/chromiumos/SERIES",
         "patches/chromiumos/0001-oobe-local-offline-accounts.patch",
         "patches/chromiumos/0002-update-engine-offutt-pinning.patch",
