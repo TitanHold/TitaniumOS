@@ -11,7 +11,7 @@ BOARD_USE="amd64-titanium"
 # Note: CFI is scoped per-package (e.g. chrome_cfi_thinlto on chromeos-chrome,
 # kcfi on chromeos-kernel-6_6) so cros-sanitizers REQUIRED_USE="cfi? ( thinlto )"
 # does not break toolchain bootstrap (sys-libs/llvm-libunwind).
-USE="${USE} hardened seccomp tpm tpm2 tpm_dynamic tpm_insecure_fallback hardened_malloc offutt_updates crosvm_strict_isolation usbguard oobe_skip_postlogin"
+USE="${USE} hardened seccomp tpm tpm2 tpm_dynamic hardened_malloc offutt_updates crosvm_strict_isolation usbguard oobe_skip_postlogin"
 USE="${USE} -kernel-5_15 kernel-6_6"
 
 # Tier 1 exclusions: telemetry, Google identity/cloud services, enterprise/AD,

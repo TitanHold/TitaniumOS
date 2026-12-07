@@ -21,7 +21,8 @@ param(
     [switch]$WithDebug = $true,
     [switch]$Hyperv = $true,
     [int]$Jobs = 16,
-    [switch]$LogsOnly
+    [switch]$LogsOnly,
+    [switch]$DevAutologin = $true
 )
 
 $ErrorActionPreference = "Stop"
@@ -119,9 +120,10 @@ rm -rf /tmp/tios-unpack /tmp/titaniumos-sync.tgz
         Ensure-VmRunning
         $dbgFlag = if ($WithDebug) { "--withdebug" } else { "" }
         $hvFlag = if ($Hyperv) { "--hyperv" } else { "" }
+        $profileFlag = if ($DevAutologin) { "--dev-autologin" } else { "--profile base" }
         $logPath = "/opt/titaniumos-build/build_${Version}.log"
         Invoke-VmSshScript @"
-sudo -u builder bash -lc 'set -euo pipefail; export PATH=/opt/titaniumos-build/depot_tools:/home/builder/.cargo/bin:`$PATH; cd /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo; bash scripts/build-image.sh --cros-root /opt/titaniumos-build/chromiumos --keys-dir /opt/titaniumos-build/keys-dev --version $Version --channel stable $dbgFlag $hvFlag --jobs $Jobs --offutt-ctl /opt/titaniumos-build/offutt/target/release/offutt-ctl --catalog /opt/titaniumos-build/offutt-out/catalog.json --storage-dir /opt/titaniumos-build/offutt-out/payloads 2>&1 | tee $logPath; /opt/titaniumos-build/offutt/target/release/offutt-ctl verify-catalog --catalog /opt/titaniumos-build/offutt-out/catalog.json --pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-ed25519.pub --mldsa87-pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-mldsa87.pub'
+sudo -u builder bash -lc 'set -euo pipefail; export PATH=/opt/titaniumos-build/depot_tools:/home/builder/.cargo/bin:`$PATH; cd /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo; bash scripts/build-image.sh --cros-root /opt/titaniumos-build/chromiumos --keys-dir /opt/titaniumos-build/keys-dev --version $Version --channel stable $profileFlag $dbgFlag $hvFlag --jobs $Jobs --offutt-ctl /opt/titaniumos-build/offutt/target/release/offutt-ctl --catalog /opt/titaniumos-build/offutt-out/catalog.json --storage-dir /opt/titaniumos-build/offutt-out/payloads 2>&1 | tee $logPath; /opt/titaniumos-build/offutt/target/release/offutt-ctl verify-catalog --catalog /opt/titaniumos-build/offutt-out/catalog.json --pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-ed25519.pub --mldsa87-pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-mldsa87.pub'
 "@
     }
     "verify" {

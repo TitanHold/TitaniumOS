@@ -8,6 +8,7 @@ HOMEPAGE="https://titaniumos.org/features"
 LICENSE="MIT"
 SLOT="0"
 KEYWORDS="amd64"
+IUSE="titaniumos_autologin"
 
 RDEPEND="
 	chromeos-base/chromeos-chrome
@@ -44,7 +45,15 @@ EOF
 
 src_install() {
 	insinto /etc/chromium/policies/managed
-	doins "${FILESDIR}/titaniumos-hardening.json"
+	if use titaniumos_autologin; then
+		sed \
+			-e 's/"AllowScreenLock": true/"AllowScreenLock": false/' \
+			-e 's/"ChromeOsLockOnIdleSuspend": true/"ChromeOsLockOnIdleSuspend": false/' \
+			"${FILESDIR}/titaniumos-hardening.json" > "${T}/titaniumos-hardening.json" || die
+		doins "${T}/titaniumos-hardening.json"
+	else
+		doins "${FILESDIR}/titaniumos-hardening.json"
+	fi
 
 	# Stage chrome_dev.conf under /etc/titaniumos to avoid Portage
 	# collision-protect with chromeos-base/chromeos-login on /etc/chrome_dev.conf.

@@ -59,6 +59,8 @@ def check_json_policies(errors: list[str]) -> None:
         "AudioCaptureAllowed": False,
         "ExternalStorageDisabled": True,
         "NearbyShareAllowed": False,
+        "AllowScreenLock": True,
+        "ChromeOsLockOnIdleSuspend": True,
     }
     for key, expected_val in expected_policy.items():
         if policy.get(key) != expected_val:
@@ -183,6 +185,16 @@ def check_kernel_config(errors: list[str]) -> None:
         "CONFIG_INTEL_IOMMU_DEFAULT_ON",
         "CONFIG_AMD_IOMMU",
         "CONFIG_LEGACY_VSYSCALL_NONE",
+        "CONFIG_NF_TABLES",
+        "CONFIG_NF_TABLES_INET",
+        "CONFIG_NFT_CT",
+        "CONFIG_NFT_REJECT",
+        "CONFIG_NFT_REJECT_INET",
+        "CONFIG_NFT_REJECT_IPV4",
+        "CONFIG_NFT_REJECT_IPV6",
+        "CONFIG_NFT_LIMIT",
+        "CONFIG_NF_TABLES_IPV4",
+        "CONFIG_NF_TABLES_IPV6",
     ]
     for key in mandatory_yes:
         if states.get(key) != "y":
@@ -239,6 +251,7 @@ def check_package_masks_and_profiles(errors: list[str]) -> None:
         "net-wireless/bluez",
         "net-print/cups",
         "chromeos-base/cros-camera",
+        "net-misc/tlsdate",
     ]
     for pkg in required_masks:
         if pkg not in mask_entries:
@@ -264,6 +277,41 @@ def check_package_masks_and_profiles(errors: list[str]) -> None:
     for fname in ("parent", "make.defaults", "package.mask"):
         if not (appliance_dir / fname).is_file():
             errors.append(f"Missing Browser-Appliance profile file: profiles/appliance/{fname}")
+    appliance_defaults = (appliance_dir / "make.defaults").read_text(encoding="utf-8")
+    for tok in ("-containers", "-crosvm_strict_isolation"):
+        if tok not in appliance_defaults:
+            errors.append(f"profiles/appliance/make.defaults missing required flag '{tok}'")
+
+    base_defaults = (REPO_ROOT / "overlay-amd64-titanium/profiles/base/make.defaults").read_text(encoding="utf-8")
+    for tok in ("-network_time", "-usb_bouncer"):
+        if tok not in base_defaults:
+            errors.append(f"profiles/base/make.defaults missing required flag '{tok}'")
+    if "tpm_insecure_fallback" in base_defaults:
+        errors.append("profiles/base/make.defaults must not enable tpm_insecure_fallback in production profile")
+
+    dev_dir = REPO_ROOT / "overlay-amd64-titanium/profiles/dev-autologin"
+    for fname in ("parent", "make.defaults"):
+        if not (dev_dir / fname).is_file():
+            errors.append(f"Missing dev-autologin profile file: profiles/dev-autologin/{fname}")
+    if (dev_dir / "make.defaults").is_file():
+        dev_defaults = (dev_dir / "make.defaults").read_text(encoding="utf-8")
+        for tok in ("titaniumos_autologin", "tpm_insecure_fallback"):
+            if tok not in dev_defaults:
+                errors.append(f"profiles/dev-autologin/make.defaults missing required flag '{tok}'")
+
+    tbase_ebuilds = sorted((REPO_ROOT / "overlay-amd64-titanium/chromeos-base/titaniumos-base").glob("titaniumos-base-*.ebuild"))
+    if not tbase_ebuilds:
+        errors.append("Missing titaniumos-base ebuild")
+    else:
+        tbase_text = tbase_ebuilds[-1].read_text(encoding="utf-8")
+        if "titaniumos_autologin? ( chromeos-base/titaniumos-autologin )" not in tbase_text:
+            errors.append(f"{tbase_ebuilds[-1].name} must gate titaniumos-autologin behind titaniumos_autologin USE flag")
+        if "chromeos-base/titaniumos-net-vm-isolation" not in tbase_text:
+            errors.append(f"{tbase_ebuilds[-1].name} must include chromeos-base/titaniumos-net-vm-isolation unconditionally")
+
+    chronyd_unit = REPO_ROOT / "overlay-amd64-titanium/chromeos-base/titaniumos-hardening/files/chronyd.conf"
+    if not chronyd_unit.is_file():
+        errors.append("Missing chronyd Upstart job: titaniumos-hardening/files/chronyd.conf")
 
 
 def check_shell_scripts(errors: list[str]) -> None:
@@ -460,11 +508,27 @@ def check_signing_key_strength(errors: list[str]) -> None:
         "ecdsa-sha2-nistp521",
         "ssh-keygen -Y sign",
         "ssh-keygen -Y verify",
+        "sbsign",
+        "sbverify",
+        "futility vbutil_kernel",
     ):
         if required not in build_img:
             errors.append(f"build-image.sh missing strong signing check: {required}")
     if "${SIGNING_STAGE_DIR}/update-payload-key.pem" in build_img:
         errors.append("build-image.sh must not stage private update-payload-key.pem in .cache")
+
+    ci_path = REPO_ROOT / ".github/workflows/ci.yml"
+    if ci_path.is_file():
+        ci_text = ci_path.read_text(encoding="utf-8")
+        if "--bits 2048" in ci_text:
+            errors.append(".github/workflows/ci.yml must not pass --bits 2048 to generate-keys.sh")
+        if "--bits 4096" not in ci_text:
+            errors.append(".github/workflows/ci.yml must invoke generate-keys.sh with --bits 4096")
+
+    cmdline_path = REPO_ROOT / "kernel/cmdline-hardening.txt"
+    if cmdline_path.is_file():
+        if "dm_verity.error_behavior=eio" not in cmdline_path.read_text(encoding="utf-8"):
+            errors.append("kernel/cmdline-hardening.txt must specify dm_verity.error_behavior=eio")
 
     kconfig_text = (
         REPO_ROOT / "kernel/configs/titaniumos-amd64-hardening.config"

@@ -38,11 +38,15 @@ Generate UEFI Secure Boot (`PK`/`KEK`/`db` RSA-4096), `vboot` (`root_key`/`recov
 ./src/overlays/overlay-amd64-titanium-repo/scripts/build-image.sh \
   --cros-root "$(pwd)" \
   --keys-dir ./titaniumos-keys \
+  --profile base \
   --version 2026.12.06.0 \
   --channel stable
 ```
 
-`build-image.sh` enforces `--enable-rootfs-verification` (never disabling `dm-verity`), embeds only **public** verification keys inside the image, signs the full image and OTA payload with `ECDSA P-521` (`.sig`) plus detached Offutt hybrid PQC metadata (`ML-DSA-87 + Ed25519 + RSA-4096 + SHA-512`), and optionally publishes the signed full payload directly into an Offutt `catalog.json` when `--catalog` and `--storage-dir` are supplied.
+- **Profile selection (`--profile`):** Defaults to `base` (production TPM 2.0 local accounts with screen locking enabled). Use `--profile appliance` to strip KVM/`crosvm` guest support while retaining host `nftables` and MAC randomization. Use `--dev-autologin` (`--profile dev-autologin`) **only** for automated headless KVM/Hyper-V testing (enables zero-OOBE autologin and `tpm_insecure_fallback`; never use on production hardware).
+- **Prebuilt vs source Chromium:** Fast developer builds without a synced `src/third_party/chromium/src` checkout install upstream `chromeos-chrome` binpkgs while still enforcing runtime Vanadium browser flags unconditionally via `0008-titaniumos-autologin-session.patch` (`login_manager/chrome_setup.cc`) and `/etc/chromium/policies/managed/titaniumos-hardening.json`. Sync `chromium/src` to compile `chromeos-chrome` from source with `gn/chromium-titanium.args` and `0004-chromium-vanadium-hardening.patch`.
+
+`build-image.sh` enforces `--enable-rootfs-verification` (with `dm_verity.error_behavior=eio` replacing `=3`), signs UEFI `bootx64.efi` (`sbsign`/`sbverify`) and `vboot` `KERN-A`/`KERN-B` (`RSA-8192` + `SHA-512`), embeds only **public** verification keys inside the image, signs the full image and OTA payload with `ECDSA P-521` (`.sig`) plus detached Offutt hybrid PQC metadata (`ML-DSA-87 + Ed25519 + RSA-4096 + SHA-512`), and optionally publishes the signed full payload directly into an Offutt `catalog.json` when `--catalog` and `--storage-dir` are supplied.
 
 To verify downloaded artifacts offline:
 

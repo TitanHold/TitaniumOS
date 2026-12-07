@@ -17,6 +17,7 @@ WITH_DEBUG="false"
 REUSE_EXISTING_IMAGE="false"
 RELEASE_IDENTITY="release@titaniumos.org"
 ENABLE_HYPERV="false"
+PROFILE="base"
 
 usage() {
   cat <<'EOF'
@@ -34,6 +35,8 @@ Options:
   --withdebug               Build with debug binpkgs enabled (default: --no-withdebug)
   --reuse-existing-image    Skip [4/6] and sign existing chromiumos_base_image.bin
   --release-identity <mail> OpenSSH allowed_signers principal (default: release@titaniumos.org)
+  --profile <name>          Portage board profile: base|appliance|dev-autologin (default: base)
+  --dev-autologin           Shortcut for --profile dev-autologin (headless VM/CI testing only)
   --hyperv                  Enable Hyper-V guest drivers + SimpleDRM/serial console for VM testing
 EOF
 }
@@ -51,6 +54,8 @@ while [[ $# -gt 0 ]]; do
     --withdebug) WITH_DEBUG="true"; shift ;;
     --reuse-existing-image) REUSE_EXISTING_IMAGE="true"; shift ;;
     --release-identity) RELEASE_IDENTITY="${2:?}"; shift 2 ;;
+    --profile) PROFILE="${2:?}"; shift 2 ;;
+    --dev-autologin) PROFILE="dev-autologin"; shift ;;
     --hyperv) ENABLE_HYPERV="true"; shift ;;
     -h|--help) usage; exit 0 ;;
     *)
@@ -120,6 +125,10 @@ trap cleanup_staging EXIT
 
 echo "[1/6] Linking TitaniumOS overlay (relative symlink for cros_sdk)..."
 OVERLAY_SRC="${REPO_ROOT}/overlay-amd64-titanium"
+if [[ ! -d "${OVERLAY_SRC}/profiles/${PROFILE}" ]]; then
+  echo "Error: unknown board profile '${PROFILE}' (expected ${OVERLAY_SRC}/profiles/${PROFILE})" >&2
+  exit 1
+fi
 OVERLAY_LINK="${CROS_ROOT}/src/overlays/overlay-${BOARD}"
 if command -v realpath >/dev/null 2>&1; then
   OVERLAY_REL="$(realpath --relative-to="${CROS_ROOT}/src/overlays" "${OVERLAY_SRC}")"
@@ -193,8 +202,9 @@ else
   echo "[4/6] Configuring board, Portage hooks, packages, and verified base image inside cros_sdk (BOARD=${BOARD})..."
   (
     cd "${CROS_ROOT}"
+    echo "Configuring board ${BOARD} with Portage profile '${PROFILE}'..."
     cros_sdk -- env CHROMEOS_VERSION_STRING="${VERSION}" \
-      setup_board --board="${BOARD}"
+      setup_board --board="${BOARD}" --profile="${PROFILE}" --regen-configs
 
     # Enable cros-workon for patched platform2 packages so Portage compiles the
     # patched working tree rather than upstream CROS_WORKON_COMMIT snapshots.
