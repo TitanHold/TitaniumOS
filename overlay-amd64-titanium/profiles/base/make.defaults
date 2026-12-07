@@ -22,7 +22,7 @@ USE="${USE} -ondevice_document_scanner -ondevice_grammar -ondevice_handwriting -
 USE="${USE} -federated_service -kerberos -kerberos_daemon -samba -diagnostics -diagnostics-minidiag -avahi -zeroconf -hiberman"
 USE="${USE} -cros_ec -ec_efs -hammerd -hps -nearby -phonehub -smart_lock -fast_pair"
 USE="${USE} -assistant -cellular -modemmanager -fusebox"
-USE="${USE} -cros_p2p -missive -secagent -racc -smbprovider -rgbkbd -biod -rmad -private_computing"
+USE="${USE} -cros_p2p -missive -secagent -racc -smbprovider -rgbkbd -biod -rmad -private_computing -network_time -usb_bouncer"
 
 # Tier 2 hardened defaults (re-enable selectively in custom sub-profiles if needed)
 USE="${USE} -bluetooth -floss -flex_bluetooth -cups -scanner -printscanmgr -camera -arc-camera3 -camera_diagnostics -thunderbolt"

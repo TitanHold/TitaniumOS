@@ -1,36 +1,72 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
-Date: Sun, 6 Dec 2026 19:55:00 -0500
-Subject: [PATCH] login_manager: pre-mount, autologin TitaniumUser, and
- suppress missing API key banner
-
-Invokes titaniumos-autologin's autologin-prepare helper non-fatally from
-ui-pre-start, pre-starts the TitaniumUser session in SessionManagerImpl
-only after verifying via /proc/self/mountinfo that both the user chronos
-home and session_manager daemon-store bind mounts are active (falling back
-to the login screen if vault mounting fails), and sets offline Google API
-key env placeholders in chrome_setup.cc to suppress the missing-keys
-browser infobar.
-
-Applies to: src/platform2
----
 diff --git a/login_manager/chrome_setup.cc b/login_manager/chrome_setup.cc
-index 20cc9b44..c0dacf03 100644
+index 20cc9b44..4990e1c8 100644
 --- a/login_manager/chrome_setup.cc
 +++ b/login_manager/chrome_setup.cc
-@@ -388,7 +388,11 @@ void AddUiFlags(ChromiumCommandBuilder* builder,
-   // Disable logging redirection on test images to make debugging easier.
-   if (builder->is_test_build()) {
+@@ -390,6 +390,63 @@ void AddUiFlags(ChromiumCommandBuilder* builder,
      builder->AddArg("--disable-logging-redirect");
    }
-+
+ 
 +  // TitaniumOS: keep the mouse cursor visible on virtualized/dumb-DRM displays
 +  // (such as Hyper-V hyperv_drm and UEFI simpledrm) before first pointer motion.
 +  builder->AddArg("--force-show-cursor");
- 
++
++  // TitaniumOS: enforce browser hardening, telemetry suppression, and ECH
++  // unconditionally in release/base images (not gated on cros_debug).
++  static constexpr const char* kTitaniumOsArgs[] = {
++      "--site-per-process",
++      "--disable-background-networking",
++      "--disable-component-update",
++      "--disable-breakpad",
++      "--disable-domain-reliability",
++      "--disable-client-side-phishing-detection",
++      "--disable-field-trial-config",
++      "--oobe-skip-postlogin",
++      "--disable-webgl",
++      "--disable-webgl2",
++      "--disable-print-preview",
++      "--disable-speech-api",
++      "--disable-speech-synthesis-api",
++      "--disable-captive-portal-bypass-proxy",
++      "--no-pings",
++      "--no-report-upload",
++      "--enforce-webrtc-ip-permission-check",
++      "--enable-strict-mixed-content-checking",
++      "--enable-strict-powerful-feature-restrictions",
++  };
++  for (const char* arg : kTitaniumOsArgs) {
++    builder->AddArg(arg);
++  }
++  builder->AddFeatureEnableOverride("EncryptedClientHello");
++  static constexpr const char* kTitaniumOsDisabledFeatures[] = {
++      "AutofillServerCommunication",
++      "InterestFeedContentSuggestions",
++      "OptimizationHints",
++      "MediaRouter",
++      "NetworkTimeServiceQuerying",
++      "PrivacySandboxSettings4",
++      "TopicsAPI",
++      "Fledge",
++      "BrowsingTopics",
++      "AttributionReportingCrossAppWeb",
++      "WebGPU",
++      "NearbySharing",
++      "PhoneHub",
++      "SmartLock",
++      "FastPair",
++      "Assistant",
++      "CaptivePortalDetection",
++      "PdfXfaForms",
++      "CastMediaRouteProvider",
++      "DialMediaRouteProvider",
++  };
++  for (const char* feature : kTitaniumOsDisabledFeatures) {
++    builder->AddFeatureDisableOverride(feature);
++  }
++
    if (builder->UseFlagIsSet("cfm_enabled_device") &&
        builder->UseFlagIsSet("screenshare_sw_codec")) {
-@@ -703,6 +707,12 @@ void ChromeSetup::CreateDirectories(ChromiumCommandBuilder* builder) {
+     builder->AddFeatureEnableOverride("WebRtcScreenshareSwEncoding");
+@@ -703,6 +760,12 @@ void ChromeSetup::CreateDirectories(ChromiumCommandBuilder* builder) {
    // allow threads (Mesa uses threads for this feature).
    builder->AddEnvVar("MESA_GLSL_CACHE_DISABLE", "true");    // Mesa classic
    builder->AddEnvVar("MESA_SHADER_CACHE_DISABLE", "true");  // Mesa iris

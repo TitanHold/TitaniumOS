@@ -2,12 +2,6 @@
 # TitaniumOS host & guest VM (crosvm / vmtap) strict firewall policy.
 
 table inet titaniumos_fw {
-  set guest_ifaces {
-    type ifname
-    flags interval
-    elements = { "arcbr0", "vmtap*" }
-  }
-
   set private_ipv4 {
     type ipv4_addr
     flags interval
@@ -35,7 +29,7 @@ table inet titaniumos_fw {
   }
 
   chain input {
-    type filter hook input priority filter; policy drop;
+    type filter hook input priority 0; policy drop;
 
     iifname "lo" accept
     ct state established,related accept
@@ -53,20 +47,23 @@ table inet titaniumos_fw {
   }
 
   chain forward {
-    type filter hook forward priority filter; policy drop;
+    type filter hook forward priority 0; policy drop;
 
     ct state established,related accept
     ct state invalid drop
 
     # Guest VMs / containers may reach external routed internet (excluding DNS/LAN probing),
     # but are strictly blocked from host loopback, RFC1918, CGNAT, link-local, and IPv6 ULA.
-    iifname @guest_ifaces ip daddr @private_ipv4 counter reject with icmp type admin-prohibited
-    iifname @guest_ifaces ip6 daddr @private_ipv6 counter reject with icmpv6 type admin-prohibited
-    iifname @guest_ifaces oifname != @guest_ifaces accept
+    iifname "arcbr0" ip daddr @private_ipv4 counter reject with icmp type admin-prohibited
+    iifname "vmtap*" ip daddr @private_ipv4 counter reject with icmp type admin-prohibited
+    iifname "arcbr0" ip6 daddr @private_ipv6 counter reject with icmpv6 type admin-prohibited
+    iifname "vmtap*" ip6 daddr @private_ipv6 counter reject with icmpv6 type admin-prohibited
+    iifname "arcbr0" oifname != "arcbr0" oifname != "vmtap*" accept
+    iifname "vmtap*" oifname != "arcbr0" oifname != "vmtap*" accept
   }
 
   chain output {
-    type filter hook output priority filter; policy accept;
+    type filter hook output priority 0; policy accept;
     ct state invalid drop
   }
 }

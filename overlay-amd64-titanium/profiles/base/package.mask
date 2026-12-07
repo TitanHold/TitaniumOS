@@ -40,6 +40,8 @@ chromeos-base/rgbkbd
 chromeos-base/biod
 net-misc/modemmanager
 chromeos-base/hermes
+net-misc/tlsdate
+chromeos-base/usb_bouncer
 
 # Tier 2 hardened defaults: Bluetooth, printing/scanning, & camera daemons
 net-wireless/bluez

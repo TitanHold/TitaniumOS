@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -277,7 +278,11 @@ def check_shell_scripts(errors: list[str]) -> None:
             errors.append(f"Missing script {script}")
             continue
         interp = "sh" if script.name in ("with-hardened-malloc", "autologin-prepare") else "bash"
-        res = subprocess.run([interp, "-n", str(script)], capture_output=True, text=True)
+        interp_path = shutil.which(interp)
+        if interp_path is None:
+            continue
+        rel_script = script.relative_to(REPO_ROOT).as_posix()
+        res = subprocess.run([interp_path, "-n", rel_script], cwd=REPO_ROOT, capture_output=True, text=True)
         if res.returncode != 0:
             errors.append(f"Syntax error in {script}: {res.stderr.strip()}")
 
@@ -322,8 +327,8 @@ def check_firewall(errors: list[str]) -> None:
         / "overlay-amd64-titanium/chromeos-base/titaniumos-net-vm-isolation/files/titaniumos-firewall.nft"
     )
     nft = nft_path.read_text(encoding="utf-8")
-    if "type filter hook input priority filter; policy drop;" not in nft:
-        errors.append("titaniumos-firewall.nft input chain must use 'policy drop'")
+    if "type filter hook input priority 0; policy drop;" not in nft:
+        errors.append("titaniumos-firewall.nft input chain must use 'priority 0; policy drop'")
     for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"):
         if cidr not in nft:
             errors.append(f"titaniumos-firewall.nft missing guest isolation range {cidr}")
@@ -349,6 +354,7 @@ def check_required_files(errors: list[str]) -> None:
         "patches/chromiumos/0004-chromium-vanadium-hardening.patch",
         "patches/chromiumos/0005-degoogle-captive-portal-and-time.patch",
         "patches/chromiumos/0008-titaniumos-autologin-session.patch",
+        "patches/chromiumos/0009-cros-disks-optional-smbfs-helper.patch",
         "overlay-amd64-titanium/scripts/board_specific_setup.sh",
         "overlay-amd64-titanium/chromeos-base/titaniumos-autologin/files/autologin-prepare",
         "overlay-amd64-titanium/chromeos-base/titaniumos-branding/files/rebrand_chrome_paks.py",

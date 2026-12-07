@@ -1,0 +1,6 @@
+# Ensure /run/bluetooth/audio exists when bluetooth is disabled so cras.sh minijail bind-mount succeeds.
+
+pre-start script
+  mkdir -p -m 0755 /run/bluetooth/audio
+  chown bluetooth:bluetooth /run/bluetooth/audio 2>/dev/null || true
+end script

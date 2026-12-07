@@ -1,0 +1,22 @@
+diff --git a/cros-disks/fuse_mount_manager.cc b/cros-disks/fuse_mount_manager.cc
+index 64bd6214..9e473558 100644
+--- a/cros-disks/fuse_mount_manager.cc
++++ b/cros-disks/fuse_mount_manager.cc
+@@ -61,8 +61,15 @@ bool FUSEMountManager::Initialize() {
+   RegisterHelper(std::make_unique<SshfsHelper>(
+       platform(), process_reaper(), base::FilePath(working_dirs_root_),
+       metrics()));
+-  RegisterHelper(
+-      std::make_unique<SmbfsHelper>(platform(), process_reaper(), metrics()));
++  uid_t smbfs_uid = 0;
++  gid_t smbfs_gid = 0;
++  if (platform()->GetUserAndGroupId("fuse-smbfs", &smbfs_uid, &smbfs_gid)) {
++    RegisterHelper(
++        std::make_unique<SmbfsHelper>(platform(), process_reaper(), metrics()));
++  } else {
++    LOG(WARNING)
++        << "Skipping SmbfsHelper registration; user 'fuse-smbfs' not found.";
++  }
+ 
+   return true;
+ }

@@ -63,7 +63,11 @@ while IFS= read -r line || [[ -n "${line}" ]]; do
 
   echo "Checking ${patch_name} -> ${target_rel}..."
   if [[ "${DRY_RUN}" == "true" ]]; then
-    git -C "${target_dir}" apply --check "${patch_path}"
+    if git -C "${target_dir}" apply --reverse --check "${patch_path}" >/dev/null 2>&1; then
+      echo "  (already applied cleanly)"
+    else
+      git -C "${target_dir}" apply --check "${patch_path}"
+    fi
   else
     if git -C "${target_dir}" apply --reverse --check "${patch_path}" >/dev/null 2>&1; then
       echo "  (already applied; skipping)"

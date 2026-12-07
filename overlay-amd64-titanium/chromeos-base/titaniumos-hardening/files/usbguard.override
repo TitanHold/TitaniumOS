@@ -1,0 +1,13 @@
+# Keep usbguard-daemon active continuously from boot (do not stop on user session).
+
+start on started system-services
+stop on stopping system-services
+
+pre-start script
+  mkdir -p -m 0755 /run/usbguard
+  if [ -s /etc/usbguard/rules.conf ]; then
+    cp /etc/usbguard/rules.conf /run/usbguard/rules.conf
+    chown usbguard:usbguard /run/usbguard/rules.conf 2>/dev/null || true
+    chmod 0600 /run/usbguard/rules.conf
+  fi
+end script

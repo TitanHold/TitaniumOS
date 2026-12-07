@@ -55,8 +55,13 @@ src_install() {
 
 	insinto /etc/init
 	doins "${FILESDIR}/boot-complete.override"
+	doins "${FILESDIR}/chronyd.conf"
+	doins "${FILESDIR}/cras.override"
 	doins "${FILESDIR}/titaniumos-hardening.conf"
 	doins "${FILESDIR}/titaniumos-hardening-audit.conf"
+	if use usbguard; then
+		doins "${FILESDIR}/usbguard.override"
+	fi
 
 	# Stage chrony and usbguard configs under /etc/titaniumos to avoid
 	# Portage collision-protect against net-misc/chrony and sys-apps/usbguard.
@@ -65,6 +70,9 @@ src_install() {
 	if use usbguard; then
 		doins "${FILESDIR}/usbguard-rules.conf"
 	fi
+
+	exeinto /usr/share/titaniumos/hardening
+	doexe "${FILESDIR}/harden_rootfs_inits.sh"
 }
 
 pkg_postinst() {
@@ -79,7 +87,7 @@ pkg_postinst() {
 
 		local uid gid
 		uid=$(awk -F: '$1 == "usbguard" {print $3; exit}' "${EROOT}/etc/passwd" 2>/dev/null)
-		gid=$(awk -F: '$1 == "usbguard" {print $4; exit}' "${EROOT}/etc/group" 2>/dev/null)
+		gid=$(awk -F: '$1 == "usbguard" {print $3; exit}' "${EROOT}/etc/group" 2>/dev/null)
 		if [[ -n "${uid}" && -n "${gid}" ]]; then
 			chown "${uid}:${gid}" "${EROOT}/etc/usbguard/rules.conf" || die
 		else

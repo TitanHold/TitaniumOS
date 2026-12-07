@@ -1,26 +1,5 @@
-From 8f82ce57ca934777e35d1f0c17cc60924303679c Mon Sep 17 00:00:00 2001
-From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
-Date: Sun, 6 Dec 2026 03:18:05 -0500
-Subject: [PATCH] update_engine: redirect Omaha endpoint to Offutt with HTTPS +
- hybrid PQC key pinning
-
-Redirects ChromiumOS update_engine from upstream Omaha servers exclusively to
-https://offutt.ca/service/update2, disables non-TLS fallback and
-LAN P2P update sharing, and enforces verification against Offutt's RSA-4096
-payload key plus hybrid Ed25519 + FIPS 204 ML-DSA-87 keys in
-/usr/share/update_engine/.
-
-Applies to: src/platform2
----
- update_engine/common/platform_constants.h     |  3 +++
- .../cros/image_properties_chromeos.cc         | 26 ++++++++++++++++---
- update_engine/cros/omaha_request_action.cc    | 25 +++++++++++++-----
- update_engine/cros/omaha_request_action.h     |  4 +++
- .../cros/platform_constants_chromeos.cc       | 10 +++++--
- 5 files changed, 55 insertions(+), 13 deletions(-)
-
 diff --git a/update_engine/common/platform_constants.h b/update_engine/common/platform_constants.h
-index febed4e..f454a82 100644
+index febed4ed..f454a822 100644
 --- a/update_engine/common/platform_constants.h
 +++ b/update_engine/common/platform_constants.h
 @@ -25,6 +25,9 @@ extern const char kOmahaPlatformName[];
@@ -34,7 +13,7 @@ index febed4e..f454a82 100644
  // Path to the location of the zip archive file that contains PEM encoded X509
  // certificates. e.g. 'system/etc/security/otacerts.zip'.
 diff --git a/update_engine/cros/image_properties_chromeos.cc b/update_engine/cros/image_properties_chromeos.cc
-index 2dc1f7a..8e5356c 100644
+index 2dc1f7ab..8e5356c4 100644
 --- a/update_engine/cros/image_properties_chromeos.cc
 +++ b/update_engine/cros/image_properties_chromeos.cc
 @@ -32,7 +32,8 @@ constexpr char kLsbReleaseIsPowerwashAllowedKey[] =
@@ -90,7 +69,7 @@ index 2dc1f7a..8e5356c 100644
        GetStringWithDefault(lsb_release, kLsbReleaseBuilderPath, "");
    // Build fingerprint not used in Chrome OS.
 diff --git a/update_engine/cros/omaha_request_action.cc b/update_engine/cros/omaha_request_action.cc
-index 07674e8..cca2f8c 100644
+index 07674e89..cca2f8ca 100644
 --- a/update_engine/cros/omaha_request_action.cc
 +++ b/update_engine/cros/omaha_request_action.cc
 @@ -252,6 +252,19 @@ void OmahaRequestAction::PerformAction() {
@@ -135,7 +114,7 @@ index 07674e8..cca2f8c 100644
    }
  
 diff --git a/update_engine/cros/omaha_request_action.h b/update_engine/cros/omaha_request_action.h
-index 7a3d98a..df07f3e 100644
+index 7a3d98a3..df07f3e6 100644
 --- a/update_engine/cros/omaha_request_action.h
 +++ b/update_engine/cros/omaha_request_action.h
 @@ -314,6 +314,10 @@ class OmahaRequestAction : public Action<OmahaRequestAction>,
@@ -150,7 +129,7 @@ index 7a3d98a..df07f3e 100644
  
  }  // namespace chromeos_update_engine
 diff --git a/update_engine/cros/platform_constants_chromeos.cc b/update_engine/cros/platform_constants_chromeos.cc
-index 4f47519..fc2d796 100644
+index 4f475198..fc2d7968 100644
 --- a/update_engine/cros/platform_constants_chromeos.cc
 +++ b/update_engine/cros/platform_constants_chromeos.cc
 @@ -8,13 +8,19 @@ namespace chromeos_update_engine {
@@ -175,6 +154,17 @@ index 4f47519..fc2d796 100644
  const char kUpdateCertificatesPath[] = "";
  const char kCACertificatesPath[] = "/usr/share/chromeos-ca-certificates";
  // This directory is wiped during powerwash.
--- 
-2.43.0
-
+diff --git a/update_engine/init/update-engine.conf b/update_engine/init/update-engine.conf
+index 72a7659a..b2a99fbc 100644
+--- a/update_engine/init/update-engine.conf
++++ b/update_engine/init/update-engine.conf
+@@ -49,8 +49,7 @@ post-start script
+   # Run this everytime on boot instead of caching and preserving because
+   # it's possible that the values will change if device is reflashed.
+   recovery_key_tmp="$(mktemp)"
+-  flashrom -i GBB:"${recovery_key_tmp}" -r
+-  if [ "$?" -ne 0 ]; then
++  if ! flashrom -i GBB:"${recovery_key_tmp}" -r; then
+     logger -t "${UPSTART_JOB}" "Failed to read flashrom."
+     unlink "${recovery_key_tmp}"
+     exit 0

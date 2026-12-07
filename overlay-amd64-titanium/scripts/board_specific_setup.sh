@@ -16,4 +16,9 @@ board_finalize_base_image() {
 	fi
 
 	sudo "${rebrand_script}" "${root_fs_dir}" || die "TitaniumOS rootfs branding failed"
+
+	local hardening_script="${root_fs_dir}/usr/share/titaniumos/hardening/harden_rootfs_inits.sh"
+	if [[ -x "${hardening_script}" ]]; then
+		sudo "${hardening_script}" "${root_fs_dir}" || die "TitaniumOS rootfs init hardening failed"
+	fi
 }

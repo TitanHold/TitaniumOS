@@ -19,7 +19,7 @@ jobs:
       - name: Smoke-test air-gapped key generation
         run: |
           tmp_keys="$(mktemp -d)"
-          bash scripts/generate-keys.sh --out-dir "$tmp_keys" --bits 2048
+          bash scripts/generate-keys.sh --out-dir "$tmp_keys" --bits 4096
           test -f "$tmp_keys/uefi/PK.crt"
           test -f "$tmp_keys/uefi/KEK.der"
           test -f "$tmp_keys/uefi/db.key"

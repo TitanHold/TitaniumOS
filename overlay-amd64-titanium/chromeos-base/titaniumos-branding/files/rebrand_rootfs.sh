@@ -42,7 +42,12 @@ if [[ -f "${GRUB_CFG}" ]]; then
     -e 's/^menuentry "verified image A" {/menuentry "TitaniumOS Verified (Slot A)" {/' \
     -e 's/^menuentry "verified image B" {/menuentry "TitaniumOS Verified (Slot B)" {/' \
     -e 's/^menuentry "Alternate USB Boot" {/menuentry "TitaniumOS USB Boot" {/' \
+    -e 's/dm_verity\.error_behavior=3/dm_verity.error_behavior=eio/g' \
     "${GRUB_CFG}"
+  if grep -q 'dm_verity\.error_behavior=3' "${GRUB_CFG}"; then
+    echo "ERROR: ${GRUB_CFG} still contains dm_verity.error_behavior=3" >&2
+    exit 1
+  fi
   for required in "/syslinux/vmlinuz.A" "/syslinux/vmlinuz.B" "DMTABLEA" "DMTABLEB" "cros_efi" "TitaniumOS Verified (Slot A)"; do
     if ! grep -qF "${required}" "${GRUB_CFG}"; then
       echo "ERROR: GRUB template invariant check failed (missing '${required}' in ${GRUB_CFG})" >&2
@@ -63,6 +68,7 @@ if [[ -d "${SYSLINUX_DIR}" ]]; then
       -e 's/menu label chromeos-vhd\.A/menu label TitaniumOS Verified (Slot A)/g' \
       -e 's/menu label chromeos-hd\.B/menu label TitaniumOS (Slot B)/g' \
       -e 's/menu label chromeos-vhd\.B/menu label TitaniumOS Verified (Slot B)/g' \
+      -e 's/dm_verity\.error_behavior=3/dm_verity.error_behavior=eio/g' \
       "${cfg}"
   done
   if [[ -f "${SYSLINUX_DIR}/README" ]]; then
@@ -77,7 +83,10 @@ if [[ -f "${LSB_RELEASE}" ]]; then
   ver="$(sed -n 's/^CHROMEOS_RELEASE_VERSION=//p' "${LSB_RELEASE}" | head -n 1)"
   track="$(sed -n 's/^CHROMEOS_RELEASE_TRACK=//p' "${LSB_RELEASE}" | head -n 1)"
   board="$(sed -n 's/^CHROMEOS_RELEASE_BOARD=//p' "${LSB_RELEASE}" | head -n 1)"
-  sed -i -E "s|^CHROMEOS_RELEASE_DESCRIPTION=.*|CHROMEOS_RELEASE_DESCRIPTION=TitaniumOS ${ver} (${track:-stable-channel}) ${board:-amd64-titanium}|" "${LSB_RELEASE}"
+  sed -i -E \
+    -e "s|^CHROMEOS_RELEASE_DESCRIPTION=.*|CHROMEOS_RELEASE_DESCRIPTION=TitaniumOS ${ver} (${track:-stable-channel}) ${board:-amd64-titanium}|" \
+    -e "s|^CHROMEOS_DEVSERVER=.*|CHROMEOS_DEVSERVER=|" \
+    "${LSB_RELEASE}"
   if ! grep -q '^CHROMEOS_RELEASE_NAME=Chromium OS$' "${LSB_RELEASE}"; then
     echo "ERROR: /etc/lsb-release CHROMEOS_RELEASE_NAME must remain 'Chromium OS' for IsRunningOnChromeOS()" >&2
     exit 1

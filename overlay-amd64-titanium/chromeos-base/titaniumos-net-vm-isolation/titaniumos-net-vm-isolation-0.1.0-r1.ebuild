@@ -8,13 +8,14 @@ HOMEPAGE="https://titaniumos.org/features"
 LICENSE="MIT"
 SLOT="0"
 KEYWORDS="amd64"
+IUSE="+crosvm_strict_isolation"
 
 RDEPEND="
-	chromeos-base/crosvm
 	net-firewall/nftables
 	chromeos-base/shill
 	sys-apps/iproute2
 	sys-apps/upstart
+	crosvm_strict_isolation? ( chromeos-base/crosvm )
 "
 
 S="${WORKDIR}"
@@ -54,9 +55,11 @@ src_install() {
 
 	dosbin "${FILESDIR}/randomize-mac.sh"
 
-	insinto /etc/titaniumos
-	doins "${FILESDIR}/vm-hardening.json"
+	if use crosvm_strict_isolation; then
+		insinto /etc/titaniumos
+		doins "${FILESDIR}/vm-hardening.json"
 
-	insinto /usr/share/policy
-	doins "${FILESDIR}/crosvm-seccomp-strict.policy"
+		insinto /usr/share/policy
+		doins "${FILESDIR}/crosvm-seccomp-strict.policy"
+	fi
 }

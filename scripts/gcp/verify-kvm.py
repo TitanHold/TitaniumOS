@@ -289,7 +289,9 @@ grep -a -E "titaniumos-autologin|AuthSession:|Not a first mount|Mounted persiste
 echo "--- AUDIT_LOG ---"
 grep -a -iE "avc:|seccomp|sig=31|SYSCALL" "$WORK/e/var/log/audit/audit.log" 2>/dev/null | tail -n 60 || true
 echo "--- DAEMON_ERRORS ---"
-grep -a -iE "hardened_malloc|ld\.so|cannot open shared object|symbol lookup|abort|segfault|sig=31|SIGSYS|killed|respawning|pre-start|main process|cryptohomed|trunksd|chapsd|attestationd|shill|update_engine|update-engine|minijail|titaniumos-autologin|ui-pre-start|mount-encrypted" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 140 || true
+grep -a -iE "hardened_malloc|ld\.so|cannot open shared object|symbol lookup|abort|segfault|sig=31|SIGSYS|killed|respawning|pre-start|post-start|main process|cryptohomed|trunksd|chapsd|attestationd|shill|update_engine|update-engine|minijail|titaniumos-autologin|ui-pre-start|mount-encrypted|cros-disks|cras|vm_concierge|vhost_user_starter|chrony|tmpfiles\.d|usbguard" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 160 || true
+echo "--- CHROME_CMDLINE ---"
+grep -a -E "EncryptedClientHello|chromiumos_command_builder|chromeos-chrome|Browser command" "$WORK/e/var/log/ui/ui.LATEST" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 20 || true
 echo "--- UPSTART_LOG ---"
 tail -n 120 "$WORK/e/var/log/upstart.log" 2>/dev/null || true
 echo "--- UI_LATEST ---"
@@ -320,6 +322,7 @@ cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || tr
     hard = sections.get("HARDENING_AUDIT", [])
     auth = sections.get("CRYPTOHOME_AUTOLOGIN", [])
     daemon_errs = sections.get("DAEMON_ERRORS", [])
+    chrome_lines = sections.get("CHROME_CMDLINE", [])
     return {
         "label": label,
         "raw_report": txt,
@@ -331,7 +334,64 @@ cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || tr
         "hardening_lines": hard,
         "cryptohome_lines": auth,
         "daemon_error_lines": daemon_errs,
+        "chrome_lines": chrome_lines,
     }
+
+
+def inspect_disk_boot(raw_disk: str) -> dict[str, str]:
+    script = r"""#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/sbin:/usr/sbin:$PATH"
+RAW="$1"
+WORK="$(mktemp -d /tmp/tios-diskchk-XXXXXX)"
+mkdir -p "$WORK/e" "$WORK/r"
+LOOP="$(losetup --show -f -P "$RAW")"
+cleanup() {
+  umount "$WORK/e" 2>/dev/null || true
+  umount "$WORK/r" 2>/dev/null || true
+  losetup -d "$LOOP" 2>/dev/null || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+mount -o ro "${LOOP}p12" "$WORK/e"
+mount -o ro "${LOOP}p3" "$WORK/r"
+grub_cfg=""
+for cand in "$WORK/e/efi/boot/grub.cfg" "$WORK/e/EFI/BOOT/grub.cfg"; do
+  if [ -f "$cand" ]; then
+    grub_cfg="$cand"
+    break
+  fi
+done
+if [ -n "$grub_cfg" ]; then
+  if grep -q 'dm_verity\.error_behavior=3' "$grub_cfg"; then
+    echo "grub_verity_behavior=3"
+  elif grep -q 'dm_verity\.error_behavior=eio' "$grub_cfg"; then
+    echo "grub_verity_behavior=eio"
+  else
+    echo "grub_verity_behavior=missing"
+  fi
+else
+  echo "grub_verity_behavior=no_grub_cfg"
+fi
+if [ -f "$WORK/r/etc/lsb-release" ]; then
+  devsrv="$(sed -n 's/^CHROMEOS_DEVSERVER=//p' "$WORK/r/etc/lsb-release" | head -n 1)"
+  echo "lsb_devserver=${devsrv:-EMPTY}"
+else
+  echo "lsb_devserver=MISSING"
+fi
+"""
+    proc = subprocess.run(
+        ["sudo", "bash", "-s", raw_disk],
+        input=script.encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    out: dict[str, str] = {}
+    for ln in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
 
 
 def make_orphan_inplace(raw_disk: str) -> None:
@@ -537,6 +597,40 @@ def main() -> int:
             failures.append("Boot 2 missing 'Not a first mount' persistent vault confirmation")
         if "Mounted persistent cryptohome vault" not in "\n".join(audit3["cryptohome_lines"]):
             failures.append("Boot 3 missing clean vault mount after orphan recovery")
+
+        required_hardening = (
+            "nft_table_titaniumos_fw=ACTIVE",
+            "service=chronyd status=RUNNING",
+            "service=usbguard status=RUNNING",
+            "service=cros-disks status=RUNNING",
+            "service=cras status=RUNNING",
+            "service=vm_concierge status=RUNNING",
+            "service=tlsdated status=NOT_RUNNING",
+            "chrome_flag_ech=PRESENT",
+        )
+        for token in required_hardening:
+            if token not in h_text:
+                failures.append(f"Boot 2 hardening audit missing '{token}'")
+
+        chrome_flag_ech = "PRESENT" if "chrome_flag_ech=PRESENT" in h_text else "MISSING"
+        print(f"chrome_flag_ech={chrome_flag_ech}")
+
+        crash_re = re.compile(
+            r"(cros-disks|cras|vm_concierge|vhost_user_starter|update-engine|usbguard|chronyd)"
+            r".*(respawning too fast|terminated with status [1-9]|post-start process.*terminated|segfault|FATAL|ABRT)",
+            re.IGNORECASE,
+        )
+        for ln in audit2["daemon_error_lines"]:
+            if crash_re.search(ln):
+                failures.append(f"Boot 2 daemon crash-loop detected: {ln}")
+
+        disk_boot = inspect_disk_boot(base_img)
+        for k, v in sorted(disk_boot.items()):
+            print(f"{k}={v}")
+        if disk_boot.get("grub_verity_behavior") != "eio":
+            failures.append(f"Expected grub_verity_behavior=eio, got {disk_boot.get('grub_verity_behavior')}")
+        if disk_boot.get("lsb_devserver") != "EMPTY":
+            failures.append(f"Expected lsb_devserver=EMPTY, got {disk_boot.get('lsb_devserver')}")
 
         print(f"KVM_TOTAL_SEC={int(time.time() - t_start)}")
         print("HARDENING_AUDIT_SUMMARY:\n" + h_text)

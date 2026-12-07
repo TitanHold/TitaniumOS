@@ -326,7 +326,7 @@ PY
     fi
 
     if [[ -d "${CROS_ROOT}/src/platform2/login_manager" ]]; then
-      LOGIN_HASH="$(git -C "${CROS_ROOT}/src/platform2" diff -- login_manager | sha256sum | awk '{print $1}')"
+      LOGIN_HASH="$(git -C "${CROS_ROOT}/src/platform2" diff HEAD -- login_manager | sha256sum | awk '{print $1}')"
       LOGIN_STAMP="/build/${BOARD}/etc/portage/.titaniumos-chromeos-login.sha256"
       PREV_LOGIN_HASH="$(cros_sdk -- bash -c "cat '${LOGIN_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
       HAS_LOGIN_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/chromeos-base/chromeos-login-9999.tbz2' && echo yes || echo no" | tr -d '[:space:]')"
@@ -335,6 +335,32 @@ PY
         cros_sdk -- env "${build_pkg_env[@]}" \
           "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/chromeos-login
         printf '%s\n' "${LOGIN_HASH}" | cros_sdk -- sudo tee "${LOGIN_STAMP}" >/dev/null
+      fi
+    fi
+
+    if [[ -d "${CROS_ROOT}/src/platform2/cros-disks" ]]; then
+      DISKS_HASH="$(git -C "${CROS_ROOT}/src/platform2" diff HEAD -- cros-disks | sha256sum | awk '{print $1}')"
+      DISKS_STAMP="/build/${BOARD}/etc/portage/.titaniumos-cros-disks.sha256"
+      PREV_DISKS_HASH="$(cros_sdk -- bash -c "cat '${DISKS_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
+      HAS_DISKS_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/chromeos-base/cros-disks-9999.tbz2' && echo yes || echo no" | tr -d '[:space:]')"
+      if [[ "${DISKS_HASH}" != "${PREV_DISKS_HASH}" || "${HAS_DISKS_9999}" != "yes" ]]; then
+        echo "Building patched chromeos-base/cros-disks-9999 standalone (--nodeps)..."
+        cros_sdk -- env "${build_pkg_env[@]}" \
+          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/cros-disks
+        printf '%s\n' "${DISKS_HASH}" | cros_sdk -- sudo tee "${DISKS_STAMP}" >/dev/null
+      fi
+    fi
+
+    if [[ -d "${CROS_ROOT}/src/platform2/update_engine" ]]; then
+      UE_HASH="$(git -C "${CROS_ROOT}/src/platform2" diff HEAD -- update_engine | sha256sum | awk '{print $1}')"
+      UE_STAMP="/build/${BOARD}/etc/portage/.titaniumos-update-engine.sha256"
+      PREV_UE_HASH="$(cros_sdk -- bash -c "cat '${UE_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
+      HAS_UE_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/chromeos-base/update_engine-9999.tbz2' && echo yes || echo no" | tr -d '[:space:]')"
+      if [[ "${UE_HASH}" != "${PREV_UE_HASH}" || "${HAS_UE_9999}" != "yes" ]]; then
+        echo "Building patched chromeos-base/update_engine-9999 standalone (--nodeps)..."
+        cros_sdk -- env "${build_pkg_env[@]}" \
+          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/update_engine
+        printf '%s\n' "${UE_HASH}" | cros_sdk -- sudo tee "${UE_STAMP}" >/dev/null
       fi
     fi
 
