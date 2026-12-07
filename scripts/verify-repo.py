@@ -355,6 +355,7 @@ def check_required_files(errors: list[str]) -> None:
         "patches/chromiumos/0005-degoogle-captive-portal-and-time.patch",
         "patches/chromiumos/0008-titaniumos-autologin-session.patch",
         "patches/chromiumos/0009-cros-disks-optional-smbfs-helper.patch",
+        "patches/chromiumos/0010-vm-tools-concierge-hardening.patch",
         "overlay-amd64-titanium/scripts/board_specific_setup.sh",
         "overlay-amd64-titanium/chromeos-base/titaniumos-autologin/files/autologin-prepare",
         "overlay-amd64-titanium/chromeos-base/titaniumos-branding/files/rebrand_chrome_paks.py",

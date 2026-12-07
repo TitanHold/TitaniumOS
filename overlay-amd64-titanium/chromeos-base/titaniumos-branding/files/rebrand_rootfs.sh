@@ -86,6 +86,7 @@ if [[ -f "${LSB_RELEASE}" ]]; then
   sed -i -E \
     -e "s|^CHROMEOS_RELEASE_DESCRIPTION=.*|CHROMEOS_RELEASE_DESCRIPTION=TitaniumOS ${ver} (${track:-stable-channel}) ${board:-amd64-titanium}|" \
     -e "s|^CHROMEOS_DEVSERVER=.*|CHROMEOS_DEVSERVER=|" \
+    -e "s|^CHROMEOS_RELEASE_KEYSET=.*|CHROMEOS_RELEASE_KEYSET=titaniumos|" \
     "${LSB_RELEASE}"
   if ! grep -q '^CHROMEOS_RELEASE_NAME=Chromium OS$' "${LSB_RELEASE}"; then
     echo "ERROR: /etc/lsb-release CHROMEOS_RELEASE_NAME must remain 'Chromium OS' for IsRunningOnChromeOS()" >&2

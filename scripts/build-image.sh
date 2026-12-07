@@ -198,21 +198,22 @@ else
 
     # Enable cros-workon for patched platform2 packages so Portage compiles the
     # patched working tree rather than upstream CROS_WORKON_COMMIT snapshots.
-    cros_sdk -- "cros-workon-${BOARD}" start \
+    cros_sdk -- cros workon --board="${BOARD}" start \
       chromeos-base/cryptohome \
       chromeos-base/chromeos-login \
       chromeos-base/update_engine \
       chromeos-base/metrics \
       chromeos-base/shill \
-      chromeos-base/cros-disks
+      chromeos-base/cros-disks \
+      chromeos-base/vm_host_tools
 
     if [[ -d "${CROS_ROOT}/src/third_party/mesa-reven" ]]; then
-      cros_sdk -- "cros-workon-${BOARD}" start media-libs/mesa-reven
+      cros_sdk -- cros workon --board="${BOARD}" start media-libs/mesa-reven
     fi
 
     # Keep media-libs/minigbm out of cros-workon during cros build-packages so Portage
     # reuses cached chromeos-chrome binpkgs instead of rebuilding Chromium from source.
-    cros_sdk -- "cros-workon-${BOARD}" stop media-libs/minigbm >/dev/null 2>&1 || true
+    cros_sdk -- cros workon --board="${BOARD}" stop media-libs/minigbm >/dev/null 2>&1 || true
 
     # Wire Offutt public key staging dir and Chromium GN hardening args via Portage
     # /build/${BOARD}/etc/portage/package.env/ + env/ without mutating tracked repo files.
@@ -312,7 +313,7 @@ PY
       cros build-packages "${build_pkg_args[@]}"
 
     if [[ -d "${CROS_ROOT}/src/platform/minigbm" ]]; then
-      cros_sdk -- "cros-workon-${BOARD}" start media-libs/minigbm
+      cros_sdk -- cros workon --board="${BOARD}" start media-libs/minigbm
       MINIGBM_HASH="$(sha256sum "${CROS_ROOT}/src/platform/minigbm/drv.c" "${CROS_ROOT}/src/platform/minigbm/dumb_driver.c" | sha256sum | awk '{print $1}')"
       MINIGBM_STAMP="/build/${BOARD}/etc/portage/.titaniumos-minigbm.sha256"
       PREV_MINIGBM_HASH="$(cros_sdk -- bash -c "cat '${MINIGBM_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
@@ -361,6 +362,19 @@ PY
         cros_sdk -- env "${build_pkg_env[@]}" \
           "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/update_engine
         printf '%s\n' "${UE_HASH}" | cros_sdk -- sudo tee "${UE_STAMP}" >/dev/null
+      fi
+    fi
+
+    if [[ -d "${CROS_ROOT}/src/platform2/vm_tools" ]]; then
+      VM_HASH="$(git -C "${CROS_ROOT}/src/platform2" diff HEAD -- vm_tools | sha256sum | awk '{print $1}')"
+      VM_STAMP="/build/${BOARD}/etc/portage/.titaniumos-vm-host-tools.sha256"
+      PREV_VM_HASH="$(cros_sdk -- bash -c "cat '${VM_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
+      HAS_VM_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/chromeos-base/vm_host_tools-9999.tbz2' && echo yes || echo no" | tr -d '[:space:]')"
+      if [[ "${VM_HASH}" != "${PREV_VM_HASH}" || "${HAS_VM_9999}" != "yes" ]]; then
+        echo "Building patched chromeos-base/vm_host_tools-9999 standalone (--nodeps)..."
+        cros_sdk -- env "${build_pkg_env[@]}" \
+          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/vm_host_tools
+        printf '%s\n' "${VM_HASH}" | cros_sdk -- sudo tee "${VM_STAMP}" >/dev/null
       fi
     fi
 
@@ -428,12 +442,161 @@ if [[ -z "${OFFUTT_CTL}" ]] && command -v offutt-ctl >/dev/null 2>&1; then
   OFFUTT_CTL="offutt-ctl"
 fi
 
-echo "[5/6] Signing image & generating Offutt OTA payload..."
-if command -v sbsign >/dev/null 2>&1 && [[ -f "${IMAGE_DIR}/esp.img" ]]; then
-  echo "UEFI db key available at ${KEYS_DIR}/uefi/db.key for EFI stub signing."
-fi
-
+echo "[5/6] Signing UEFI bootloader, vboot kernels, image, and generating Offutt OTA payload..."
 if [[ -f "${RAW_IMAGE}" ]]; then
+  if ! command -v sbsign >/dev/null 2>&1 || ! command -v sbverify >/dev/null 2>&1; then
+    echo "SECURITY ERROR: sbsign and sbverify are required to sign bootx64.efi." >&2
+    exit 1
+  fi
+
+  SIGN_WORK="$(mktemp -d)"
+  SIGN_LOOP="$(sudo losetup --show -f -P "${RAW_IMAGE}")"
+  cleanup_img_mounts() {
+    sudo umount "${SIGN_WORK}/esp" 2>/dev/null || true
+    sudo umount "${SIGN_WORK}/esp_img" 2>/dev/null || true
+    if [[ -n "${SIGN_LOOP:-}" ]]; then
+      sudo losetup -d "${SIGN_LOOP}" 2>/dev/null || true
+    fi
+    rm -rf "${SIGN_WORK:-}"
+  }
+
+  (
+    trap cleanup_img_mounts EXIT
+
+    # 1. UEFI Authenticode signing of EFI-SYSTEM/efi/boot/bootx64.efi
+    mkdir -p "${SIGN_WORK}/esp"
+    sudo mount "${SIGN_LOOP}p12" "${SIGN_WORK}/esp"
+    EFI_TARGET=""
+    for cand in "${SIGN_WORK}/esp/efi/boot/bootx64.efi" "${SIGN_WORK}/esp/EFI/BOOT/bootx64.efi"; do
+      if [[ -f "${cand}" ]]; then
+        EFI_TARGET="${cand}"
+        break
+      fi
+    done
+    if [[ -z "${EFI_TARGET}" ]]; then
+      echo "SECURITY ERROR: bootx64.efi not found inside ${RAW_IMAGE} p12." >&2
+      exit 1
+    fi
+    sudo sbsign --key "${KEYS_DIR}/uefi/db.key" --cert "${KEYS_DIR}/uefi/db.crt" \
+      --output "${EFI_TARGET}.signed" "${EFI_TARGET}"
+    sudo mv -f "${EFI_TARGET}.signed" "${EFI_TARGET}"
+    sbverify --cert "${KEYS_DIR}/uefi/db.crt" "${EFI_TARGET}"
+    sync
+    sudo umount "${SIGN_WORK}/esp"
+
+    if [[ -f "${IMAGE_DIR}/esp.img" ]]; then
+      mkdir -p "${SIGN_WORK}/esp_img"
+      sudo mount -o loop "${IMAGE_DIR}/esp.img" "${SIGN_WORK}/esp_img"
+      for cand in "${SIGN_WORK}/esp_img/efi/boot/bootx64.efi" "${SIGN_WORK}/esp_img/EFI/BOOT/bootx64.efi"; do
+        if [[ -f "${cand}" ]]; then
+          sudo sbsign --key "${KEYS_DIR}/uefi/db.key" --cert "${KEYS_DIR}/uefi/db.crt" \
+            --output "${cand}.signed" "${cand}"
+          sudo mv -f "${cand}.signed" "${cand}"
+          sbverify --cert "${KEYS_DIR}/uefi/db.crt" "${cand}"
+          break
+        fi
+      done
+      sync
+      sudo umount "${SIGN_WORK}/esp_img"
+    fi
+
+    # 2. vboot KERN-A / KERN-B re-signing + dm_verity.error_behavior=eio enforcement
+    VBOOT_STAGE="${SIGNING_STAGE_DIR}/vboot"
+    CHROOT_VBOOT_STAGE="/mnt/host/source/.cache/titaniumos-signing/vboot"
+    rm -rf "${VBOOT_STAGE}"
+    mkdir -p "${VBOOT_STAGE}"
+    chmod 0700 "${VBOOT_STAGE}"
+    install -m 0600 "${KEYS_DIR}/vboot/root_key.pem" "${VBOOT_STAGE}/root_key.pem"
+    install -m 0600 "${KEYS_DIR}/vboot/kernel_data_key.pem" "${VBOOT_STAGE}/kernel_data_key.pem"
+
+    cat > "${VBOOT_STAGE}/pack-vboot-keys.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+CHROOT_DIR="$1"
+for name in root_key kernel_data_key; do
+  bits="$(openssl pkey -in "${CHROOT_DIR}/${name}.pem" -text -noout | awk '/Private-Key:/ { if (match($0, /[0-9]+/)) b=substr($0, RSTART, RLENGTH) } END { print b }')"
+  case "${bits}" in
+    4096) alg=8 ;;
+    8192) alg=11 ;;
+    *)
+      echo "SECURITY ERROR: Unsupported vboot RSA key size '${bits}' for ${name}.pem (expected 4096 or 8192)." >&2
+      exit 1
+      ;;
+  esac
+  openssl req -batch -new -x509 -key "${CHROOT_DIR}/${name}.pem" \
+    -out "${CHROOT_DIR}/${name}.crt" -subj "/CN=TitaniumOS ${name}"
+  dumpRSAPublicKey -cert "${CHROOT_DIR}/${name}.crt" > "${CHROOT_DIR}/${name}.keyb"
+  futility vbutil_key --pack "${CHROOT_DIR}/${name}.vbpubk" \
+    --key "${CHROOT_DIR}/${name}.keyb" --version 1 --algorithm "${alg}"
+  futility vbutil_key --pack "${CHROOT_DIR}/${name}.vbprivk" \
+    --key "${CHROOT_DIR}/${name}.pem" --algorithm "${alg}"
+done
+futility vbutil_keyblock --pack "${CHROOT_DIR}/kernel.keyblock" \
+  --datapubkey "${CHROOT_DIR}/kernel_data_key.vbpubk" \
+  --signprivate "${CHROOT_DIR}/root_key.vbprivk" \
+  --flags 15
+futility vbutil_keyblock --unpack "${CHROOT_DIR}/kernel.keyblock" \
+  --signpubkey "${CHROOT_DIR}/root_key.vbpubk" >/dev/null
+EOF
+    chmod +x "${VBOOT_STAGE}/pack-vboot-keys.sh"
+    (
+      cd "${CROS_ROOT}"
+      cros_sdk -- bash "${CHROOT_VBOOT_STAGE}/pack-vboot-keys.sh" "${CHROOT_VBOOT_STAGE}"
+    )
+    install -m 0644 "${VBOOT_STAGE}/root_key.vbpubk" "${KEYS_DIR}/vboot/root_key.vbpubk"
+
+    for kpart in 2 4; do
+      sudo dd if="${SIGN_LOOP}p${kpart}" of="${VBOOT_STAGE}/kern_p${kpart}.bin" bs=1M status=none
+      sudo chown "$(id -u):$(id -g)" "${VBOOT_STAGE}/kern_p${kpart}.bin"
+      chmod 0644 "${VBOOT_STAGE}/kern_p${kpart}.bin"
+
+      if ! (cd "${CROS_ROOT}" && cros_sdk -- futility vbutil_kernel --verify "${CHROOT_VBOOT_STAGE}/kern_p${kpart}.bin" >/dev/null 2>&1); then
+        echo "Skipping empty or uninitialized KERN partition p${kpart}."
+        rm -f "${VBOOT_STAGE}/kern_p${kpart}.bin"
+        continue
+      fi
+
+      (
+        cd "${CROS_ROOT}"
+        cros_sdk -- futility dump_kernel_config "${CHROOT_VBOOT_STAGE}/kern_p${kpart}.bin" > "${VBOOT_STAGE}/kern_p${kpart}.raw.cfg"
+      )
+      python3 - "${VBOOT_STAGE}/kern_p${kpart}.raw.cfg" "${VBOOT_STAGE}/kern_p${kpart}.cfg" <<'PY'
+import pathlib, sys
+tokens = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").split()
+out = []
+seen_eio = False
+for tok in tokens:
+    if tok == "dm_verity.error_behavior=3":
+        continue
+    if tok == "dm_verity.error_behavior=eio":
+        if seen_eio:
+            continue
+        seen_eio = True
+    out.append(tok)
+if not seen_eio:
+    out.append("dm_verity.error_behavior=eio")
+pathlib.Path(sys.argv[2]).write_text(" ".join(out) + "\n", encoding="utf-8")
+PY
+      (
+        cd "${CROS_ROOT}"
+        cros_sdk -- futility vbutil_kernel \
+          --repack "${CHROOT_VBOOT_STAGE}/kern_p${kpart}.signed.bin" \
+          --keyblock "${CHROOT_VBOOT_STAGE}/kernel.keyblock" \
+          --signprivate "${CHROOT_VBOOT_STAGE}/kernel_data_key.vbprivk" \
+          --oldblob "${CHROOT_VBOOT_STAGE}/kern_p${kpart}.bin" \
+          --config "${CHROOT_VBOOT_STAGE}/kern_p${kpart}.cfg"
+        cros_sdk -- futility vbutil_kernel \
+          --verify "${CHROOT_VBOOT_STAGE}/kern_p${kpart}.signed.bin" \
+          --signpubkey "${CHROOT_VBOOT_STAGE}/root_key.vbpubk"
+      )
+      sudo dd if="${VBOOT_STAGE}/kern_p${kpart}.signed.bin" of="${SIGN_LOOP}p${kpart}" bs=4M conv=notrunc status=none
+      echo "Signed and verified vboot partition p${kpart} cleanly."
+    done
+
+    sync
+    rm -rf "${VBOOT_STAGE}"
+  )
+
   cp --sparse=auto "${RAW_IMAGE}" "${OUT_IMAGE}"
 fi
 

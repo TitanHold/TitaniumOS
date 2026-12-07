@@ -279,7 +279,10 @@ mount -o ro,noload "/dev/dm-$MIN" "$WORK/e"
 
 ls -l "$WORK/e/var/lib/titaniumos/autologin.key" 2>/dev/null || true
 echo "--- AVC_DENIALS ---"
-grep -a -i "avc:  denied" "$WORK/e/var/log/messages" 2>/dev/null || true
+{
+  grep -a -i "avc:  denied" "$WORK/e/var/log/messages" 2>/dev/null || true
+  grep -a -i "avc:  denied" "$WORK/e/var/log/audit/audit.log" 2>/dev/null || true
+} | sort -u || true
 echo "--- SECCOMP_SIGSYS ---"
 grep -a -E "sig=31|SIGSYS|seccomp.*kill|minijail.*killed" "$WORK/e/var/log/messages" 2>/dev/null || true
 echo "--- HARDENING_AUDIT ---"
@@ -317,7 +320,24 @@ cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || tr
         elif cur is not None and raw_line.strip():
             sections[cur].append(raw_line)
 
-    avcs = sections.get("AVC_DENIALS", [])
+    known_upstream_avc_patterns = (
+        re.compile(
+            r'avc:\s+denied\s+\{\s*create\s*\}.*comm="pvs"\s+name="lvm".*'
+            r'scontext=u:r:cros_spaced:s0\s+tcontext=u:object_r:cros_var_lock:s0\s+tclass=dir\s+permissive=0'
+        ),
+        re.compile(
+            r'avc:\s+denied\s+\{\s*getattr\s*\}.*comm="MountThread"\s+'
+            r'path="/mnt/stateful_partition/unencrypted/tpm2-simulator/NVChip".*'
+            r'scontext=u:r:cros_cryptohomed:s0\s+tcontext=u:object_r:cros_stateful_partition_unencrypted:s0\s+tclass=file\s+permissive=0'
+        ),
+    )
+    all_avcs = sections.get("AVC_DENIALS", [])
+    known_upstream_avcs = [
+        ln for ln in all_avcs if any(rx.search(ln) for rx in known_upstream_avc_patterns)
+    ]
+    avcs = [
+        ln for ln in all_avcs if not any(rx.search(ln) for rx in known_upstream_avc_patterns)
+    ]
     sigs = sections.get("SECCOMP_SIGSYS", [])
     hard = sections.get("HARDENING_AUDIT", [])
     auth = sections.get("CRYPTOHOME_AUTOLOGIN", [])
@@ -329,6 +349,8 @@ cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || tr
         "no_encstateful": "NO_ENCSTATEFUL" in txt,
         "avc_count": len(avcs),
         "avcs": avcs,
+        "known_upstream_avc_count": len(known_upstream_avcs),
+        "known_upstream_avcs": known_upstream_avcs,
         "sigsys_count": len(sigs),
         "sigsys": sigs,
         "hardening_lines": hard,
@@ -338,11 +360,12 @@ cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || tr
     }
 
 
-def inspect_disk_boot(raw_disk: str) -> dict[str, str]:
+def inspect_disk_boot(raw_disk: str, keys_dir: str = "/opt/titaniumos-build/keys-dev") -> dict[str, str]:
     script = r"""#!/usr/bin/env bash
 set -euo pipefail
 export PATH="/sbin:/usr/sbin:$PATH"
 RAW="$1"
+KEYS_DIR="${2:-/opt/titaniumos-build/keys-dev}"
 WORK="$(mktemp -d /tmp/tios-diskchk-XXXXXX)"
 mkdir -p "$WORK/e" "$WORK/r"
 LOOP="$(losetup --show -f -P "$RAW")"
@@ -373,15 +396,61 @@ if [ -n "$grub_cfg" ]; then
 else
   echo "grub_verity_behavior=no_grub_cfg"
 fi
+efi_bin=""
+for cand in "$WORK/e/efi/boot/bootx64.efi" "$WORK/e/EFI/BOOT/bootx64.efi"; do
+  if [ -f "$cand" ]; then
+    efi_bin="$cand"
+    break
+  fi
+done
+if [ -n "$efi_bin" ] && [ -f "$KEYS_DIR/uefi/db.crt" ] && command -v sbverify >/dev/null 2>&1; then
+  if sbverify --cert "$KEYS_DIR/uefi/db.crt" "$efi_bin" >/dev/null 2>&1; then
+    echo "uefi_sbsign=VERIFIED"
+  else
+    echo "uefi_sbsign=INVALID"
+  fi
+else
+  echo "uefi_sbsign=UNCHECKED"
+fi
 if [ -f "$WORK/r/etc/lsb-release" ]; then
   devsrv="$(sed -n 's/^CHROMEOS_DEVSERVER=//p' "$WORK/r/etc/lsb-release" | head -n 1)"
+  keyset="$(sed -n 's/^CHROMEOS_RELEASE_KEYSET=//p' "$WORK/r/etc/lsb-release" | head -n 1)"
   echo "lsb_devserver=${devsrv:-EMPTY}"
+  echo "lsb_keyset=${keyset:-EMPTY}"
 else
   echo "lsb_devserver=MISSING"
+  echo "lsb_keyset=MISSING"
+fi
+dd if="${LOOP}p2" of="$WORK/kern_a.bin" bs=1M status=none
+chmod 644 "$WORK/kern_a.bin"
+CROS_ROOT="/opt/titaniumos-build/chromiumos"
+if [ -d "$CROS_ROOT/.cache" ] && [ -f "$KEYS_DIR/vboot/root_key.vbpubk" ]; then
+  STAGE_KA="$CROS_ROOT/.cache/tios-verify-kern-a-$$.bin"
+  STAGE_VK="$CROS_ROOT/.cache/tios-verify-root-$$.vbpubk"
+  cp "$WORK/kern_a.bin" "$STAGE_KA"
+  cp "$KEYS_DIR/vboot/root_key.vbpubk" "$STAGE_VK"
+  chown builder:builder "$STAGE_KA" "$STAGE_VK" 2>/dev/null || true
+  if su - builder -c "export PATH=/opt/titaniumos-build/depot_tools:\$PATH; cd '$CROS_ROOT' && cros_sdk -- futility vbutil_kernel --verify '/mnt/host/source/.cache/$(basename "$STAGE_KA")' --signpubkey '/mnt/host/source/.cache/$(basename "$STAGE_VK")' >/dev/null 2>&1"; then
+    echo "vboot_kern_a=VERIFIED"
+  else
+    echo "vboot_kern_a=INVALID"
+  fi
+  kcfg="$(su - builder -c "export PATH=/opt/titaniumos-build/depot_tools:\$PATH; cd '$CROS_ROOT' && cros_sdk -- futility dump_kernel_config '/mnt/host/source/.cache/$(basename "$STAGE_KA")'" 2>/dev/null || true)"
+  rm -f "$STAGE_KA" "$STAGE_VK"
+  if echo "$kcfg" | grep -q 'dm_verity\.error_behavior=3'; then
+    echo "kern_a_verity_behavior=3"
+  elif echo "$kcfg" | grep -q 'dm_verity\.error_behavior=eio'; then
+    echo "kern_a_verity_behavior=eio"
+  else
+    echo "kern_a_verity_behavior=missing"
+  fi
+else
+  echo "vboot_kern_a=UNCHECKED"
+  echo "kern_a_verity_behavior=UNCHECKED"
 fi
 """
     proc = subprocess.run(
-        ["sudo", "bash", "-s", raw_disk],
+        ["sudo", "bash", "-s", raw_disk, keys_dir],
         input=script.encode("utf-8"),
         capture_output=True,
         check=True,
@@ -430,6 +499,7 @@ def collect_serial_checks(serial_text: str) -> dict[str, int]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify TitaniumOS image in KVM QEMU.")
     ap.add_argument("--cros-root", default="/opt/titaniumos-build/chromiumos")
+    ap.add_argument("--keys-dir", default="/opt/titaniumos-build/keys-dev")
     ap.add_argument("--image", default="")
     ap.add_argument("--out-dir", default="/tmp/titaniumos-kvm-verify")
     ap.add_argument("--work-dir", default="")
@@ -607,6 +677,9 @@ def main() -> int:
             "service=vm_concierge status=RUNNING",
             "service=tlsdated status=NOT_RUNNING",
             "chrome_flag_ech=PRESENT",
+            "sysctl_kptr_restrict=2",
+            "sysctl_ptrace_scope=2",
+            "sysctl_perf_event_paranoid=3",
         )
         for token in required_hardening:
             if token not in h_text:
@@ -624,14 +697,24 @@ def main() -> int:
             if crash_re.search(ln):
                 failures.append(f"Boot 2 daemon crash-loop detected: {ln}")
 
-        disk_boot = inspect_disk_boot(base_img)
+        disk_boot = inspect_disk_boot(base_img, args.keys_dir)
         for k, v in sorted(disk_boot.items()):
             print(f"{k}={v}")
         if disk_boot.get("grub_verity_behavior") != "eio":
             failures.append(f"Expected grub_verity_behavior=eio, got {disk_boot.get('grub_verity_behavior')}")
         if disk_boot.get("lsb_devserver") != "EMPTY":
             failures.append(f"Expected lsb_devserver=EMPTY, got {disk_boot.get('lsb_devserver')}")
+        if disk_boot.get("lsb_keyset") != "titaniumos":
+            failures.append(f"Expected lsb_keyset=titaniumos, got {disk_boot.get('lsb_keyset')}")
+        if disk_boot.get("uefi_sbsign") != "VERIFIED":
+            failures.append(f"Expected uefi_sbsign=VERIFIED, got {disk_boot.get('uefi_sbsign')}")
+        if disk_boot.get("vboot_kern_a") != "VERIFIED":
+            failures.append(f"Expected vboot_kern_a=VERIFIED, got {disk_boot.get('vboot_kern_a')}")
+        if disk_boot.get("kern_a_verity_behavior") != "eio":
+            failures.append(f"Expected kern_a_verity_behavior=eio, got {disk_boot.get('kern_a_verity_behavior')}")
 
+        print(f"known_upstream_avc_count_boot2={audit2['known_upstream_avc_count']}")
+        print(f"known_upstream_avc_count_boot3={audit3['known_upstream_avc_count']}")
         print(f"KVM_TOTAL_SEC={int(time.time() - t_start)}")
         print("HARDENING_AUDIT_SUMMARY:\n" + h_text)
         if failures:

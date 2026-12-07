@@ -128,7 +128,7 @@ sudo -u builder bash -lc 'set -euo pipefail; export PATH=/opt/titaniumos-build/d
         Ensure-VmRunning
         $imgArg = if (-not [string]::IsNullOrWhiteSpace($Version)) { "--image /opt/titaniumos-build/chromiumos/src/build/images/amd64-titanium/latest/titaniumos-${Version}-amd64-titanium.bin" } else { "" }
         $outArg = if (-not [string]::IsNullOrWhiteSpace($VerifyDir)) { "--out-dir $VerifyDir" } else { "--out-dir /tmp/titaniumos-kvm-verify" }
-        Invoke-VmSshScript "sudo -u builder python3 /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/verify-kvm.py $imgArg $outArg"
+        Invoke-VmSshScript "sudo -u builder python3 /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/verify-kvm.py --keys-dir /opt/titaniumos-build/keys-dev $imgArg $outArg"
     }
     "pull-vhdx" {
         if ([string]::IsNullOrWhiteSpace($Version)) { throw "-Version is required for pull-vhdx" }

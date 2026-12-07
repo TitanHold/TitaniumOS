@@ -1,0 +1,75 @@
+diff --git a/vm_tools/concierge/vm_builder.cc b/vm_tools/concierge/vm_builder.cc
+index cd0702a5..b67d2506 100644
+--- a/vm_tools/concierge/vm_builder.cc
++++ b/vm_tools/concierge/vm_builder.cc
+@@ -7,10 +7,14 @@
+ #include <fcntl.h>
+ 
+ #include <optional>
++#include <algorithm>
++#include <set>
+ #include <string>
+ #include <utility>
+ 
+ #include <base/files/file_path.h>
++#include <base/files/file_util.h>
++#include <base/json/json_reader.h>
+ #include <base/json/json_writer.h>
+ #include <base/logging.h>
+ #include <base/strings/string_number_conversions.h>
+@@ -774,6 +778,55 @@ base::StringPairs VmBuilder::BuildRunParams() const {
+     }
+   }
+ 
++  // TitaniumOS: enforce /etc/titaniumos/vm-hardening.json crosvm policy.
++  std::string hardening_json;
++  if (base::ReadFileToString(
++          base::FilePath("/etc/titaniumos/vm-hardening.json"),
++          &hardening_json)) {
++    if (auto parsed =
++            base::JSONReader::Read(hardening_json, base::JSON_PARSE_RFC);
++        parsed && parsed->is_dict()) {
++      if (const base::DictValue* crosvm =
++              parsed->GetDict().FindDict("crosvm")) {
++        auto has_flag = [&args](const std::string& flag) {
++          return std::any_of(args.begin(), args.end(),
++                             [&flag](const auto& pair) {
++                               return pair.first == flag;
++                             });
++        };
++        auto strip_flag = [&args](const std::string& flag) {
++          args.erase(
++              std::remove_if(args.begin(), args.end(),
++                             [&flag](const auto& pair) {
++                               return pair.first == flag;
++                             }),
++              args.end());
++        };
++        if (crosvm->FindBool("enable_gpu_virgl") == false) {
++          strip_flag("--gpu");
++          strip_flag("--gpu-render-server");
++        }
++        if (const std::string* shared =
++                crosvm->FindString("shared_folder_default");
++            shared && *shared == "none") {
++          strip_flag("--shared-dir");
++        }
++        if (crosvm->FindBool("sandbox_enabled") == true) {
++          strip_flag("--disable-sandbox");
++        }
++        if (crosvm->FindBool("disable_smt") == true && !has_flag("--no-smt")) {
++          args.emplace_back("--no-smt", "");
++        }
++        if (crosvm->FindBool("enable_usb_passthrough") == false &&
++            !has_flag("--no-usb")) {
++          args.emplace_back("--no-usb", "");
++        }
++        LOG(INFO)
++            << "TitaniumOS: applied /etc/titaniumos/vm-hardening.json crosvm policy";
++      }
++    }
++  }
++
+   return args;
+ }
+ 
