@@ -54,7 +54,9 @@ src_install() {
 	doins "${FILESDIR}/titaniumos-blacklist.conf"
 
 	insinto /etc/init
+	doins "${FILESDIR}/boot-complete.override"
 	doins "${FILESDIR}/titaniumos-hardening.conf"
+	doins "${FILESDIR}/titaniumos-hardening-audit.conf"
 
 	# Stage chrony and usbguard configs under /etc/titaniumos to avoid
 	# Portage collision-protect against net-misc/chrony and sys-apps/usbguard.

@@ -8,3 +8,4 @@ src/third_party/chromium/src 0004-chromium-vanadium-hardening.patch
 src/platform2 0005-degoogle-captive-portal-and-time.patch
 src/platform/minigbm 0006-minigbm-hyperv-simpledrm.patch
 src/third_party/mesa-reven 0007-mesa-reven-dmabuf-mmap.patch
+src/platform2 0008-titaniumos-autologin-session.patch

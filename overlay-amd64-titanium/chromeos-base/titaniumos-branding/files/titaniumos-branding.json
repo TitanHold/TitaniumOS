@@ -1,0 +1,10 @@
+{
+  "NewTabPageLocation": "file:///usr/share/chromeos-assets/titaniumos/start/index.html",
+  "HomepageLocation": "file:///usr/share/chromeos-assets/titaniumos/start/index.html",
+  "HomepageIsNewTabPage": false,
+  "ShowHomeButton": true,
+  "RestoreOnStartup": 4,
+  "RestoreOnStartupURLs": [
+    "file:///usr/share/chromeos-assets/titaniumos/start/index.html"
+  ]
+}

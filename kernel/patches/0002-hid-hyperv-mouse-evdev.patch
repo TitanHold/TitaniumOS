@@ -1,0 +1,257 @@
+From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
+Subject: [PATCH] hid-hyperv: expose EV_REL pointer evdev for ChromiumOS cursor visibility
+
+Convert Hyper-V SynthHid absolute X/Y pointer reports into scaled
+relative EV_REL motion (REL_X/REL_Y/REL_WHEEL + mouse buttons) using
+HID_CONNECT_DRIVER so ChromiumOS Ozone/evdev treats the Vmbus mouse
+as a relative mouse instead of hiding the cursor on hyperv_drm.
+
+---
+--- a/drivers/hid/hid-hyperv.c	2026-12-06 22:24:19.108293468 -0500
++++ b/drivers/hid/hid-hyperv.c	2026-12-06 22:24:19.134107074 -0500
+@@ -12,6 +12,12 @@
+ #include <linux/hid.h>
+ #include <linux/hiddev.h>
+ #include <linux/hyperv.h>
++#include <linux/math64.h>
++
++#define MOUSEVSC_REL_WIDTH	1280
++#define MOUSEVSC_REL_HEIGHT	960
++#define MOUSEVSC_FP_SHIFT	8
++#define MOUSEVSC_FP_SCALE	(1 << MOUSEVSC_FP_SHIFT)
+ 
+ 
+ struct hv_input_dev_info {
+@@ -141,6 +147,13 @@
+ 	u32			report_desc_size;
+ 	struct hv_input_dev_info hid_dev_info;
+ 	struct hid_device       *hid_device;
++	struct input_dev	*rel_input;
++	bool			have_abs_x;
++	bool			have_abs_y;
++	s64			prev_fp_x;
++	s64			prev_fp_y;
++	s32			rem_fp_x;
++	s32			rem_fp_y;
+ 	u8			input_buf[HID_MAX_BUFFER_SIZE];
+ };
+ 
+@@ -443,8 +456,109 @@
+ 	return 0;
+ }
+ 
++static struct mousevsc_dev *mousevsc_get_dev(struct hid_device *hid_dev)
++{
++	struct hv_device *hv_dev = hid_get_drvdata(hid_dev);
++
++	return hv_dev ? hv_get_drvdata(hv_dev) : NULL;
++}
++
++static s32 mousevsc_abs_to_rel(s32 value, const struct hid_field *field,
++			       s32 target_span, bool *have_prev,
++			       s64 *prev_fp, s32 *rem_fp)
++{
++	s64 min_val = field->logical_minimum;
++	s64 max_val = field->logical_maximum;
++	s64 span = max_val - min_val;
++	s64 target_fp;
++	s64 delta_fp;
++
++	if (span <= 0) {
++		min_val = 0;
++		span = 32767;
++	}
++
++	target_fp = div64_s64(((s64)value - min_val) *
++			      (s64)target_span * MOUSEVSC_FP_SCALE, span);
++	if (!*have_prev) {
++		*prev_fp = target_fp;
++		*have_prev = true;
++		return 0;
++	}
++
++	delta_fp = (target_fp - *prev_fp) + *rem_fp;
++	*prev_fp = target_fp;
++	return (s32)div_s64_rem(delta_fp, MOUSEVSC_FP_SCALE, rem_fp);
++}
++
++static int mousevsc_hid_event(struct hid_device *hid_dev,
++			      struct hid_field *field,
++			      struct hid_usage *usage, __s32 value)
++{
++	struct mousevsc_dev *input_dev = mousevsc_get_dev(hid_dev);
++	struct input_dev *rel_input;
++	s32 delta;
++
++	if (!input_dev || !input_dev->rel_input)
++		return 0;
++
++	rel_input = input_dev->rel_input;
++
++	if ((usage->hid & HID_USAGE_PAGE) == HID_UP_BUTTON) {
++		unsigned int btn_idx = (usage->hid & HID_USAGE) - 1;
++
++		if (btn_idx < 5)
++			input_report_key(rel_input, BTN_LEFT + btn_idx, !!value);
++		return 1;
++	}
++
++	switch (usage->hid) {
++	case HID_GD_X:
++		if (field->flags & HID_MAIN_ITEM_RELATIVE)
++			delta = value;
++		else
++			delta = mousevsc_abs_to_rel(value, field,
++						    MOUSEVSC_REL_WIDTH,
++						    &input_dev->have_abs_x,
++						    &input_dev->prev_fp_x,
++						    &input_dev->rem_fp_x);
++		if (delta)
++			input_report_rel(rel_input, REL_X, delta);
++		return 1;
++	case HID_GD_Y:
++		if (field->flags & HID_MAIN_ITEM_RELATIVE)
++			delta = value;
++		else
++			delta = mousevsc_abs_to_rel(value, field,
++						    MOUSEVSC_REL_HEIGHT,
++						    &input_dev->have_abs_y,
++						    &input_dev->prev_fp_y,
++						    &input_dev->rem_fp_y);
++		if (delta)
++			input_report_rel(rel_input, REL_Y, delta);
++		return 1;
++	case HID_GD_WHEEL:
++		if (value)
++			input_report_rel(rel_input, REL_WHEEL, value);
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++static void mousevsc_hid_report(struct hid_device *hid_dev,
++				struct hid_report *report)
++{
++	struct mousevsc_dev *input_dev = mousevsc_get_dev(hid_dev);
++
++	if (input_dev && input_dev->rel_input)
++		input_sync(input_dev->rel_input);
++}
++
+ static int mousevsc_hid_probe(struct hid_device *hid_dev, const struct hid_device_id *id)
+ {
++	struct mousevsc_dev *input_dev = mousevsc_get_dev(hid_dev);
++	struct input_dev *rel_input;
+ 	int ret;
+ 
+ 	ret = hid_parse(hid_dev);
+@@ -453,15 +567,69 @@
+ 		return ret;
+ 	}
+ 
+-	ret = hid_hw_start(hid_dev, HID_CONNECT_HIDINPUT | HID_CONNECT_HIDDEV);
++	/*
++	 * Expose only a synthetic relative pointer input device so ChromiumOS
++	 * Ozone/evdev keeps hardware cursor visibility active on hyperv_drm
++	 * instead of treating EV_ABS-only Vmbus reports as a non-mouse device.
++	 */
++	ret = hid_hw_start(hid_dev, HID_CONNECT_DRIVER);
+ 	if (ret) {
+ 		hid_err(hid_dev, "hw start failed\n");
+ 		return ret;
+ 	}
+ 
++	if (!input_dev)
++		return 0;
++
++	rel_input = input_allocate_device();
++	if (!rel_input) {
++		hid_hw_stop(hid_dev);
++		return -ENOMEM;
++	}
++
++	rel_input->name = "Microsoft Vmbus Relative Mouse";
++	rel_input->phys = hid_dev->phys;
++	rel_input->id.bustype = BUS_VIRTUAL;
++	rel_input->id.vendor = hid_dev->vendor;
++	rel_input->id.product = hid_dev->product;
++	rel_input->id.version = hid_dev->version;
++	rel_input->dev.parent = &hid_dev->dev;
++
++	__set_bit(EV_KEY, rel_input->evbit);
++	__set_bit(BTN_LEFT, rel_input->keybit);
++	__set_bit(BTN_RIGHT, rel_input->keybit);
++	__set_bit(BTN_MIDDLE, rel_input->keybit);
++	__set_bit(BTN_SIDE, rel_input->keybit);
++	__set_bit(BTN_EXTRA, rel_input->keybit);
++
++	__set_bit(EV_REL, rel_input->evbit);
++	__set_bit(REL_X, rel_input->relbit);
++	__set_bit(REL_Y, rel_input->relbit);
++	__set_bit(REL_WHEEL, rel_input->relbit);
++
++	ret = input_register_device(rel_input);
++	if (ret) {
++		input_free_device(rel_input);
++		hid_hw_stop(hid_dev);
++		return ret;
++	}
++
++	input_dev->rel_input = rel_input;
+ 	return 0;
+ }
+ 
++static void mousevsc_hid_remove(struct hid_device *hid_dev)
++{
++	struct mousevsc_dev *input_dev = mousevsc_get_dev(hid_dev);
++
++	if (input_dev && input_dev->rel_input) {
++		input_unregister_device(input_dev->rel_input);
++		input_dev->rel_input = NULL;
++	}
++
++	hid_hw_stop(hid_dev);
++}
++
+ static const struct hid_ll_driver mousevsc_ll_driver = {
+ 	.parse = mousevsc_hid_parse,
+ 	.open = mousevsc_hid_open,
+@@ -480,6 +648,9 @@
+ 	.name = "hid-hyperv",
+ 	.id_table = mousevsc_devices,
+ 	.probe = mousevsc_hid_probe,
++	.remove = mousevsc_hid_remove,
++	.event = mousevsc_hid_event,
++	.report = mousevsc_hid_report,
+ };
+ 
+ static int mousevsc_probe(struct hv_device *device,
+@@ -564,6 +735,10 @@
+ 	vmbus_close(dev->channel);
+ 	hid_hw_stop(input_dev->hid_device);
+ 	hid_destroy_device(input_dev->hid_device);
++	if (input_dev->rel_input) {
++		input_unregister_device(input_dev->rel_input);
++		input_dev->rel_input = NULL;
++	}
+ 	mousevsc_free_device(input_dev);
+ }
+ 
+@@ -576,8 +751,16 @@
+ 
+ static int mousevsc_resume(struct hv_device *dev)
+ {
++	struct mousevsc_dev *input_dev = hv_get_drvdata(dev);
+ 	int ret;
+ 
++	if (input_dev) {
++		input_dev->have_abs_x = false;
++		input_dev->have_abs_y = false;
++		input_dev->rem_fp_x = 0;
++		input_dev->rem_fp_y = 0;
++	}
++
+ 	ret = vmbus_open(dev->channel,
+ 			 INPUTVSC_SEND_RING_BUFFER_SIZE,
+ 			 INPUTVSC_RECV_RING_BUFFER_SIZE,

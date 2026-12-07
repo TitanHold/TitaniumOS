@@ -1,0 +1,18 @@
+--- a/h_malloc.c
++++ b/h_malloc.c
+@@ -1705,6 +1705,15 @@
+ 
+ #ifdef __GLIBC__
+ EXPORT void h_cfree(void *ptr) ALIAS(h_free);
++#ifndef H_MALLOC_PREFIX
++EXPORT void *__libc_malloc(size_t size) ALIAS(h_malloc);
++EXPORT void *__libc_calloc(size_t nmemb, size_t size) ALIAS(h_calloc);
++EXPORT void *__libc_realloc(void *ptr, size_t size) ALIAS(h_realloc);
++EXPORT void __libc_free(void *ptr) ALIAS(h_free);
++EXPORT void *__libc_memalign(size_t alignment, size_t size) ALIAS(h_aligned_alloc);
++EXPORT void *__libc_valloc(size_t size) ALIAS(h_valloc);
++EXPORT void *__libc_pvalloc(size_t size) ALIAS(h_pvalloc);
++#endif
+ #endif
+ 
+ EXPORT void h_free_sized(void *p, size_t expected_size) {

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="TitaniumOS geometric mark">
+  <polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="#1f4e79" stroke="#6ea8de" stroke-width="2.5"/>
+  <polygon points="32,12 49,22 49,42 32,52 15,42 15,22" fill="#141922" stroke="#9aa7b8" stroke-width="1.5"/>
+  <path d="M21 25h22v4.5h-8.5V43h-5V29.5H21V25z" fill="#eef2f7"/>
+  <circle cx="43.5" cy="39.5" r="2.5" fill="#4cc38a"/>
+</svg>

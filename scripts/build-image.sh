@@ -224,6 +224,9 @@ else
       cros_sdk -- sudo tee "/build/${BOARD}/etc/portage/env/titaniumos-offutt-config.conf" >/dev/null
 
     package_env_content="chromeos-base/titaniumos-offutt-config titaniumos-offutt-config.conf"
+    printf 'CROS_WORKON_OUTOFTREE_BUILD="0"\n' | \
+      cros_sdk -- sudo tee "/build/${BOARD}/etc/portage/env/titaniumos-kernel.conf" >/dev/null
+    package_env_content+=$'\n'"sys-kernel/chromeos-kernel-6_6 titaniumos-kernel.conf"
     if [[ -n "${EXTRA_GN_ARGS_VAL}" ]]; then
       escaped_gn_args="${EXTRA_GN_ARGS_VAL//\\/\\\\}"
       escaped_gn_args="${escaped_gn_args//\"/\\\"}"
@@ -244,6 +247,12 @@ text = p.read_text(encoding="utf-8") if p.exists() else ""
 text = re.sub(r"\n?# TITANIUMOS_KERNEL_HARDENING_HOOK_BEGIN\b.*?# TITANIUMOS_KERNEL_HARDENING_HOOK_END\n?", "\n", text, flags=re.S)
 text = re.sub(r"\n?# TITANIUMOS_KERNEL_HARDENING_HOOK\b.*?\n\}\n?", "\n", text, flags=re.S)
 hook = """# TITANIUMOS_KERNEL_HARDENING_HOOK_BEGIN
+pre_src_unpack() {
+  if [[ "${CATEGORY:-}" == "sys-kernel" && "${PN:-}" == chromeos-kernel-* ]]; then
+    CROS_WORKON_OUTOFTREE_BUILD=0
+  fi
+}
+
 post_src_prepare() {
   if [[ "${CATEGORY:-}" == "sys-kernel" && "${PN:-}" == chromeos-kernel-* ]]; then
     local pdir="/mnt/host/source/.cache/titaniumos-kernel-patches"
@@ -313,6 +322,32 @@ PY
         cros_sdk -- env "${build_pkg_env[@]}" \
           "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps media-libs/minigbm
         printf '%s\n' "${MINIGBM_HASH}" | cros_sdk -- sudo tee "${MINIGBM_STAMP}" >/dev/null
+      fi
+    fi
+
+    if [[ -d "${CROS_ROOT}/src/platform2/login_manager" ]]; then
+      LOGIN_HASH="$(git -C "${CROS_ROOT}/src/platform2" diff -- login_manager | sha256sum | awk '{print $1}')"
+      LOGIN_STAMP="/build/${BOARD}/etc/portage/.titaniumos-chromeos-login.sha256"
+      PREV_LOGIN_HASH="$(cros_sdk -- bash -c "cat '${LOGIN_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
+      HAS_LOGIN_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/chromeos-base/chromeos-login-9999.tbz2' && echo yes || echo no" | tr -d '[:space:]')"
+      if [[ "${LOGIN_HASH}" != "${PREV_LOGIN_HASH}" || "${HAS_LOGIN_9999}" != "yes" ]]; then
+        echo "Building patched chromeos-base/chromeos-login-9999 standalone (--nodeps)..."
+        cros_sdk -- env "${build_pkg_env[@]}" \
+          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/chromeos-login
+        printf '%s\n' "${LOGIN_HASH}" | cros_sdk -- sudo tee "${LOGIN_STAMP}" >/dev/null
+      fi
+    fi
+
+    OFFUTT_PKG_DIR="${OVERLAY_SRC}/chromeos-base/titaniumos-offutt-config"
+    if [[ -d "${OFFUTT_PKG_DIR}" ]]; then
+      OFFUTT_HASH="$(find "${OFFUTT_PKG_DIR}" -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}')"
+      OFFUTT_STAMP="/build/${BOARD}/etc/portage/.titaniumos-offutt-config.sha256"
+      PREV_OFFUTT_HASH="$(cros_sdk -- bash -c "cat '${OFFUTT_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
+      if [[ "${OFFUTT_HASH}" != "${PREV_OFFUTT_HASH}" ]]; then
+        echo "Rebuilding chromeos-base/titaniumos-offutt-config (--nodeps)..."
+        cros_sdk -- env "${build_pkg_env[@]}" \
+          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/titaniumos-offutt-config
+        printf '%s\n' "${OFFUTT_HASH}" | cros_sdk -- sudo tee "${OFFUTT_STAMP}" >/dev/null
       fi
     fi
 

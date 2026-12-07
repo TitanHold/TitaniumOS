@@ -1,0 +1,994 @@
+From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
+Subject: [PATCH] drm: add software-composited DRM_PLANE_TYPE_CURSOR to simpledrm and hyperv_drm
+
+ChromiumOS Ozone/DRM requires a DRM_PLANE_TYPE_CURSOR plane for
+drmModeSetCursor/drmModeMoveCursor when normal pointer cursors are active.
+Add a 32bpp ARGB8888 cursor plane with software premultiplied alpha
+blending directly into both simpledrm and hyperv_drm (while keeping
+hyperv_hide_hw_ptr active to prevent double cursors in Hyper-V).
+
+---
+diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm.h b/drivers/gpu/drm/hyperv/hyperv_drm.h
+--- a/drivers/gpu/drm/hyperv/hyperv_drm.h	2026-12-07 00:34:17.298416442 -0500
++++ b/drivers/gpu/drm/hyperv/hyperv_drm.h	2026-12-07 00:34:17.396009743 -0500
+@@ -6,12 +6,17 @@
+ #ifndef _HYPERV_DRM_H_
+ #define _HYPERV_DRM_H_
+ 
++#include <linux/mutex.h>
++
+ #define VMBUS_MAX_PACKET_SIZE 0x4000
+ 
+ struct hyperv_drm_device {
+ 	/* drm */
+ 	struct drm_device dev;
+-	struct drm_simple_display_pipe pipe;
++	struct drm_plane primary_plane;
++	struct drm_plane cursor_plane;
++	struct drm_crtc crtc;
++	struct drm_encoder encoder;
+ 	struct drm_connector connector;
+ 
+ 	/* mode */
+@@ -35,6 +40,25 @@
+ 	u8 recv_buf[VMBUS_MAX_PACKET_SIZE];
+ 
+ 	struct hv_device *hdev;
++
++	/* software cursor plane */
++	struct mutex cursor_lock;
++	u32 fb_width;
++	u32 fb_height;
++	u32 fb_pitch;
++	bool cursor_visible;
++	bool cursor_drawn;
++	int cursor_x;
++	int cursor_y;
++	u32 cursor_w;
++	u32 cursor_h;
++	int drawn_x;
++	int drawn_y;
++	u32 drawn_w;
++	u32 drawn_h;
++	u32 *cursor_argb;
++	u32 *cursor_under;
++	u32 *cursor_line;
+ };
+ 
+ #define to_hv(_dev) container_of(_dev, struct hyperv_drm_device, dev)
+diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c
+--- a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c	2026-12-07 00:34:17.325103102 -0500
++++ b/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c	2026-12-07 00:34:17.396052233 -0500
+@@ -4,7 +4,12 @@
+  */
+ 
+ #include <linux/hyperv.h>
++#include <linux/minmax.h>
+ 
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_atomic_state_helper.h>
++#include <drm/drm_crtc_helper.h>
+ #include <drm/drm_damage_helper.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_edid.h>
+@@ -14,11 +19,16 @@
+ #include <drm/drm_gem_atomic_helper.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
+ #include <drm/drm_gem_shmem_helper.h>
++#include <drm/drm_managed.h>
++#include <drm/drm_modeset_helper_vtables.h>
++#include <drm/drm_plane_helper.h>
+ #include <drm/drm_probe_helper.h>
+-#include <drm/drm_simple_kms_helper.h>
++#include <drm/drm_vblank.h>
+ 
+ #include "hyperv_drm.h"
+ 
++#define HYPERV_CURSOR_MAX_DIM	128U
++
+ static int hyperv_blit_to_vram_rect(struct drm_framebuffer *fb,
+ 				    const struct iosys_map *vmap,
+ 				    struct drm_rect *rect)
+@@ -50,6 +60,121 @@
+ 	return hyperv_blit_to_vram_rect(fb, map, &fullscreen);
+ }
+ 
++static u32 hyperv_blend_argb8888(u32 dst, u32 src)
++{
++	u32 a = src >> 24;
++
++	if (a == 0)
++		return dst;
++	if (a == 255)
++		return src | 0xff000000U;
++
++	{
++		u32 inv = 255U - a;
++		u32 r = min_t(u32, 255U, ((src >> 16) & 0xffU) + ((((dst >> 16) & 0xffU) * inv + 127U) / 255U));
++		u32 g = min_t(u32, 255U, ((src >> 8) & 0xffU) + ((((dst >> 8) & 0xffU) * inv + 127U) / 255U));
++		u32 b = min_t(u32, 255U, (src & 0xffU) + (((dst & 0xffU) * inv + 127U) / 255U));
++
++		return 0xff000000U | (r << 16) | (g << 8) | b;
++	}
++}
++
++static void hyperv_rect_union(struct drm_rect *dst, const struct drm_rect *src)
++{
++	if (drm_rect_visible(dst)) {
++		dst->x1 = min(dst->x1, src->x1);
++		dst->y1 = min(dst->y1, src->y1);
++		dst->x2 = max(dst->x2, src->x2);
++		dst->y2 = max(dst->y2, src->y2);
++	} else {
++		*dst = *src;
++	}
++}
++
++static void hyperv_cursor_restore_locked(struct hyperv_drm_device *hv,
++					 struct drm_rect *dirty)
++{
++	struct iosys_map vram = IOSYS_MAP_INIT_VADDR_IOMEM(hv->vram);
++	struct drm_rect r;
++	u32 y;
++
++	if (!hv->cursor_drawn || !hv->cursor_under || hv->screen_depth != 32 ||
++	    hv->fb_pitch == 0) {
++		hv->cursor_drawn = false;
++		return;
++	}
++
++	for (y = 0; y < hv->drawn_h; y++) {
++		size_t off = (size_t)(hv->drawn_y + (int)y) * hv->fb_pitch +
++			     (size_t)hv->drawn_x * 4U;
++
++		iosys_map_memcpy_to(&vram, off,
++				    hv->cursor_under + (size_t)y * hv->drawn_w,
++				    (size_t)hv->drawn_w * 4U);
++	}
++
++	r.x1 = hv->drawn_x;
++	r.y1 = hv->drawn_y;
++	r.x2 = hv->drawn_x + (int)hv->drawn_w;
++	r.y2 = hv->drawn_y + (int)hv->drawn_h;
++	if (dirty)
++		hyperv_rect_union(dirty, &r);
++
++	hv->cursor_drawn = false;
++}
++
++static void hyperv_cursor_draw_locked(struct hyperv_drm_device *hv,
++				      struct drm_rect *dirty)
++{
++	struct iosys_map vram = IOSYS_MAP_INIT_VADDR_IOMEM(hv->vram);
++	struct drm_rect r;
++	int x0, y0, x1, y1, w, h;
++	u32 src_x0, src_y0, row, col;
++
++	if (!hv->cursor_visible || !hv->cursor_argb || !hv->cursor_under ||
++	    !hv->cursor_line || hv->screen_depth != 32 ||
++	    hv->fb_width == 0 || hv->fb_height == 0 || hv->fb_pitch == 0 ||
++	    hv->cursor_w == 0 || hv->cursor_h == 0)
++		return;
++
++	x0 = max(0, hv->cursor_x);
++	y0 = max(0, hv->cursor_y);
++	x1 = min((int)hv->fb_width, hv->cursor_x + (int)hv->cursor_w);
++	y1 = min((int)hv->fb_height, hv->cursor_y + (int)hv->cursor_h);
++	w = x1 - x0;
++	h = y1 - y0;
++	if (w <= 0 || h <= 0)
++		return;
++
++	src_x0 = (u32)(x0 - hv->cursor_x);
++	src_y0 = (u32)(y0 - hv->cursor_y);
++
++	for (row = 0; row < (u32)h; row++) {
++		size_t off = (size_t)(y0 + (int)row) * hv->fb_pitch + (size_t)x0 * 4U;
++		u32 *under_row = hv->cursor_under + (size_t)row * (u32)w;
++		const u32 *src_row = hv->cursor_argb +
++				     (size_t)(src_y0 + row) * hv->cursor_w + src_x0;
++
++		iosys_map_memcpy_from(under_row, &vram, off, (size_t)w * 4U);
++		for (col = 0; col < (u32)w; col++)
++			hv->cursor_line[col] = hyperv_blend_argb8888(under_row[col], src_row[col]);
++		iosys_map_memcpy_to(&vram, off, hv->cursor_line, (size_t)w * 4U);
++	}
++
++	hv->drawn_x = x0;
++	hv->drawn_y = y0;
++	hv->drawn_w = (u32)w;
++	hv->drawn_h = (u32)h;
++	hv->cursor_drawn = true;
++
++	r.x1 = x0;
++	r.y1 = y0;
++	r.x2 = x1;
++	r.y2 = y1;
++	if (dirty)
++		hyperv_rect_union(dirty, &r);
++}
++
+ static int hyperv_connector_get_modes(struct drm_connector *connector)
+ {
+ 	struct hyperv_drm_device *hv = to_hv(connector->dev);
+@@ -98,27 +223,27 @@
+ 	return 0;
+ }
+ 
+-static void hyperv_pipe_enable(struct drm_simple_display_pipe *pipe,
+-			       struct drm_crtc_state *crtc_state,
+-			       struct drm_plane_state *plane_state)
++static int hyperv_primary_plane_atomic_check(struct drm_plane *plane,
++					     struct drm_atomic_state *state)
+ {
+-	struct hyperv_drm_device *hv = to_hv(pipe->crtc.dev);
+-	struct drm_shadow_plane_state *shadow_plane_state = to_drm_shadow_plane_state(plane_state);
++	struct drm_plane_state *new_plane_state = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state = NULL;
++	struct hyperv_drm_device *hv = to_hv(plane->dev);
++	struct drm_framebuffer *fb = new_plane_state->fb;
++	int ret;
+ 
+-	hyperv_hide_hw_ptr(hv->hdev);
+-	hyperv_update_situation(hv->hdev, 1,  hv->screen_depth,
+-				crtc_state->mode.hdisplay,
+-				crtc_state->mode.vdisplay,
+-				plane_state->fb->pitches[0]);
+-	hyperv_blit_to_vram_fullscreen(plane_state->fb, &shadow_plane_state->data[0]);
+-}
++	if (new_plane_state->crtc)
++		crtc_state = drm_atomic_get_new_crtc_state(state, new_plane_state->crtc);
+ 
+-static int hyperv_pipe_check(struct drm_simple_display_pipe *pipe,
+-			     struct drm_plane_state *plane_state,
+-			     struct drm_crtc_state *crtc_state)
+-{
+-	struct hyperv_drm_device *hv = to_hv(pipe->crtc.dev);
+-	struct drm_framebuffer *fb = plane_state->fb;
++	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
++						  DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING,
++						  false, true);
++	if (ret)
++		return ret;
++
++	if (!fb)
++		return 0;
+ 
+ 	if (fb->format->format != DRM_FORMAT_XRGB8888 &&
+ 	    fb->format->format != DRM_FORMAT_ARGB8888)
+@@ -133,25 +258,269 @@
+ 	return 0;
+ }
+ 
+-static void hyperv_pipe_update(struct drm_simple_display_pipe *pipe,
+-			       struct drm_plane_state *old_state)
++static void hyperv_primary_plane_atomic_update(struct drm_plane *plane,
++					       struct drm_atomic_state *state)
++{
++	struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_plane_state *old_plane_state = drm_atomic_get_old_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state = plane_state->crtc ?
++		drm_atomic_get_new_crtc_state(state, plane_state->crtc) : NULL;
++	struct drm_shadow_plane_state *shadow_plane_state = to_drm_shadow_plane_state(plane_state);
++	struct drm_framebuffer *fb = plane_state->fb;
++	struct hyperv_drm_device *hv = to_hv(plane->dev);
++	struct drm_rect damage;
++	struct drm_rect dirty = { 0 };
++	int ret, idx;
++
++	if (!fb || !plane_state->visible)
++		return;
++
++	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
++	if (ret)
++		return;
++
++	if (!drm_dev_enter(&hv->dev, &idx))
++		goto out_end_cpu;
++
++	mutex_lock(&hv->cursor_lock);
++	hv->fb_width = fb->width;
++	hv->fb_height = fb->height;
++	hv->fb_pitch = fb->pitches[0];
++	hyperv_cursor_restore_locked(hv, &dirty);
++
++	if (drm_atomic_helper_damage_merged(old_plane_state, plane_state, &damage)) {
++		hyperv_blit_to_vram_rect(fb, &shadow_plane_state->data[0], &damage);
++		hyperv_rect_union(&dirty, &damage);
++	} else if (old_plane_state->fb != fb || (crtc_state && crtc_state->active_changed)) {
++		struct drm_rect full = { .x1 = 0, .y1 = 0, .x2 = fb->width, .y2 = fb->height };
++
++		hyperv_blit_to_vram_fullscreen(fb, &shadow_plane_state->data[0]);
++		hyperv_rect_union(&dirty, &full);
++	}
++
++	hyperv_cursor_draw_locked(hv, &dirty);
++	if (drm_rect_visible(&dirty))
++		hyperv_update_dirt(hv->hdev, &dirty);
++	mutex_unlock(&hv->cursor_lock);
++
++	drm_dev_exit(idx);
++out_end_cpu:
++	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
++}
++
++static void hyperv_primary_plane_atomic_disable(struct drm_plane *plane,
++						struct drm_atomic_state *state)
++{
++	struct hyperv_drm_device *hv = to_hv(plane->dev);
++	int idx;
++
++	if (!drm_dev_enter(&hv->dev, &idx))
++		return;
++
++	mutex_lock(&hv->cursor_lock);
++	hv->cursor_drawn = false;
++	mutex_unlock(&hv->cursor_lock);
++
++	drm_dev_exit(idx);
++}
++
++static const struct drm_plane_helper_funcs hyperv_primary_plane_helper_funcs = {
++	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
++	.atomic_check = hyperv_primary_plane_atomic_check,
++	.atomic_update = hyperv_primary_plane_atomic_update,
++	.atomic_disable = hyperv_primary_plane_atomic_disable,
++};
++
++static const struct drm_plane_funcs hyperv_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	DRM_GEM_SHADOW_PLANE_FUNCS,
++};
++
++static int hyperv_cursor_plane_atomic_check(struct drm_plane *plane,
++					    struct drm_atomic_state *state)
++{
++	struct drm_plane_state *new_plane_state = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state = NULL;
++
++	if (new_plane_state->crtc)
++		crtc_state = drm_atomic_get_new_crtc_state(state, new_plane_state->crtc);
++
++	return drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
++						  DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING,
++						  true, true);
++}
++
++static void hyperv_cursor_plane_atomic_update(struct drm_plane *plane,
++					      struct drm_atomic_state *state)
+ {
+-	struct hyperv_drm_device *hv = to_hv(pipe->crtc.dev);
+-	struct drm_plane_state *state = pipe->plane.state;
+-	struct drm_shadow_plane_state *shadow_plane_state = to_drm_shadow_plane_state(state);
+-	struct drm_rect rect;
++	struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_shadow_plane_state *shadow_plane_state = to_drm_shadow_plane_state(plane_state);
++	struct drm_framebuffer *fb = plane_state->fb;
++	struct hyperv_drm_device *hv = to_hv(plane->dev);
++	struct drm_rect dirty = { 0 };
++	u32 cw, ch, row;
++	int ret, idx;
++
++	if (!plane_state->visible || !fb || !plane_state->crtc ||
++	    !hv->cursor_argb || fb->format->cpp[0] != 4) {
++		if (drm_dev_enter(&hv->dev, &idx)) {
++			mutex_lock(&hv->cursor_lock);
++			hyperv_cursor_restore_locked(hv, &dirty);
++			hv->cursor_visible = false;
++			if (drm_rect_visible(&dirty))
++				hyperv_update_dirt(hv->hdev, &dirty);
++			mutex_unlock(&hv->cursor_lock);
++			drm_dev_exit(idx);
++		}
++		return;
++	}
++
++	cw = min_t(u32, fb->width, HYPERV_CURSOR_MAX_DIM);
++	ch = min_t(u32, fb->height, HYPERV_CURSOR_MAX_DIM);
++
++	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
++	if (ret)
++		return;
++
++	if (!drm_dev_enter(&hv->dev, &idx))
++		goto out_end_cpu;
++
++	if (iosys_map_is_null(&shadow_plane_state->data[0])) {
++		drm_dev_exit(idx);
++		goto out_end_cpu;
++	}
++
++	mutex_lock(&hv->cursor_lock);
++	hyperv_cursor_restore_locked(hv, &dirty);
++	for (row = 0; row < ch; row++) {
++		size_t src_off = fb->offsets[0] + (size_t)row * fb->pitches[0];
+ 
+-	if (drm_atomic_helper_damage_merged(old_state, state, &rect)) {
+-		hyperv_blit_to_vram_rect(state->fb, &shadow_plane_state->data[0], &rect);
+-		hyperv_update_dirt(hv->hdev, &rect);
++		iosys_map_memcpy_from(hv->cursor_argb + (size_t)row * cw,
++				      &shadow_plane_state->data[0], src_off, (size_t)cw * 4U);
+ 	}
++	hv->cursor_x = plane_state->crtc_x;
++	hv->cursor_y = plane_state->crtc_y;
++	hv->cursor_w = cw;
++	hv->cursor_h = ch;
++	hv->cursor_visible = true;
++	hyperv_cursor_draw_locked(hv, &dirty);
++	if (drm_rect_visible(&dirty))
++		hyperv_update_dirt(hv->hdev, &dirty);
++	mutex_unlock(&hv->cursor_lock);
++
++	drm_dev_exit(idx);
++out_end_cpu:
++	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+ }
+ 
+-static const struct drm_simple_display_pipe_funcs hyperv_pipe_funcs = {
+-	.enable	= hyperv_pipe_enable,
+-	.check = hyperv_pipe_check,
+-	.update	= hyperv_pipe_update,
+-	DRM_GEM_SIMPLE_DISPLAY_PIPE_SHADOW_PLANE_FUNCS,
++static void hyperv_cursor_plane_atomic_disable(struct drm_plane *plane,
++					       struct drm_atomic_state *state)
++{
++	struct hyperv_drm_device *hv = to_hv(plane->dev);
++	struct drm_rect dirty = { 0 };
++	int idx;
++
++	if (!drm_dev_enter(&hv->dev, &idx))
++		return;
++
++	mutex_lock(&hv->cursor_lock);
++	hyperv_cursor_restore_locked(hv, &dirty);
++	hv->cursor_visible = false;
++	if (drm_rect_visible(&dirty))
++		hyperv_update_dirt(hv->hdev, &dirty);
++	mutex_unlock(&hv->cursor_lock);
++
++	drm_dev_exit(idx);
++}
++
++static const struct drm_plane_helper_funcs hyperv_cursor_plane_helper_funcs = {
++	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
++	.atomic_check = hyperv_cursor_plane_atomic_check,
++	.atomic_update = hyperv_cursor_plane_atomic_update,
++	.atomic_disable = hyperv_cursor_plane_atomic_disable,
++};
++
++static enum drm_mode_status hyperv_crtc_mode_valid(struct drm_crtc *crtc,
++						   const struct drm_display_mode *mode)
++{
++	struct hyperv_drm_device *hv = to_hv(crtc->dev);
++
++	if (hyperv_check_size(hv, mode->hdisplay, mode->vdisplay, NULL))
++		return MODE_BAD;
++
++	return MODE_OK;
++}
++
++static void hyperv_crtc_atomic_enable(struct drm_crtc *crtc,
++				      struct drm_atomic_state *state)
++{
++	struct hyperv_drm_device *hv = to_hv(crtc->dev);
++	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
++	struct drm_framebuffer *fb = hv->primary_plane.state ? hv->primary_plane.state->fb : NULL;
++	u32 pitch = fb ? fb->pitches[0] : crtc_state->mode.hdisplay * (hv->screen_depth / 8);
++
++	hyperv_hide_hw_ptr(hv->hdev);
++	hyperv_update_situation(hv->hdev, 1, hv->screen_depth,
++				crtc_state->mode.hdisplay,
++				crtc_state->mode.vdisplay,
++				pitch);
++
++	mutex_lock(&hv->cursor_lock);
++	hv->fb_width = crtc_state->mode.hdisplay;
++	hv->fb_height = crtc_state->mode.vdisplay;
++	hv->fb_pitch = pitch;
++	hv->cursor_drawn = false;
++	mutex_unlock(&hv->cursor_lock);
++}
++
++static void hyperv_crtc_atomic_disable(struct drm_crtc *crtc,
++				       struct drm_atomic_state *state)
++{
++	struct hyperv_drm_device *hv = to_hv(crtc->dev);
++
++	mutex_lock(&hv->cursor_lock);
++	hv->fb_width = 0;
++	hv->fb_height = 0;
++	hv->fb_pitch = 0;
++	hv->cursor_drawn = false;
++	mutex_unlock(&hv->cursor_lock);
++}
++
++static void hyperv_crtc_atomic_flush(struct drm_crtc *crtc,
++				     struct drm_atomic_state *state)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	if (crtc->state && crtc->state->event) {
++		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		crtc->state->event = NULL;
++	}
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++}
++
++static const struct drm_crtc_helper_funcs hyperv_crtc_helper_funcs = {
++	.mode_valid = hyperv_crtc_mode_valid,
++	.atomic_check = drm_crtc_helper_atomic_check,
++	.atomic_flush = hyperv_crtc_atomic_flush,
++	.atomic_enable = hyperv_crtc_atomic_enable,
++	.atomic_disable = hyperv_crtc_atomic_disable,
++};
++
++static const struct drm_crtc_funcs hyperv_crtc_funcs = {
++	.reset = drm_atomic_helper_crtc_reset,
++	.destroy = drm_crtc_cleanup,
++	.set_config = drm_atomic_helper_set_config,
++	.page_flip = drm_atomic_helper_page_flip,
++	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
++};
++
++static const struct drm_encoder_funcs hyperv_encoder_funcs = {
++	.destroy = drm_encoder_cleanup,
+ };
+ 
+ static const uint32_t hyperv_formats[] = {
+@@ -159,6 +528,10 @@
+ 	DRM_FORMAT_ARGB8888,
+ };
+ 
++static const uint32_t hyperv_cursor_formats[] = {
++	DRM_FORMAT_ARGB8888,
++};
++
+ static const uint64_t hyperv_modifiers[] = {
+ 	DRM_FORMAT_MOD_LINEAR,
+ 	DRM_FORMAT_MOD_INVALID
+@@ -166,21 +539,43 @@
+ 
+ static inline int hyperv_pipe_init(struct hyperv_drm_device *hv)
+ {
++	struct drm_device *dev = &hv->dev;
+ 	int ret;
+ 
+-	ret = drm_simple_display_pipe_init(&hv->dev,
+-					   &hv->pipe,
+-					   &hyperv_pipe_funcs,
+-					   hyperv_formats,
+-					   ARRAY_SIZE(hyperv_formats),
+-					   hyperv_modifiers,
+-					   &hv->connector);
++	ret = drm_universal_plane_init(dev, &hv->primary_plane, 0,
++				       &hyperv_plane_funcs,
++				       hyperv_formats,
++				       ARRAY_SIZE(hyperv_formats),
++				       hyperv_modifiers,
++				       DRM_PLANE_TYPE_PRIMARY, NULL);
+ 	if (ret)
+ 		return ret;
++	drm_plane_helper_add(&hv->primary_plane, &hyperv_primary_plane_helper_funcs);
++	drm_plane_enable_fb_damage_clips(&hv->primary_plane);
+ 
+-	drm_plane_enable_fb_damage_clips(&hv->pipe.plane);
++	ret = drm_universal_plane_init(dev, &hv->cursor_plane, 0,
++				       &hyperv_plane_funcs,
++				       hyperv_cursor_formats,
++				       ARRAY_SIZE(hyperv_cursor_formats),
++				       hyperv_modifiers,
++				       DRM_PLANE_TYPE_CURSOR, NULL);
++	if (ret)
++		return ret;
++	drm_plane_helper_add(&hv->cursor_plane, &hyperv_cursor_plane_helper_funcs);
+ 
+-	return 0;
++	ret = drm_crtc_init_with_planes(dev, &hv->crtc, &hv->primary_plane,
++					&hv->cursor_plane, &hyperv_crtc_funcs, NULL);
++	if (ret)
++		return ret;
++	drm_crtc_helper_add(&hv->crtc, &hyperv_crtc_helper_funcs);
++
++	ret = drm_encoder_init(dev, &hv->encoder, &hyperv_encoder_funcs,
++			       DRM_MODE_ENCODER_VIRTUAL, NULL);
++	if (ret)
++		return ret;
++	hv->encoder.possible_crtcs = drm_crtc_mask(&hv->crtc);
++
++	return drm_connector_attach_encoder(&hv->connector, &hv->encoder);
+ }
+ 
+ static enum drm_mode_status
+@@ -202,6 +597,10 @@
+ 	.atomic_commit = drm_atomic_helper_commit,
+ };
+ 
++static const struct drm_mode_config_helper_funcs hyperv_mode_config_helper_funcs = {
++	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
++};
++
+ int hyperv_mode_config_init(struct hyperv_drm_device *hv)
+ {
+ 	struct drm_device *dev = &hv->dev;
+@@ -219,9 +618,21 @@
+ 	dev->mode_config.max_height = hv->screen_height_max;
+ 
+ 	dev->mode_config.preferred_depth = hv->screen_depth;
++	dev->mode_config.cursor_width = 64;
++	dev->mode_config.cursor_height = 64;
+ 	dev->mode_config.prefer_shadow = 0;
+ 
+ 	dev->mode_config.funcs = &hyperv_mode_config_funcs;
++	dev->mode_config.helper_private = &hyperv_mode_config_helper_funcs;
++
++	mutex_init(&hv->cursor_lock);
++	hv->cursor_argb = drmm_kcalloc(dev, HYPERV_CURSOR_MAX_DIM * HYPERV_CURSOR_MAX_DIM,
++					sizeof(u32), GFP_KERNEL);
++	hv->cursor_under = drmm_kcalloc(dev, HYPERV_CURSOR_MAX_DIM * HYPERV_CURSOR_MAX_DIM,
++					sizeof(u32), GFP_KERNEL);
++	hv->cursor_line = drmm_kcalloc(dev, HYPERV_CURSOR_MAX_DIM, sizeof(u32), GFP_KERNEL);
++	if (!hv->cursor_argb || !hv->cursor_under || !hv->cursor_line)
++		return -ENOMEM;
+ 
+ 	ret = hyperv_conn_init(hv);
+ 	if (ret) {
+diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
+--- a/drivers/gpu/drm/tiny/simpledrm.c	2026-12-07 00:34:17.325234111 -0500
++++ b/drivers/gpu/drm/tiny/simpledrm.c	2026-12-07 00:34:17.395576482 -0500
+@@ -3,6 +3,7 @@
+ #include <linux/clk.h>
+ #include <linux/of_clk.h>
+ #include <linux/minmax.h>
++#include <linux/mutex.h>
+ #include <linux/of_address.h>
+ #include <linux/platform_data/simplefb.h>
+ #include <linux/platform_device.h>
+@@ -17,6 +18,7 @@
+ #include <drm/drm_device.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_fbdev_generic.h>
++#include <drm/drm_framebuffer.h>
+ #include <drm/drm_format_helper.h>
+ #include <drm/drm_gem_atomic_helper.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
+@@ -26,6 +28,8 @@
+ #include <drm/drm_plane_helper.h>
+ #include <drm/drm_probe_helper.h>
+ 
++#define SIMPLEDRM_CURSOR_MAX_DIM	128U
++
+ #define DRIVER_NAME	"simpledrm"
+ #define DRIVER_DESC	"DRM driver for simple-framebuffer platform devices"
+ #define DRIVER_DATE	"20200625"
+@@ -240,9 +244,26 @@
+ 	uint32_t formats[8];
+ 	size_t nformats;
+ 	struct drm_plane primary_plane;
++	struct drm_plane cursor_plane;
+ 	struct drm_crtc crtc;
+ 	struct drm_encoder encoder;
+ 	struct drm_connector connector;
++
++	/* software cursor plane */
++	struct mutex cursor_lock;
++	bool cursor_visible;
++	bool cursor_drawn;
++	int cursor_x;
++	int cursor_y;
++	u32 cursor_w;
++	u32 cursor_h;
++	int drawn_x;
++	int drawn_y;
++	u32 drawn_w;
++	u32 drawn_h;
++	u32 *cursor_argb;
++	u32 *cursor_under;
++	u32 *cursor_line;
+ };
+ 
+ static struct simpledrm_device *simpledrm_device_of_dev(struct drm_device *dev)
+@@ -472,6 +493,89 @@
+  * Modesetting
+  */
+ 
++static u32 simpledrm_blend_argb8888(u32 dst, u32 src)
++{
++	u32 a = src >> 24;
++
++	if (a == 0)
++		return dst;
++	if (a == 255)
++		return src | 0xff000000U;
++
++	{
++		u32 inv = 255U - a;
++		u32 r = min_t(u32, 255U, ((src >> 16) & 0xffU) + ((((dst >> 16) & 0xffU) * inv + 127U) / 255U));
++		u32 g = min_t(u32, 255U, ((src >> 8) & 0xffU) + ((((dst >> 8) & 0xffU) * inv + 127U) / 255U));
++		u32 b = min_t(u32, 255U, (src & 0xffU) + (((dst & 0xffU) * inv + 127U) / 255U));
++
++		return 0xff000000U | (r << 16) | (g << 8) | b;
++	}
++}
++
++static void simpledrm_cursor_restore_locked(struct simpledrm_device *sdev)
++{
++	u32 y;
++
++	if (!sdev->cursor_drawn || !sdev->cursor_under || sdev->format->cpp[0] != 4) {
++		sdev->cursor_drawn = false;
++		return;
++	}
++
++	for (y = 0; y < sdev->drawn_h; y++) {
++		size_t off = (size_t)(sdev->drawn_y + (int)y) * sdev->pitch +
++			     (size_t)sdev->drawn_x * 4U;
++
++		iosys_map_memcpy_to(&sdev->screen_base, off,
++				    sdev->cursor_under + (size_t)y * sdev->drawn_w,
++				    (size_t)sdev->drawn_w * 4U);
++	}
++
++	sdev->cursor_drawn = false;
++}
++
++static void simpledrm_cursor_draw_locked(struct simpledrm_device *sdev)
++{
++	int fb_w = (int)sdev->mode.hdisplay;
++	int fb_h = (int)sdev->mode.vdisplay;
++	int x0, y0, x1, y1, w, h;
++	u32 src_x0, src_y0, row, col;
++
++	if (!sdev->cursor_visible || !sdev->cursor_argb ||
++	    !sdev->cursor_under || !sdev->cursor_line ||
++	    sdev->format->cpp[0] != 4 || sdev->cursor_w == 0 || sdev->cursor_h == 0)
++		return;
++
++	x0 = max(0, sdev->cursor_x);
++	y0 = max(0, sdev->cursor_y);
++	x1 = min(fb_w, sdev->cursor_x + (int)sdev->cursor_w);
++	y1 = min(fb_h, sdev->cursor_y + (int)sdev->cursor_h);
++	w = x1 - x0;
++	h = y1 - y0;
++	if (w <= 0 || h <= 0)
++		return;
++
++	src_x0 = (u32)(x0 - sdev->cursor_x);
++	src_y0 = (u32)(y0 - sdev->cursor_y);
++
++	for (row = 0; row < (u32)h; row++) {
++		size_t off = (size_t)(y0 + (int)row) * sdev->pitch + (size_t)x0 * 4U;
++		u32 *under_row = sdev->cursor_under + (size_t)row * (u32)w;
++		const u32 *src_row = sdev->cursor_argb +
++				     (size_t)(src_y0 + row) * sdev->cursor_w + src_x0;
++
++		iosys_map_memcpy_from(under_row, &sdev->screen_base, off, (size_t)w * 4U);
++		for (col = 0; col < (u32)w; col++)
++			sdev->cursor_line[col] = simpledrm_blend_argb8888(under_row[col], src_row[col]);
++		iosys_map_memcpy_to(&sdev->screen_base, off, sdev->cursor_line, (size_t)w * 4U);
++	}
++
++	sdev->drawn_x = x0;
++	sdev->drawn_y = y0;
++	sdev->drawn_w = (u32)w;
++	sdev->drawn_h = (u32)h;
++	sdev->cursor_drawn = true;
++}
++
+ static const uint64_t simpledrm_primary_plane_format_modifiers[] = {
+ 	DRM_FORMAT_MOD_LINEAR,
+ 	DRM_FORMAT_MOD_INVALID
+@@ -497,6 +601,9 @@
+ 	if (!drm_dev_enter(dev, &idx))
+ 		goto out_drm_gem_fb_end_cpu_access;
+ 
++	mutex_lock(&sdev->cursor_lock);
++	simpledrm_cursor_restore_locked(sdev);
++
+ 	drm_atomic_helper_damage_iter_init(&iter, old_plane_state, plane_state);
+ 	drm_atomic_for_each_plane_damage(&iter, &damage) {
+ 		struct drm_rect dst_clip = plane_state->dst;
+@@ -510,6 +617,9 @@
+ 			    fb, &damage);
+ 	}
+ 
++	simpledrm_cursor_draw_locked(sdev);
++	mutex_unlock(&sdev->cursor_lock);
++
+ 	drm_dev_exit(idx);
+ out_drm_gem_fb_end_cpu_access:
+ 	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+@@ -525,8 +635,11 @@
+ 	if (!drm_dev_enter(dev, &idx))
+ 		return;
+ 
++	mutex_lock(&sdev->cursor_lock);
++	sdev->cursor_drawn = false;
+ 	/* Clear screen to black if disabled */
+ 	iosys_map_memset(&sdev->screen_base, 0, 0, sdev->pitch * sdev->mode.vdisplay);
++	mutex_unlock(&sdev->cursor_lock);
+ 
+ 	drm_dev_exit(idx);
+ }
+@@ -545,6 +658,116 @@
+ 	DRM_GEM_SHADOW_PLANE_FUNCS,
+ };
+ 
++static const uint32_t simpledrm_cursor_plane_formats[] = {
++	DRM_FORMAT_ARGB8888,
++};
++
++static int simpledrm_cursor_plane_helper_atomic_check(struct drm_plane *plane,
++						     struct drm_atomic_state *state)
++{
++	struct drm_plane_state *new_plane_state = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state = NULL;
++
++	if (new_plane_state->crtc)
++		crtc_state = drm_atomic_get_new_crtc_state(state, new_plane_state->crtc);
++
++	return drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
++						   DRM_PLANE_NO_SCALING,
++						   DRM_PLANE_NO_SCALING,
++						   true, true);
++}
++
++static void simpledrm_cursor_plane_helper_atomic_update(struct drm_plane *plane,
++							struct drm_atomic_state *state)
++{
++	struct drm_plane_state *plane_state = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_shadow_plane_state *shadow_plane_state = to_drm_shadow_plane_state(plane_state);
++	struct drm_framebuffer *fb = plane_state->fb;
++	struct drm_device *dev = plane->dev;
++	struct simpledrm_device *sdev = simpledrm_device_of_dev(dev);
++	u32 cw, ch, row;
++	int ret, idx;
++
++	if (!plane_state->visible || !fb || !plane_state->crtc ||
++	    !sdev->cursor_argb || fb->format->cpp[0] != 4) {
++		if (drm_dev_enter(dev, &idx)) {
++			mutex_lock(&sdev->cursor_lock);
++			simpledrm_cursor_restore_locked(sdev);
++			sdev->cursor_visible = false;
++			mutex_unlock(&sdev->cursor_lock);
++			drm_dev_exit(idx);
++		}
++		return;
++	}
++
++	cw = min_t(u32, fb->width, SIMPLEDRM_CURSOR_MAX_DIM);
++	ch = min_t(u32, fb->height, SIMPLEDRM_CURSOR_MAX_DIM);
++
++	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
++	if (ret)
++		return;
++
++	if (!drm_dev_enter(dev, &idx))
++		goto out_end_cpu;
++
++	if (iosys_map_is_null(&shadow_plane_state->data[0])) {
++		drm_dev_exit(idx);
++		goto out_end_cpu;
++	}
++
++	mutex_lock(&sdev->cursor_lock);
++	simpledrm_cursor_restore_locked(sdev);
++	for (row = 0; row < ch; row++) {
++		size_t src_off = fb->offsets[0] + (size_t)row * fb->pitches[0];
++
++		iosys_map_memcpy_from(sdev->cursor_argb + (size_t)row * cw,
++				      &shadow_plane_state->data[0], src_off, (size_t)cw * 4U);
++	}
++	sdev->cursor_x = plane_state->crtc_x;
++	sdev->cursor_y = plane_state->crtc_y;
++	sdev->cursor_w = cw;
++	sdev->cursor_h = ch;
++	sdev->cursor_visible = true;
++	simpledrm_cursor_draw_locked(sdev);
++	mutex_unlock(&sdev->cursor_lock);
++
++	drm_dev_exit(idx);
++out_end_cpu:
++	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
++}
++
++static void simpledrm_cursor_plane_helper_atomic_disable(struct drm_plane *plane,
++							 struct drm_atomic_state *state)
++{
++	struct drm_device *dev = plane->dev;
++	struct simpledrm_device *sdev = simpledrm_device_of_dev(dev);
++	int idx;
++
++	if (!drm_dev_enter(dev, &idx))
++		return;
++
++	mutex_lock(&sdev->cursor_lock);
++	simpledrm_cursor_restore_locked(sdev);
++	sdev->cursor_visible = false;
++	mutex_unlock(&sdev->cursor_lock);
++
++	drm_dev_exit(idx);
++}
++
++static const struct drm_plane_helper_funcs simpledrm_cursor_plane_helper_funcs = {
++	DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
++	.atomic_check = simpledrm_cursor_plane_helper_atomic_check,
++	.atomic_update = simpledrm_cursor_plane_helper_atomic_update,
++	.atomic_disable = simpledrm_cursor_plane_helper_atomic_disable,
++};
++
++static const struct drm_plane_funcs simpledrm_cursor_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	DRM_GEM_SHADOW_PLANE_FUNCS,
++};
++
+ static enum drm_mode_status simpledrm_crtc_helper_mode_valid(struct drm_crtc *crtc,
+ 							     const struct drm_display_mode *mode)
+ {
+@@ -630,6 +853,7 @@
+ 	const struct drm_format_info *format;
+ 	struct resource *res, *mem = NULL;
+ 	struct drm_plane *primary_plane;
++	struct drm_plane *cursor_plane;
+ 	struct drm_crtc *crtc;
+ 	struct drm_encoder *encoder;
+ 	struct drm_connector *connector;
+@@ -781,13 +1005,24 @@
+ 	max_width = max_t(unsigned long, width, DRM_SHADOW_PLANE_MAX_WIDTH);
+ 	max_height = max_t(unsigned long, height, DRM_SHADOW_PLANE_MAX_HEIGHT);
+ 
+-	dev->mode_config.min_width = width;
++	dev->mode_config.min_width = 1;
+ 	dev->mode_config.max_width = max_width;
+-	dev->mode_config.min_height = height;
++	dev->mode_config.min_height = 1;
+ 	dev->mode_config.max_height = max_height;
+ 	dev->mode_config.preferred_depth = format->depth;
++	dev->mode_config.cursor_width = 64;
++	dev->mode_config.cursor_height = 64;
+ 	dev->mode_config.funcs = &simpledrm_mode_config_funcs;
+ 
++	mutex_init(&sdev->cursor_lock);
++	sdev->cursor_argb = drmm_kcalloc(dev, SIMPLEDRM_CURSOR_MAX_DIM * SIMPLEDRM_CURSOR_MAX_DIM,
++					sizeof(u32), GFP_KERNEL);
++	sdev->cursor_under = drmm_kcalloc(dev, SIMPLEDRM_CURSOR_MAX_DIM * SIMPLEDRM_CURSOR_MAX_DIM,
++					 sizeof(u32), GFP_KERNEL);
++	sdev->cursor_line = drmm_kcalloc(dev, SIMPLEDRM_CURSOR_MAX_DIM, sizeof(u32), GFP_KERNEL);
++	if (!sdev->cursor_argb || !sdev->cursor_under || !sdev->cursor_line)
++		return ERR_PTR(-ENOMEM);
++
+ 	/* Primary plane */
+ 
+ 	nformats = drm_fb_build_fourcc_list(dev, &format->format, 1,
+@@ -805,10 +1040,22 @@
+ 	drm_plane_helper_add(primary_plane, &simpledrm_primary_plane_helper_funcs);
+ 	drm_plane_enable_fb_damage_clips(primary_plane);
+ 
++	/* Cursor plane */
++
++	cursor_plane = &sdev->cursor_plane;
++	ret = drm_universal_plane_init(dev, cursor_plane, 0, &simpledrm_cursor_plane_funcs,
++				       simpledrm_cursor_plane_formats,
++				       ARRAY_SIZE(simpledrm_cursor_plane_formats),
++				       simpledrm_primary_plane_format_modifiers,
++				       DRM_PLANE_TYPE_CURSOR, NULL);
++	if (ret)
++		return ERR_PTR(ret);
++	drm_plane_helper_add(cursor_plane, &simpledrm_cursor_plane_helper_funcs);
++
+ 	/* CRTC */
+ 
+ 	crtc = &sdev->crtc;
+-	ret = drm_crtc_init_with_planes(dev, crtc, primary_plane, NULL,
++	ret = drm_crtc_init_with_planes(dev, crtc, primary_plane, cursor_plane,
+ 					&simpledrm_crtc_funcs, NULL);
+ 	if (ret)
+ 		return ERR_PTR(ret);

@@ -11,6 +11,9 @@ chromeos-base/cros-disks seccomp
 chromeos-base/update_engine -cros_p2p
 chromeos-base/metrics -metrics_uploader
 chromeos-base/crosvm tpm2
+chromeos-base/tpm2-simulator -tpm
+chromeos-base/vboot_reference -tpm -tpm_dynamic
+sys-fs/ecryptfs-utils -tpm
 chromeos-base/shill -cellular
 net-firewall/nftables -doc
 sys-kernel/chromeos-kernel-6_6 kcfi lockdown module_sign

@@ -1,0 +1,5 @@
+# Copyright (c) 2026 Andrew D. Paolucci
+# TitaniumOS autologin skips the login screen (login-prompt-visible), so also
+# start boot-complete on start-user-session to trigger system-services, KSPP
+# sysctls, firewall rules, and update-engine on every boot.
+start on login-prompt-visible or start-user-session

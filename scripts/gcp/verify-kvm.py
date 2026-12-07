@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""KVM-accelerated 3-boot UEFI verification & encstateful security audit for TitaniumOS."""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import subprocess
+import time
+from PIL import Image, ImageChops
+
+
+def find_latest_image(cros_root: str) -> str:
+    pattern = f"{cros_root}/src/build/images/amd64-titanium/latest/titaniumos-*-amd64-titanium.bin"
+    matches = sorted(glob.glob(pattern))
+    if not matches:
+        raise FileNotFoundError(f"No TitaniumOS disk image matching {pattern}")
+    return matches[-1]
+
+
+def find_ovmf() -> tuple[str, str]:
+    code = next(
+        (
+            p
+            for p in (
+                "/usr/share/OVMF/OVMF_CODE_4M.fd",
+                "/usr/share/OVMF/OVMF_CODE.fd",
+                "/usr/share/edk2/OvmfX64/OVMF_CODE.fd",
+            )
+            if os.path.exists(p)
+        ),
+        "",
+    )
+    vars_fd = next(
+        (
+            p
+            for p in (
+                "/usr/share/OVMF/OVMF_VARS_4M.fd",
+                "/usr/share/OVMF/OVMF_VARS.fd",
+                "/usr/share/edk2/OvmfX64/OVMF_VARS.fd",
+            )
+            if os.path.exists(p)
+        ),
+        "",
+    )
+    if not code or not vars_fd:
+        raise FileNotFoundError("Missing OVMF firmware files under /usr/share/{OVMF,edk2}")
+    return code, vars_fd
+
+
+def qmp(sock: socket.socket, cmd: str, args: dict | None = None):
+    payload: dict = {"execute": cmd}
+    if args is not None:
+        payload["arguments"] = args
+    sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+    buf = b""
+    while True:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise RuntimeError("QMP socket closed unexpectedly")
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            msg = json.loads(line.decode("utf-8"))
+            if "return" in msg:
+                return msg["return"]
+            if "error" in msg:
+                raise RuntimeError(f"QMP error on {cmd}: {msg['error']}")
+
+
+def connect_qmp(sock_path: str) -> socket.socket:
+    for _ in range(60):
+        if os.path.exists(sock_path):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(30)
+            s.connect(sock_path)
+            s.recv(4096)
+            qmp(s, "qmp_capabilities")
+            return s
+        time.sleep(0.25)
+    raise RuntimeError(f"Timed out waiting for QMP socket {sock_path}")
+
+
+def capture(sock: socket.socket, workdir: str, out_dir: str, name: str) -> tuple[str, str]:
+    ppm = f"{workdir}/{name}.ppm"
+    png = f"{out_dir}/{name}.png"
+    qmp(sock, "screendump", {"filename": ppm})
+    with Image.open(ppm) as im:
+        im.save(png, "PNG")
+        digest = hashlib.sha256(im.tobytes()).hexdigest()[:12]
+        sz = im.size
+    if os.path.exists(ppm):
+        os.remove(ppm)
+    print(f"CAP {name}: {sz} sha={digest}", flush=True)
+    return png, digest
+
+
+def hmp_move(sock: socket.socket, dx: int, dy: int) -> None:
+    qmp(sock, "human-monitor-command", {"command-line": f"mouse_move {dx} {dy}"})
+
+
+def reset_pointer(sock: socket.socket) -> None:
+    for _ in range(15):
+        hmp_move(sock, -150, -150)
+        time.sleep(0.02)
+
+
+def move_and_verify_cursor(
+    sock: socket.socket, workdir: str, out_dir: str, name1: str, name2: str
+) -> tuple[tuple[int, int, int, int] | None, str, str]:
+    reset_pointer(sock)
+    for _ in range(3):
+        hmp_move(sock, 65, 110)
+        time.sleep(0.05)
+    time.sleep(1.0)
+    p1, _ = capture(sock, workdir, out_dir, name1)
+
+    for _ in range(5):
+        hmp_move(sock, 110, 15)
+        time.sleep(0.05)
+    time.sleep(1.0)
+    p2, _ = capture(sock, workdir, out_dir, name2)
+
+    with Image.open(p1).convert("RGB") as i1, Image.open(p2).convert("RGB") as i2:
+        bbox = ImageChops.difference(i1, i2).getbbox()
+    print(f"CURSOR_DIFF {name1}->{name2}: {bbox}", flush=True)
+    return bbox, p1, p2
+
+
+def load_daemons_list(daemons_file: str) -> list[str]:
+    default_daemons = [
+        "update-engine",
+        "shill",
+        "cryptohomed",
+        "chapsd",
+        "trunksd",
+        "attestationd",
+    ]
+    path = daemons_file
+    if not path:
+        candidate = (
+            pathlib.Path(__file__).resolve().parents[2]
+            / "overlay-amd64-titanium"
+            / "sys-libs"
+            / "hardened_malloc"
+            / "files"
+            / "hardened-malloc-daemons.list"
+        )
+        if candidate.is_file():
+            path = str(candidate)
+    if not path or not os.path.isfile(path):
+        return default_daemons
+    out: list[str] = []
+    for raw in pathlib.Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        out.append(line)
+    return out or default_daemons
+
+
+def wait_for_desktop(
+    sock: socket.socket, workdir: str, out_dir: str, label: str, min_wait: int, max_wait: int
+) -> int:
+    t0 = time.time()
+    prev_h = None
+    early_hashes: set[str] = {"972c4d31378f"}
+    saw_transition = False
+    while time.time() - t0 < max_wait:
+        elapsed = int(time.time() - t0)
+        _, h = capture(sock, workdir, out_dir, f"{label}_t{elapsed:03d}")
+        if elapsed < 14:
+            early_hashes.add(h)
+        if elapsed >= 10 and h not in early_hashes:
+            saw_transition = True
+        if elapsed >= min_wait and saw_transition and h == prev_h:
+            return elapsed
+        prev_h = h
+        time.sleep(6 if elapsed < min_wait else 4)
+    return int(time.time() - t0)
+
+
+def launch_qemu(
+    ovmf_code: str, vars_fd: str, disk_path: str, disk_fmt: str, qmp_sock: str, serial_log: str
+) -> subprocess.Popen:
+    use_kvm = os.path.exists("/dev/kvm")
+    cmd = [
+        "qemu-system-x86_64",
+        *(["-enable-kvm", "-cpu", "host"] if use_kvm else ["-cpu", "max"]),
+        "-machine",
+        "q35",
+        "-smp",
+        "4",
+        "-m",
+        "4096",
+        "-vga",
+        "std",
+        "-device",
+        "qemu-xhci,id=xhci",
+        "-device",
+        "usb-kbd",
+        "-device",
+        "usb-mouse",
+        "-drive",
+        f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+        "-drive",
+        f"if=pflash,format=raw,file={vars_fd}",
+        "-drive",
+        f"if=virtio,format={disk_fmt},file={disk_path}",
+        "-display",
+        "none",
+        "-qmp",
+        f"unix:{qmp_sock},server=on,wait=off",
+        "-serial",
+        f"file:{serial_log}",
+    ]
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def shutdown_qemu(proc: subprocess.Popen, sock: socket.socket) -> None:
+    try:
+        qmp(sock, "system_powerdown")
+        proc.wait(timeout=30)
+    except Exception:
+        try:
+            qmp(sock, "quit")
+        except Exception:
+            proc.kill()
+        proc.wait(timeout=15)
+    finally:
+        sock.close()
+
+
+def inspect_encstateful(raw_disk: str, label: str) -> dict:
+    script = r"""#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/sbin:/usr/sbin:$PATH"
+RAW="$1"
+WORK="$(mktemp -d /tmp/tios-enc-XXXXXX)"
+mkdir -p "$WORK/s" "$WORK/e"
+LOOP="$(losetup --show -f -P "$RAW")"
+DM=""
+BL=""
+cleanup() {
+  umount "$WORK/e" 2>/dev/null || true
+  if [ -n "$DM" ]; then dmsetup remove "$DM" --noudevsync 2>/dev/null || true; fi
+  if [ -n "$BL" ]; then losetup -d "$BL" 2>/dev/null || true; fi
+  umount "$WORK/s" 2>/dev/null || true
+  losetup -d "$LOOP" 2>/dev/null || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+mount -o ro "${LOOP}p1" "$WORK/s"
+echo "=== STATEFILES ==="
+if [ ! -f "$WORK/s/encrypted.key" ] || [ ! -f "$WORK/s/encrypted.block" ]; then
+  echo "NO_ENCSTATEFUL"
+  ls -la "$WORK/s" || true
+  exit 0
+fi
+ls -l "$WORK/s/encrypted.key" "$WORK/s/encrypted.block"
+ls -1 "$WORK/s/home/.shadow" 2>/dev/null || true
+echo "=== ENCLOGS ==="
+SK="$(python3 -c 'import hashlib; print(hashlib.sha256(b"default unsafe static key").hexdigest())')"
+EK="$(openssl enc -d -aes-256-cbc -K "$SK" -iv 00000000000000000000000000000000 -in "$WORK/s/encrypted.key" | xxd -p -c 64)"
+BL="$(losetup --show -f -r "$WORK/s/encrypted.block")"
+SEC="$(blockdev --getsz "$BL")"
+DM="tios_audit_$$"
+dmsetup create "$DM" --noudevsync --table "0 $SEC crypt aes-cbc-essiv:sha256 $EK 0 $BL 0" --readonly
+MIN="$(dmsetup info -c --noheadings -o minor "$DM")"
+mount -o ro,noload "/dev/dm-$MIN" "$WORK/e"
+
+ls -l "$WORK/e/var/lib/titaniumos/autologin.key" 2>/dev/null || true
+echo "--- AVC_DENIALS ---"
+grep -a -i "avc:  denied" "$WORK/e/var/log/messages" 2>/dev/null || true
+echo "--- SECCOMP_SIGSYS ---"
+grep -a -E "sig=31|SIGSYS|seccomp.*kill|minijail.*killed" "$WORK/e/var/log/messages" 2>/dev/null || true
+echo "--- HARDENING_AUDIT ---"
+grep -aE "titaniumos-hardening(\[[0-9]+\])?:" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 30 || true
+echo "--- CRYPTOHOME_AUTOLOGIN ---"
+grep -a -E "titaniumos-autologin|AuthSession:|Not a first mount|Mounted persistent cryptohome vault" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 40 || true
+echo "--- AUDIT_LOG ---"
+grep -a -iE "avc:|seccomp|sig=31|SYSCALL" "$WORK/e/var/log/audit/audit.log" 2>/dev/null | tail -n 60 || true
+echo "--- DAEMON_ERRORS ---"
+grep -a -iE "hardened_malloc|ld\.so|cannot open shared object|symbol lookup|abort|segfault|sig=31|SIGSYS|killed|respawning|pre-start|main process|cryptohomed|trunksd|chapsd|attestationd|shill|update_engine|update-engine|minijail|titaniumos-autologin|ui-pre-start|mount-encrypted" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 140 || true
+echo "--- UPSTART_LOG ---"
+tail -n 120 "$WORK/e/var/log/upstart.log" 2>/dev/null || true
+echo "--- UI_LATEST ---"
+tail -n 60 "$WORK/e/var/log/ui/ui.LATEST" 2>/dev/null || true
+echo "--- UI_FLAGS ---"
+cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || true
+"""
+    proc = subprocess.run(
+        ["sudo", "bash", "-s", raw_disk],
+        input=script.encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    txt = proc.stdout.decode("utf-8", errors="replace").replace("\x00", "")
+
+    sections: dict[str, list[str]] = {}
+    cur: str | None = None
+    for raw_line in txt.splitlines():
+        m = re.match(r"^--- ([A-Z0-9_]+) ---$", raw_line.strip())
+        if m:
+            cur = m.group(1)
+            sections.setdefault(cur, [])
+        elif cur is not None and raw_line.strip():
+            sections[cur].append(raw_line)
+
+    avcs = sections.get("AVC_DENIALS", [])
+    sigs = sections.get("SECCOMP_SIGSYS", [])
+    hard = sections.get("HARDENING_AUDIT", [])
+    auth = sections.get("CRYPTOHOME_AUTOLOGIN", [])
+    daemon_errs = sections.get("DAEMON_ERRORS", [])
+    return {
+        "label": label,
+        "raw_report": txt,
+        "no_encstateful": "NO_ENCSTATEFUL" in txt,
+        "avc_count": len(avcs),
+        "avcs": avcs,
+        "sigsys_count": len(sigs),
+        "sigsys": sigs,
+        "hardening_lines": hard,
+        "cryptohome_lines": auth,
+        "daemon_error_lines": daemon_errs,
+    }
+
+
+def make_orphan_inplace(raw_disk: str) -> None:
+    script = r"""#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/sbin:/usr/sbin:$PATH"
+RAW="$1"
+WORK="$(mktemp -d /tmp/tios-orphan-XXXXXX)"
+mkdir -p "$WORK/s"
+LOOP="$(losetup --show -f -P "$RAW")"
+cleanup() {
+  umount "$WORK/s" 2>/dev/null || true
+  losetup -d "$LOOP" 2>/dev/null || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+mount "${LOOP}p1" "$WORK/s"
+rm -f "$WORK/s/encrypted.block" "$WORK/s/encrypted.key"
+sync
+"""
+    subprocess.run(["sudo", "bash", "-s", raw_disk], input=script.encode("utf-8"), check=True)
+
+
+def collect_serial_checks(serial_text: str) -> dict[str, int]:
+    tokens = (
+        "Kernel is locked down",
+        "Using kCFI",
+        "LoadPin: load pinning engaged",
+        "enforcing=1",
+        "dm-verity-chromeos registered",
+        "Initialized simpledrm",
+    )
+    return {tok: serial_text.count(tok) for tok in tokens}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Verify TitaniumOS image in KVM QEMU.")
+    ap.add_argument("--cros-root", default="/opt/titaniumos-build/chromiumos")
+    ap.add_argument("--image", default="")
+    ap.add_argument("--out-dir", default="/tmp/titaniumos-kvm-verify")
+    ap.add_argument("--work-dir", default="")
+    ap.add_argument("--daemons-file", default="")
+    ap.add_argument("--boot1-only", action="store_true")
+    ap.add_argument("--keep-work", action="store_true")
+    args = ap.parse_args()
+
+    base_img = args.image or find_latest_image(args.cros_root)
+    ovmf_code, ovmf_vars = find_ovmf()
+    out_dir = args.out_dir
+    if args.work_dir:
+        workdir = args.work_dir
+    elif os.path.isdir("/opt/titaniumos-build") and os.access("/opt/titaniumos-build", os.W_OK):
+        workdir = f"/opt/titaniumos-build/.verify-work-{os.getpid()}"
+    else:
+        workdir = f"{out_dir}/work"
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(workdir, exist_ok=True)
+    daemons = load_daemons_list(args.daemons_file)
+
+    disk12 = f"{workdir}/boot12.qcow2"
+    vars12 = f"{workdir}/vars12.fd"
+    qmp12 = f"{workdir}/qmp12.sock"
+    ser12 = f"{out_dir}/serial-boot1-2.log"
+    post2_raw = f"{workdir}/post_boot2.raw"
+
+    orphan_base = f"{workdir}/boot3_orphan_base.raw"
+    disk3 = f"{workdir}/boot3.qcow2"
+    vars3 = f"{workdir}/vars3.fd"
+    qmp3 = f"{workdir}/qmp3.sock"
+    ser3 = f"{out_dir}/serial-boot3.log"
+
+    t_start = time.time()
+    try:
+        # ---- Boot 1 (+ Boot 2 unless --boot1-only) ----
+        subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", base_img, disk12], check=True)
+        shutil.copy2(ovmf_vars, vars12)
+        proc = launch_qemu(ovmf_code, vars12, disk12, "qcow2", qmp12, ser12)
+        t2 = 0
+        b2_diff = None
+        try:
+            sock = connect_qmp(qmp12)
+            boot1_max = 80 if args.boot1_only else 110
+            t1 = wait_for_desktop(sock, workdir, out_dir, "boot1", min_wait=28, max_wait=boot1_max)
+            b1_diff, _, _ = move_and_verify_cursor(sock, workdir, out_dir, "boot1_cursor_pos1", "boot1_cursor_pos2")
+
+            if not args.boot1_only:
+                with open(ser12, "a", encoding="utf-8") as fh:
+                    fh.write("\n=== TITANIUMOS_MARKER_BEFORE_BOOT2_RESET ===\n")
+                qmp(sock, "system_reset")
+                time.sleep(2)
+                t2 = wait_for_desktop(sock, workdir, out_dir, "boot2", min_wait=22, max_wait=110)
+                b2_diff, _, _ = move_and_verify_cursor(sock, workdir, out_dir, "boot2_cursor_pos1", "boot2_cursor_pos2")
+            shutdown_qemu(proc, sock)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", disk12, post2_raw], check=True)
+        os.remove(disk12)
+
+        if args.boot1_only:
+            audit1 = inspect_encstateful(post2_raw, "Boot 1 Diagnostic")
+            for fp in glob.glob(f"{out_dir}/boot1_t*.png"):
+                os.remove(fp)
+            serial1_txt = pathlib.Path(ser12).read_text(errors="replace")
+            sec_boot1 = collect_serial_checks(serial1_txt)
+            audit_lines = [
+                f"Image: {base_img}",
+                f"Mode: boot1-only",
+                f"Total elapsed: {int(time.time() - t_start)}s (Boot1 settled={t1}s)",
+                f"Cursor diff: boot1={b1_diff}",
+                f"Serial security checks (boot1): {json.dumps(sec_boot1)}",
+                "",
+                "===== BOOT 1 DIAGNOSTIC AUDIT =====",
+                audit1["raw_report"],
+            ]
+            audit_path = pathlib.Path(out_dir) / "encstateful-audit.txt"
+            audit_path.write_text("\n".join(audit_lines) + "\n", encoding="utf-8")
+
+            print("HARDENING_AUDIT:\n" + "\n".join(audit1["hardening_lines"]), flush=True)
+            print("AVC_DENIALS:\n" + "\n".join(audit1["avcs"]), flush=True)
+            print("SECCOMP_SIGSYS:\n" + "\n".join(audit1["sigsys"]), flush=True)
+            print("DAEMON_ERRORS (last 40):\n" + "\n".join(audit1["daemon_error_lines"][-40:]), flush=True)
+            return 0 if b1_diff else 1
+
+        audit2 = inspect_encstateful(post2_raw, "Boot 2 Persistent")
+
+        # ---- Boot 3: Orphan-Vault Recovery (in-place on post2_raw -> orphan_base) ----
+        make_orphan_inplace(post2_raw)
+        os.replace(post2_raw, orphan_base)
+        subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", orphan_base, disk3], check=True)
+        shutil.copy2(ovmf_vars, vars3)
+        proc3 = launch_qemu(ovmf_code, vars3, disk3, "qcow2", qmp3, ser3)
+        try:
+            sock3 = connect_qmp(qmp3)
+            t3 = wait_for_desktop(sock3, workdir, out_dir, "boot3", min_wait=28, max_wait=110)
+            b3_diff, _, _ = move_and_verify_cursor(sock3, workdir, out_dir, "boot3_orphan_recovery", "boot3_cursor_pos2")
+            shutdown_qemu(proc3, sock3)
+        finally:
+            if proc3.poll() is None:
+                proc3.kill()
+                proc3.wait()
+
+        subprocess.run(["qemu-img", "commit", disk3], check=True)
+        os.remove(disk3)
+        audit3 = inspect_encstateful(orphan_base, "Boot 3 Orphan Recovery")
+
+        # Remove intermediate timeline frames to keep archive compact, keeping key cursor & recovery PNGs
+        for pat in ("boot1_t*.png", "boot2_t*.png", "boot3_t*.png"):
+            for fp in glob.glob(f"{out_dir}/{pat}"):
+                os.remove(fp)
+
+        serial12_txt = pathlib.Path(ser12).read_text(errors="replace")
+        serial3_txt = pathlib.Path(ser3).read_text(errors="replace")
+        sec12 = collect_serial_checks(serial12_txt)
+        sec3 = collect_serial_checks(serial3_txt)
+        sec_checks = {
+            tok: {"boot1_2": sec12[tok], "boot3": sec3[tok]}
+            for tok in sec12
+        }
+
+        audit_lines = [
+            f"Image: {base_img}",
+            f"Total elapsed: {int(time.time() - t_start)}s (Boot1 settled={t1}s, Boot2={t2}s, Boot3={t3}s)",
+            f"Cursor diffs: boot1={b1_diff}, boot2={b2_diff}, boot3={b3_diff}",
+            f"Serial security checks: {json.dumps(sec_checks)}",
+            "",
+            "===== BOOT 2 ENCSTATEFUL AUDIT =====",
+            audit2["raw_report"],
+            "===== BOOT 3 ORPHAN RECOVERY AUDIT =====",
+            audit3["raw_report"],
+        ]
+        audit_path = pathlib.Path(out_dir) / "encstateful-audit.txt"
+        audit_path.write_text("\n".join(audit_lines) + "\n", encoding="utf-8")
+
+        failures: list[str] = []
+        if not b1_diff or not b2_diff or not b3_diff:
+            failures.append(f"Missing cursor diff: b1={b1_diff}, b2={b2_diff}, b3={b3_diff}")
+        for tok, counts in sec_checks.items():
+            if counts["boot1_2"] < 2 or counts["boot3"] < 1:
+                failures.append(f"Missing serial check '{tok}': {counts}")
+        for aud in (audit2, audit3):
+            if aud["no_encstateful"]:
+                failures.append(f"{aud['label']} reported NO_ENCSTATEFUL")
+            if aud["avc_count"] > 0:
+                failures.append(f"{aud['label']} SELinux AVC denials: {aud['avcs']}")
+            if aud["sigsys_count"] > 0:
+                failures.append(f"{aud['label']} seccomp SIGSYS events: {aud['sigsys']}")
+
+        # Check hardened_malloc + vm.max_map_count in Boot 2 hardening lines
+        h_text = "\n".join(audit2["hardening_lines"])
+        if "vm.max_map_count=1048576" not in h_text:
+            failures.append(f"Expected vm.max_map_count=1048576 in audit, got: {audit2['hardening_lines']}")
+        for svc in daemons:
+            matches = [l for l in audit2["hardening_lines"] if f"daemon={svc} " in l]
+            if not matches:
+                failures.append(f"Missing hardening audit line for daemon {svc}")
+            elif "hardened_malloc=ACTIVE" not in matches[-1]:
+                failures.append(f"Daemon {svc} did not load hardened_malloc: {matches[-1]}")
+
+        if "Not a first mount" not in "\n".join(audit2["cryptohome_lines"]):
+            failures.append("Boot 2 missing 'Not a first mount' persistent vault confirmation")
+        if "Mounted persistent cryptohome vault" not in "\n".join(audit3["cryptohome_lines"]):
+            failures.append("Boot 3 missing clean vault mount after orphan recovery")
+
+        print(f"KVM_TOTAL_SEC={int(time.time() - t_start)}")
+        print("HARDENING_AUDIT_SUMMARY:\n" + h_text)
+        if failures:
+            for err in failures:
+                print(f"FAIL: {err}")
+            return 1
+        print("KVM_ALL_GATES_PASS")
+        return 0
+    finally:
+        if not args.keep_work and os.path.isdir(workdir):
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

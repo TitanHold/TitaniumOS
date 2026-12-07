@@ -1,0 +1,311 @@
+#!/bin/sh
+# Copyright (c) 2026 Andrew D. Paolucci
+# Distributed under the terms of the MIT License.
+#
+# Provisions and unlocks the persistent local cryptohome vault for TitaniumUser
+# and seeds /home/chronos/{.oobe_completed,Local State} before session_manager
+# launches Ash-Chrome. Uses only base-image POSIX tools + jq + gdbus + openssl
+# + cryptohome + restorecon.
+
+set -eu
+
+TAG="titaniumos-autologin"
+USER_ID="titaniumuser@titaniumos.local"
+DISPLAY_NAME="TitaniumUser"
+GAIA_ID="100000000000000000001"
+KEY_LABEL="titaniumos-local"
+STATE_DIR="/var/lib/titaniumos"
+KEY_FILE="${STATE_DIR}/autologin.key"
+CHRONOS_DIR="/home/chronos"
+OOBE_FILE="${CHRONOS_DIR}/.oobe_completed"
+LOCAL_STATE="${CHRONOS_DIR}/Local State"
+START_PAGE_URL="file:///usr/share/chromeos-assets/titaniumos/start/index.html"
+
+log_info() {
+  logger -t "${TAG}" -p user.info "$*" 2>/dev/null || true
+}
+
+log_err() {
+  logger -t "${TAG}" -p user.err "$*" 2>/dev/null || true
+}
+
+is_user_mounted() {
+  local out
+  out=$(cryptohome --action=is_mounted --user="${USER_ID}" 2>/dev/null || true)
+  [ "${out}" = "true" ]
+}
+
+ensure_vault_key() {
+  mkdir -p "${STATE_DIR}"
+  chmod 0700 "${STATE_DIR}"
+  chown root:root "${STATE_DIR}"
+
+  if [ -s "${KEY_FILE}" ]; then
+    chmod 0600 "${KEY_FILE}"
+    chown root:root "${KEY_FILE}"
+    return 0
+  fi
+
+  local tmp_key="${KEY_FILE}.tmp.$$"
+  umask 0177
+  openssl rand -hex 32 > "${tmp_key}"
+  chmod 0600 "${tmp_key}"
+  chown root:root "${tmp_key}"
+  mv -f "${tmp_key}" "${KEY_FILE}"
+  sync
+}
+
+run_cryptohome_log() {
+  local action="$1"
+  shift
+  local err_out
+  if ! err_out=$(cryptohome --action="${action}" "$@" 2>&1); then
+    log_err "cryptohome --action=${action} failed: ${err_out}"
+    return 1
+  fi
+}
+
+run_cryptohome_pw_log() {
+  local action="$1"
+  local secret="$2"
+  shift 2
+  local err_out
+  if ! err_out=$(printf '%s\n' "${secret}" | cryptohome --action="${action}" "$@" 2>&1); then
+    log_err "cryptohome --action=${action} failed: ${err_out}"
+    return 1
+  fi
+}
+
+provision_and_mount_vault() {
+  ensure_vault_key
+  local vault_key
+  vault_key=$(tr -d '\r\n' < "${KEY_FILE}")
+  if [ -z "${vault_key}" ]; then
+    log_err "Empty autologin vault key in ${KEY_FILE}"
+    return 1
+  fi
+
+  local attempt=1
+  local max_attempts=15
+  local recovered_orphan=0
+  while [ "${attempt}" -le "${max_attempts}" ]; do
+    local session_out auth_id user_exists
+    session_out=$(cryptohome --action=start_auth_session --user="${USER_ID}" 2>&1 || true)
+    auth_id=$(printf '%s\n' "${session_out}" | awk '/^[[:space:]]*auth_session_id:/ { print $2; exit }')
+    user_exists=$(printf '%s\n' "${session_out}" | awk '/^[[:space:]]*user_exists:/ { print $2; exit }')
+
+    if [ -z "${auth_id}" ]; then
+      log_info "start_auth_session attempt ${attempt}/${max_attempts} not ready: ${session_out}"
+      attempt=$((attempt + 1))
+      sleep 2
+      continue
+    fi
+
+    local ok=1
+    local auth_failed=0
+    if [ "${user_exists}" = "true" ]; then
+      if ! run_cryptohome_pw_log authenticate_auth_factor "${vault_key}" \
+            --auth_session_id="${auth_id}" \
+            --key_labels="${KEY_LABEL}" \
+            --password; then
+        ok=0
+        auth_failed=1
+      elif ! run_cryptohome_log prepare_persistent_vault \
+          --auth_session_id="${auth_id}"; then
+        ok=0
+        auth_failed=1
+      fi
+    else
+      # Follow Chrome provisioning order: create -> prepare_persistent_vault -> add_auth_factor.
+      if ! run_cryptohome_log create_persistent_user \
+          --auth_session_id="${auth_id}"; then
+        ok=0
+      elif ! run_cryptohome_log prepare_persistent_vault \
+          --auth_session_id="${auth_id}"; then
+        ok=0
+      elif ! run_cryptohome_pw_log add_auth_factor "${vault_key}" \
+            --auth_session_id="${auth_id}" \
+            --key_label="${KEY_LABEL}" \
+            --password; then
+        ok=0
+      fi
+    fi
+
+    cryptohome --action=invalidate_auth_session \
+      --auth_session_id="${auth_id}" >/dev/null 2>&1 || true
+
+    if [ "${ok}" -eq 1 ] && is_user_mounted; then
+      log_info "Mounted persistent cryptohome vault for ${USER_ID}"
+      return 0
+    fi
+
+    # Recover automatically if encrypted stateful lost autologin.key while an
+    # orphaned unmounted cryptohome vault still exists on unencrypted stateful.
+    if [ "${auth_failed}" -eq 1 ] && [ "${recovered_orphan}" -eq 0 ]; then
+      log_err "Autologin key mismatch against orphaned vault for ${USER_ID}; recreating local vault"
+      if run_cryptohome_log remove --force --user="${USER_ID}"; then
+        recovered_orphan=1
+        continue
+      fi
+    fi
+
+    log_info "Cryptohome mount attempt ${attempt}/${max_attempts} failed; retrying"
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+
+  log_err "Failed to provision/mount cryptohome vault for ${USER_ID} after ${max_attempts} attempts"
+  return 1
+}
+
+seed_local_state() {
+  mkdir -p "${CHRONOS_DIR}"
+  chown chronos:chronos "${CHRONOS_DIR}"
+  chmod 0755 "${CHRONOS_DIR}"
+
+  if [ ! -e "${OOBE_FILE}" ]; then
+    : > "${OOBE_FILE}"
+  fi
+  chown chronos:chronos "${OOBE_FILE}"
+  chmod 0644 "${OOBE_FILE}"
+
+  local base_json="{}"
+  if [ -s "${LOCAL_STATE}" ]; then
+    if jq -e 'type == "object"' "${LOCAL_STATE}" >/dev/null 2>&1; then
+      base_json=$(cat "${LOCAL_STATE}")
+    else
+      log_err "Existing ${LOCAL_STATE} is invalid JSON; skipping merge"
+      restorecon -F "${CHRONOS_DIR}" "${OOBE_FILE}" 2>/dev/null || true
+      return 0
+    fi
+  fi
+
+  local avatar_path=""
+  if [ -r /usr/share/titaniumos/branding/assets/logos/avatar_384.png ]; then
+    avatar_path="/usr/share/titaniumos/branding/assets/logos/avatar_384.png"
+  fi
+
+  local tmp_state="${LOCAL_STATE}.tmp.$$"
+  if ! printf '%s' "${base_json}" | jq \
+      --arg user "${USER_ID}" \
+      --arg display "${DISPLAY_NAME}" \
+      --arg gaia "${GAIA_ID}" \
+      --arg avatar "${avatar_path}" \
+      '
+      .DeviceRegistered = 1
+      | .LastActiveUser = $user
+      | .LastLoggedInRegularUser = $user
+      | .LoggedInUsers = (((.LoggedInUsers // []) + [$user]) | unique)
+      | .UserDisplayName = ((.UserDisplayName // {}) + {($user): $display})
+      | .UserGivenName = ((.UserGivenName // {}) + {($user): $display})
+      | .user_image_info = (
+          (.user_image_info // {})
+          | if (.[$user] == null) and ($avatar != "") then
+              .[$user] = {"index": -2, "path": $avatar, "cache_updated": false}
+            else
+              .
+            end
+        )
+      | .KnownUsers = (
+          (.KnownUsers // [])
+          | (map(select(.email != $user)))
+          + [
+              ((map(select(.email == $user)) | .[0]) // {})
+              + {
+                  "account_type": "google",
+                  "email": $user,
+                  "gaia_id": $gaia,
+                  "profile_requires_policy": false,
+                  "onboarding_completed_version": "161.0.0.0"
+                }
+            ]
+        )
+      ' > "${tmp_state}"; then
+    rm -f "${tmp_state}"
+    log_err "jq merge failed for ${LOCAL_STATE}"
+    return 1
+  fi
+
+  chown chronos:chronos "${tmp_state}"
+  chmod 0644 "${tmp_state}"
+  mv -f "${tmp_state}" "${LOCAL_STATE}"
+  sync
+
+  restorecon -F "${CHRONOS_DIR}" "${OOBE_FILE}" "${LOCAL_STATE}" 2>/dev/null || true
+}
+
+seed_user_preferences() {
+  local userhash
+  userhash=$(cryptohome --action=obfuscate_user --user="${USER_ID}" 2>/dev/null | tr -d '[:space:]' || true)
+  case "${userhash}" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+      ;;
+    *)
+      log_err "Could not resolve 40-hex userhash for ${USER_ID}; skipping Preferences seed"
+      return 0
+      ;;
+  esac
+
+  local user_dir="${CHRONOS_DIR}/u-${userhash}"
+  if ! grep -qE "[[:space:]]${user_dir}[[:space:]]" /proc/self/mountinfo 2>/dev/null; then
+    log_err "User profile dir ${user_dir} is not mounted; skipping Preferences seed"
+    return 0
+  fi
+
+  local prefs_file="${user_dir}/Preferences"
+  local base_prefs="{}"
+  if [ -s "${prefs_file}" ]; then
+    if jq -e 'type == "object"' "${prefs_file}" >/dev/null 2>&1; then
+      base_prefs=$(cat "${prefs_file}")
+    else
+      log_err "Existing ${prefs_file} is invalid JSON; skipping Preferences merge"
+      return 0
+    fi
+  fi
+
+  local tmp_prefs="${prefs_file}.tmp.$$"
+  if ! printf '%s' "${base_prefs}" | jq \
+      --arg start_url "${START_PAGE_URL}" \
+      '
+      .homepage = (if .homepage == null then $start_url else .homepage end)
+      | .homepage_is_newtabpage = (if .homepage_is_newtabpage == null then false else .homepage_is_newtabpage end)
+      | .browser = (
+          (.browser // {})
+          + (if ((.browser // {}).show_home_button == null) then {"show_home_button": true} else {} end)
+        )
+      | .session = (
+          (.session // {})
+          + (if ((.session // {}).restore_on_startup == null) then {"restore_on_startup": 4, "startup_urls": [$start_url]} else {} end)
+        )
+      ' > "${tmp_prefs}"; then
+    rm -f "${tmp_prefs}"
+    log_err "jq merge failed for ${prefs_file}"
+    return 1
+  fi
+
+  chown chronos:chronos "${tmp_prefs}"
+  chmod 0644 "${tmp_prefs}"
+  mv -f "${tmp_prefs}" "${prefs_file}"
+  sync
+
+  restorecon -F "/home/.shadow/${userhash}/mount/user/Preferences" 2>/dev/null || \
+    restorecon -F "${prefs_file}" 2>/dev/null || true
+}
+
+main() {
+  if ! gdbus wait --system --timeout 60 org.chromium.UserDataAuth >/dev/null 2>&1; then
+    log_err "Timed out waiting for org.chromium.UserDataAuth"
+    return 1
+  fi
+
+  if ! is_user_mounted; then
+    provision_and_mount_vault
+  else
+    log_info "Cryptohome vault already mounted for ${USER_ID}"
+  fi
+
+  seed_local_state
+  seed_user_preferences
+}
+
+main "$@"

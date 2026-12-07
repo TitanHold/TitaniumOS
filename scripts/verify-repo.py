@@ -268,13 +268,15 @@ def check_package_masks_and_profiles(errors: list[str]) -> None:
 def check_shell_scripts(errors: list[str]) -> None:
     sh_files = sorted(REPO_ROOT.rglob("*.sh")) + [
         REPO_ROOT
-        / "overlay-amd64-titanium/sys-libs/hardened_malloc/files/with-hardened-malloc"
+        / "overlay-amd64-titanium/sys-libs/hardened_malloc/files/with-hardened-malloc",
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-autologin/files/autologin-prepare",
     ]
     for script in sh_files:
         if not script.exists():
             errors.append(f"Missing script {script}")
             continue
-        interp = "sh" if script.name == "with-hardened-malloc" else "bash"
+        interp = "sh" if script.name in ("with-hardened-malloc", "autologin-prepare") else "bash"
         res = subprocess.run([interp, "-n", str(script)], capture_output=True, text=True)
         if res.returncode != 0:
             errors.append(f"Syntax error in {script}: {res.stderr.strip()}")
@@ -346,6 +348,11 @@ def check_required_files(errors: list[str]) -> None:
         "patches/chromiumos/0003-disable-telemetry-metrics-rlz.patch",
         "patches/chromiumos/0004-chromium-vanadium-hardening.patch",
         "patches/chromiumos/0005-degoogle-captive-portal-and-time.patch",
+        "patches/chromiumos/0008-titaniumos-autologin-session.patch",
+        "overlay-amd64-titanium/scripts/board_specific_setup.sh",
+        "overlay-amd64-titanium/chromeos-base/titaniumos-autologin/files/autologin-prepare",
+        "overlay-amd64-titanium/chromeos-base/titaniumos-branding/files/rebrand_chrome_paks.py",
+        "overlay-amd64-titanium/chromeos-base/titaniumos-branding/files/rebrand_rootfs.sh",
         "gn/chromium-titanium.args",
     ]
     for rel in required:
