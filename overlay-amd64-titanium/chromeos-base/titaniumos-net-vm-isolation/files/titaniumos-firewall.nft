@@ -6,6 +6,7 @@ table inet titaniumos_fw {
     type ipv4_addr
     flags interval
     elements = {
+      0.0.0.0/8,
       10.0.0.0/8,
       100.64.0.0/10,
       127.0.0.0/8,
@@ -21,7 +22,9 @@ table inet titaniumos_fw {
     type ipv6_addr
     flags interval
     elements = {
+      ::/128,
       ::1/128,
+      ::ffff:0:0/96,
       fc00::/7,
       fe80::/10,
       ff00::/8
@@ -58,8 +61,8 @@ table inet titaniumos_fw {
     iifname "vmtap*" ip daddr @private_ipv4 counter reject with icmp type admin-prohibited
     iifname "arcbr0" ip6 daddr @private_ipv6 counter reject with icmpv6 type admin-prohibited
     iifname "vmtap*" ip6 daddr @private_ipv6 counter reject with icmpv6 type admin-prohibited
-    iifname "arcbr0" oifname != "arcbr0" oifname != "vmtap*" accept
-    iifname "vmtap*" oifname != "arcbr0" oifname != "vmtap*" accept
+    iifname "arcbr0" oifname != "lo" oifname != "arcbr0" oifname != "vmtap*" accept
+    iifname "vmtap*" oifname != "lo" oifname != "arcbr0" oifname != "vmtap*" accept
   }
 
   chain output {

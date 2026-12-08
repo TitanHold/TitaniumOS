@@ -16,6 +16,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 UPSTREAM_SOURCES_JSON = REPO_ROOT / "scripts/upstream-sources.json"
 HARDWARE_BASELINE_JSON = REPO_ROOT / "scripts/hardware-baseline.json"
 UPSTREAM_MONITOR_YML = REPO_ROOT / ".github/workflows/upstream-monitor.yml"
+CI_YML = REPO_ROOT / ".github/workflows/ci.yml"
+FUZZ_NIGHTLY_YML = REPO_ROOT / ".github/workflows/fuzz-nightly.yml"
 
 
 def triage_kernel_cve_records(
@@ -326,6 +328,30 @@ class UpstreamMonitorTests(unittest.TestCase):
         )
         self.assertEqual(parse_feed_titles(atom_xml, limit=1), ["hardened_malloc 14"])
         self.assertEqual(parse_feed_titles(rss_xml, limit=2), ["GLSA-202612-01: Mesa"])
+
+    def test_ci_and_fuzz_workflows_install_pyyaml_and_declare_permissions(self) -> None:
+        for wf_path in (CI_YML, FUZZ_NIGHTLY_YML):
+            self.assertTrue(wf_path.is_file(), f"Missing workflow file: {wf_path}")
+            raw_bytes = wf_path.read_bytes()
+            self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM prohibited in {wf_path}")
+            self.assertNotIn(b"\r\n", raw_bytes, f"CRLF prohibited in {wf_path}")
+
+            wf = yaml.safe_load(raw_bytes.decode("utf-8"))
+            self.assertEqual(wf.get("permissions"), {"contents": "read"}, f"{wf_path} must declare top-level contents: read")
+
+            jobs = wf.get("jobs", {})
+            self.assertTrue(jobs, f"{wf_path} must define jobs")
+            pip_runs = [
+                step.get("run", "")
+                for job in jobs.values()
+                for step in job.get("steps", [])
+                if "pip install" in step.get("run", "")
+            ]
+            self.assertTrue(pip_runs, f"{wf_path} missing pip install step")
+            self.assertTrue(
+                any("pyyaml" in run_cmd for run_cmd in pip_runs),
+                f"{wf_path} pip install step must install pyyaml",
+            )
 
 
 if __name__ == "__main__":

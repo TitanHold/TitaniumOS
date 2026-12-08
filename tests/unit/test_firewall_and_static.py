@@ -49,6 +49,17 @@ class FirewallAndStaticTests(unittest.TestCase):
             res = subprocess.run(["sudo", "-n", nft, "-c", "-f", str(NFT_FILE)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"nft -c failed: {res.stderr}")
 
+    def test_nftables_private_ranges_and_loopback_forward_guard(self) -> None:
+        nft_text = NFT_FILE.read_text(encoding="utf-8")
+        for token in (
+            "0.0.0.0/8",
+            "::/128",
+            "::ffff:0:0/96",
+            'iifname "arcbr0" oifname != "lo" oifname != "arcbr0" oifname != "vmtap*" accept',
+            'iifname "vmtap*" oifname != "lo" oifname != "arcbr0" oifname != "vmtap*" accept',
+        ):
+            self.assertIn(token, nft_text, f"Missing expected firewall rule/range: {token}")
+
     def test_shellcheck_scripts(self) -> None:
         sc = shutil.which("shellcheck")
         if not sc:

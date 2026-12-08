@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Validate PowerShell syntax and BOM-free UTF-8
@@ -52,7 +52,7 @@ jobs:
             nftables \
             shellcheck \
             zstd
-          python3 -m pip install --no-cache-dir pytest hypothesis pillow
+          python3 -m pip install --no-cache-dir pytest hypothesis pillow pyyaml
       - name: Run Tier 1 + Tier 2 test and fuzz suite
         run: bash scripts/run-tests.sh --strict --fuzz-seconds 20
       - name: Smoke-test air-gapped key generation
@@ -63,12 +63,16 @@ jobs:
           test -f "$tmp_keys/uefi/KEK.der"
           test -f "$tmp_keys/uefi/db.key"
           test -f "$tmp_keys/vboot/root_key.pem"
+          test -f "$tmp_keys/vboot/recovery_key.pem"
+          test -f "$tmp_keys/vboot/kernel_data_key.pem"
           test -f "$tmp_keys/offutt/offutt-ed25519.pub"
           test -f "$tmp_keys/offutt/update-payload-key.pub.pem"
+          test -f "$tmp_keys/release/id_ecdsa.pub"
+          test -f "$tmp_keys/release/allowed_signers"
           rm -rf "$tmp_keys"
       - name: Upload fuzz crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-crash-artifacts
           path: |

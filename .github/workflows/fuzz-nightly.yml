@@ -10,13 +10,17 @@ on:
         required: false
         default: "180"
 
+permissions:
+  contents: read
+
 jobs:
   fuzz:
     name: Extended Coverage-Guided & Property Fuzzing
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install fuzzing toolchain
@@ -30,7 +34,7 @@ jobs:
             nftables \
             shellcheck \
             zstd
-          python3 -m pip install --no-cache-dir pytest hypothesis pillow
+          python3 -m pip install --no-cache-dir pytest hypothesis pillow pyyaml
       - name: Run extended fuzzing
         env:
           HYPOTHESIS_MAX_EXAMPLES: "5000"
@@ -39,7 +43,7 @@ jobs:
           bash scripts/run-tests.sh --strict --fuzz-seconds "$secs"
       - name: Upload fuzz crash reproducers
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-fuzz-reproducers
           path: |
