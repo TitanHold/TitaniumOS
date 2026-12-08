@@ -1,8 +1,13 @@
 # Upstart services configured to preload /usr/lib64/libhardened_malloc.so via /etc/init/<job>.override
-# (Chromium browser processes retain PartitionAlloc MiraclePtr; crosvm is launched by vm_concierge)
+# (Chromium browser processes retain PartitionAlloc MiraclePtr; crosvm is launched by vm_concierge;
+# cras.override and usbguard.override are merged in chromeos-base/titaniumos-hardening to avoid Portage collision-protect)
 update-engine
 shill
 cryptohomed
 chapsd
 trunksd
 attestationd
+cros-disks
+chronyd
+usbguard
+cras

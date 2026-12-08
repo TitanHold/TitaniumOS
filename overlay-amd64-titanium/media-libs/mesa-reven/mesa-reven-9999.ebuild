@@ -18,7 +18,7 @@ HOMEPAGE="http://mesa3d.org/"
 LICENSE="MIT LGPL-3 SGI-B-2.0"
 KEYWORDS="~*"
 
-VIDEO_CARDS="amdgpu intel iris llvmpipe nouveau radeon virgl vmware"
+VIDEO_CARDS="amdgpu intel iris llvmpipe nouveau radeon radeonsi virgl vmware"
 for card in ${VIDEO_CARDS}; do
 	IUSE_VIDEO_CARDS+=" video_cards_${card}"
 done
@@ -29,6 +29,7 @@ IUSE="${IUSE_VIDEO_CARDS}
 	libglvnd vkms"
 
 REQUIRED_USE="video_cards_amdgpu? ( llvm )
+	video_cards_radeonsi? ( llvm )
 	video_cards_llvmpipe? ( llvm )"
 
 COMMON_DEPEND="
@@ -67,6 +68,9 @@ src_configure() {
 	tc-getPROG PKG_CONFIG pkg-config
 
 	cros_optimize_package_for_speed
+	# glibc 2.43 C23 const-preserving string macros (strchr/strstr) trigger
+	# discards-qualifiers warnings under Mesa 24.0's -Werror=incompatible-pointer-types.
+	append-cflags -Wno-error=incompatible-pointer-types-discards-qualifiers
 	# For llvmpipe on ARM we'll get errors about being unable to resolve
 	# "__aeabi_unwind_cpp_pr1" if we don't include this flag; seems wise
 	# to include it for all platforms though.
@@ -88,9 +92,11 @@ src_configure() {
 		# Nouveau code
 		gallium_enable video_cards_nouveau nouveau
 
-		# ATI code
+		# ATI / AMD code
 		gallium_enable video_cards_radeon r300 r600
-		gallium_enable video_cards_amdgpu radeonsi
+		if use video_cards_amdgpu || use video_cards_radeonsi; then
+			GALLIUM_DRIVERS+=(radeonsi)
+		fi
 
 		gallium_enable video_cards_virgl virgl
 
@@ -99,7 +105,9 @@ src_configure() {
 
 	if use vulkan; then
 		vulkan_enable video_cards_intel intel
-		vulkan_enable video_cards_amdgpu amd
+		if use video_cards_amdgpu || use video_cards_radeonsi; then
+			VULKAN_DRIVERS+=(amd)
+		fi
 	fi
 
 	LLVM_ENABLE=false

@@ -12,6 +12,9 @@ KEYWORDS="amd64"
 RDEPEND="
 	virtual/target-chromium-os
 	chromeos-base/titaniumos-base
+	media-libs/alsa-ucm-conf
 	net-firewall/nftables
 	sys-apps/flashrom
+	sys-firmware/intel-ucode-firmware
+	sys-kernel/linux-firmware
 "

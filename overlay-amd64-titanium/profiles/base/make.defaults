@@ -11,7 +11,7 @@ BOARD_USE="amd64-titanium"
 # Note: CFI is scoped per-package (e.g. chrome_cfi_thinlto on chromeos-chrome,
 # kcfi on chromeos-kernel-6_6) so cros-sanitizers REQUIRED_USE="cfi? ( thinlto )"
 # does not break toolchain bootstrap (sys-libs/llvm-libunwind).
-USE="${USE} hardened seccomp tpm tpm2 tpm_dynamic hardened_malloc offutt_updates crosvm_strict_isolation usbguard oobe_skip_postlogin"
+USE="${USE} hardened seccomp -tpm tpm2 -tpm_dynamic hardened_malloc offutt_updates crosvm_strict_isolation usbguard oobe_skip_postlogin"
 USE="${USE} -kernel-5_15 kernel-6_6"
 
 # Tier 1 exclusions: telemetry, Google identity/cloud services, enterprise/AD,
@@ -26,6 +26,23 @@ USE="${USE} -cros_p2p -missive -secagent -racc -smbprovider -rgbkbd -biod -rmad 
 
 # Tier 2 hardened defaults (re-enable selectively in custom sub-profiles if needed)
 USE="${USE} -bluetooth -floss -flex_bluetooth -cups -scanner -printscanmgr -camera -arc-camera3 -camera_diagnostics -thunderbolt"
+
+# Early CPU microcode embedded into vmlinuz via CONFIG_EXTRA_FIRMWARE (no initramfs required)
+USE="${USE} builtin_fw_x86_amd_ucode builtin_fw_x86_intel_ucode"
+
+# Generic x86_64 GPU enablement aligned with overlay-reven & mesa-reven (Mesa 24.0.9)
+VIDEO_CARDS="amdgpu intel iris llvmpipe nouveau radeon radeonsi virgl vmware"
+
+# Curated redistributable linux-firmware subset (CPU microcode, Wi-Fi, NIC, GPU, Audio DSP;
+# excludes Bluetooth ibt_*/-bt/rtl_bt-* and UVC/IPU camera firmware per Tier 2 defaults)
+LINUX_FIRMWARE="${LINUX_FIRMWARE} amd_ucode iwlwifi-all brcmfmac-all rt2870"
+LINUX_FIRMWARE="${LINUX_FIRMWARE} rtw8822c rtw8852a rtw8852b rtw8852c rtw8922a"
+LINUX_FIRMWARE="${LINUX_FIRMWARE} mt7920 mt7921e mt7922 mt7925"
+LINUX_FIRMWARE="${LINUX_FIRMWARE} ath10k_qca6174a-5 ath10k_wcn3990 ath11k_wcn6750 ath11k_wcn6855"
+LINUX_FIRMWARE="${LINUX_FIRMWARE} rtl8107e-1 rtl8107e-2 rtl8125a-3 rtl8125b-1 rtl8125b-2 rtl8153 rtl8168fp-3 rtl8168g-1 rtl8168g-2 rtl8168h-1 rtl8168h-2 ice"
+LINUX_FIRMWARE="${LINUX_FIRMWARE} i915_skl i915_glk i915_cnl i915_tgl i915_adl i915_mtl"
+LINUX_FIRMWARE="${LINUX_FIRMWARE} amdgpu_gc_11_0_1 amdgpu_gc_11_0_4 amdgpu_yellow_carp"
+LINUX_FIRMWARE="${LINUX_FIRMWARE} adsp_apl adsp_cnl adsp_glk adsp_kbl adsp_skl fw_sst fw_sst2"
 
 # Hardened toolchain flags applied across board packages
 TITANIUMOS_HARDEN_CFLAGS="-fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fstack-clash-protection -fcf-protection=full"

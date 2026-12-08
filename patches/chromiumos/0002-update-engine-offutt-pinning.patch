@@ -170,7 +170,7 @@ index 07674e89..dce5ded3 100644
    auto* update_attempter = system_state->update_attempter();
    bool interactive = params->interactive() || !update_attempter->IsUpdating();
    http_fetcher_->SetHeader(kXGoogleUpdateInteractivity,
-@@ -490,6 +511,197 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
+@@ -490,6 +511,218 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
    }
  }
  
@@ -181,6 +181,8 @@ index 07674e89..dce5ded3 100644
 +constexpr char kOffuttPayloadSigDomain[] = "offutt-payload-v1:";
 +constexpr char kOffuttPayloadPqcSigDomain[] = "offutt-payload-pqc-v1:";
 +constexpr char kOffuttPayloadMldsaContext[] = "offutt-payload-pqc-v1";
++constexpr size_t kMlDsa87PublicKeyBytes = 2592;
++constexpr size_t kMlDsa87SignatureBytes = 4627;
 +
 +using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 +using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
@@ -191,15 +193,14 @@ index 07674e89..dce5ded3 100644
 +using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
 +
 +bool ShouldRequireOffuttPqc() {
-+  bool has_pinned_keys =
-+      base::PathExists(base::FilePath(constants::kOffuttCatalogEd25519KeyPath)) ||
-+      base::PathExists(base::FilePath(constants::kOffuttCatalogMlDsa87KeyPath));
-+  bool require_pqc = has_pinned_keys;
++  // Fail closed: require hybrid Ed25519 + ML-DSA-87 verification unless
++  // /etc/titaniumos/update_engine.conf explicitly sets REQUIRE_PQC_HYBRID_SIG=false.
++  bool require_pqc = true;
 +  brillo::KeyValueStore store;
 +  if (store.Load(base::FilePath(kOffuttUpdateEngineConfPath))) {
-+    bool conf_val = false;
-+    if (store.GetBoolean("REQUIRE_PQC_HYBRID_SIG", &conf_val)) {
-+      require_pqc = conf_val;
++    bool conf_val = true;
++    if (store.GetBoolean("REQUIRE_PQC_HYBRID_SIG", &conf_val) && !conf_val) {
++      require_pqc = false;
 +    }
 +  }
 +  return require_pqc;
@@ -237,7 +238,8 @@ index 07674e89..dce5ded3 100644
 +    }
 +  }
 +  std::string raw;
-+  if (!base::Base64Decode(clean, &raw)) {
++  if (!base::Base64Decode(clean, &raw) ||
++      raw.size() != kMlDsa87PublicKeyBytes) {
 +    return EvpPkeyPtr(nullptr, &EVP_PKEY_free);
 +  }
 +  return EvpPkeyPtr(
@@ -256,32 +258,20 @@ index 07674e89..dce5ded3 100644
 +    return false;
 +  }
 +  const auto& action = *app.postinstall_action;
-+  const auto& pkg = app.packages.front();
-+  if (!action.sha256.empty() && action.sha256 != pkg.hash) {
-+    LOG(ERROR) << "Offutt PQC verification failed: action/package SHA-256 mismatch.";
-+    return false;
-+  }
-+  if (pkg.hash.empty() || pkg.size.empty() || action.offutt_sha512.empty() ||
++  if (action.offutt_sha512.empty() ||
 +      action.offutt_signature_ed25519.empty() ||
 +      action.offutt_signature_mldsa87.empty()) {
 +    LOG(ERROR) << "Offutt PQC verification failed: missing SHA-512 or PQC signature attributes.";
 +    return false;
 +  }
 +
-+  uint64_t payload_size = 0;
-+  if (!base::StringToUint64(pkg.size, &payload_size)) {
-+    LOG(ERROR) << "Offutt PQC verification failed: invalid package size.";
-+    return false;
-+  }
-+  std::string sha256_bytes, sha512_bytes, ed_sig_bytes, ml_sig_bytes;
-+  if (!base::Base64Decode(pkg.hash, &sha256_bytes) ||
-+      sha256_bytes.size() != 32 ||
-+      !base::Base64Decode(action.offutt_sha512, &sha512_bytes) ||
++  std::string sha512_bytes, ed_sig_bytes, ml_sig_bytes;
++  if (!base::Base64Decode(action.offutt_sha512, &sha512_bytes) ||
 +      sha512_bytes.size() != 64 ||
 +      !base::Base64Decode(action.offutt_signature_ed25519, &ed_sig_bytes) ||
 +      ed_sig_bytes.size() != 64 ||
 +      !base::Base64Decode(action.offutt_signature_mldsa87, &ml_sig_bytes) ||
-+      ml_sig_bytes.empty()) {
++      ml_sig_bytes.size() != kMlDsa87SignatureBytes) {
 +    LOG(ERROR) << "Offutt PQC verification failed: malformed base64 digest or signature.";
 +    return false;
 +  }
@@ -295,71 +285,102 @@ index 07674e89..dce5ded3 100644
 +    return false;
 +  }
 +
-+  uint8_t le_size[8];
-+  for (int i = 0; i < 8; ++i) {
-+    le_size[i] = static_cast<uint8_t>((payload_size >> (8 * i)) & 0xff);
-+  }
-+
-+  // 1. Verify Ed25519 over "offutt-payload-v1:" || sha256(32) || size_le(8).
-+  std::string msg_ed;
-+  msg_ed.reserve(std::strlen(kOffuttPayloadSigDomain) + 32 + 8);
-+  msg_ed.append(kOffuttPayloadSigDomain);
-+  msg_ed.append(sha256_bytes);
-+  msg_ed.append(reinterpret_cast<const char*>(le_size), sizeof(le_size));
-+
 +  EvpPkeyPtr ed_pkey = LoadSpkiPemKey(ed_pem);
-+  EvpMdCtxPtr ed_ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
-+  if (!ed_pkey || !ed_ctx ||
-+      EVP_DigestVerifyInit(ed_ctx.get(), nullptr, nullptr, nullptr,
-+                           ed_pkey.get()) != 1 ||
-+      EVP_DigestVerify(
-+          ed_ctx.get(),
-+          reinterpret_cast<const uint8_t*>(ed_sig_bytes.data()),
-+          ed_sig_bytes.size(),
-+          reinterpret_cast<const uint8_t*>(msg_ed.data()),
-+          msg_ed.size()) != 1) {
-+    LOG(ERROR) << "Offutt Ed25519 payload signature verification failed.";
-+    return false;
-+  }
-+
-+  // 2. Verify FIPS 204 ML-DSA-87 over "offutt-payload-pqc-v1:" || sha256(32) || sha512(64) || size_le(8).
-+  std::string msg_pqc;
-+  msg_pqc.reserve(std::strlen(kOffuttPayloadPqcSigDomain) + 32 + 64 + 8);
-+  msg_pqc.append(kOffuttPayloadPqcSigDomain);
-+  msg_pqc.append(sha256_bytes);
-+  msg_pqc.append(sha512_bytes);
-+  msg_pqc.append(reinterpret_cast<const char*>(le_size), sizeof(le_size));
-+
 +  EvpPkeyPtr ml_pkey = LoadMlDsa87PubKey(ml_pem);
-+  if (!ml_pkey) {
-+    LOG(ERROR) << "Offutt PQC verification failed: unable to parse ML-DSA-87 public key.";
++  if (!ed_pkey || !ml_pkey) {
++    LOG(ERROR) << "Offutt PQC verification failed: unable to parse pinned public keys.";
 +    return false;
 +  }
-+  EvpPkeyCtxPtr ml_ctx(
-+      EVP_PKEY_CTX_new_from_pkey(nullptr, ml_pkey.get(), nullptr),
-+      &EVP_PKEY_CTX_free);
-+  EvpSignaturePtr ml_alg(EVP_SIGNATURE_fetch(nullptr, "ML-DSA-87", nullptr),
-+                         &EVP_SIGNATURE_free);
-+  OSSL_PARAM params[] = {
-+      OSSL_PARAM_construct_octet_string(
-+          OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
-+          const_cast<char*>(kOffuttPayloadMldsaContext),
-+          std::strlen(kOffuttPayloadMldsaContext)),
-+      OSSL_PARAM_construct_end()};
-+  if (!ml_ctx || !ml_alg ||
-+      EVP_PKEY_verify_message_init(ml_ctx.get(), ml_alg.get(), params) != 1 ||
-+      EVP_PKEY_verify(
-+          ml_ctx.get(),
-+          reinterpret_cast<const uint8_t*>(ml_sig_bytes.data()),
-+          ml_sig_bytes.size(),
-+          reinterpret_cast<const uint8_t*>(msg_pqc.data()),
-+          msg_pqc.size()) != 1) {
-+    LOG(ERROR) << "Offutt FIPS 204 ML-DSA-87 payload signature verification failed.";
-+    return false;
++
++  for (size_t pkg_idx = 0; pkg_idx < app.packages.size(); ++pkg_idx) {
++    const auto& pkg = app.packages[pkg_idx];
++    if (pkg.hash.empty() || pkg.size.empty()) {
++      LOG(ERROR) << "Offutt PQC verification failed: empty hash or size on package "
++                 << pkg_idx << ".";
++      return false;
++    }
++    if (!action.sha256.empty() && action.sha256 != pkg.hash) {
++      LOG(ERROR) << "Offutt PQC verification failed: action/package SHA-256 mismatch on package "
++                 << pkg_idx << ".";
++      return false;
++    }
++
++    uint64_t payload_size = 0;
++    if (!base::StringToUint64(pkg.size, &payload_size)) {
++      LOG(ERROR) << "Offutt PQC verification failed: invalid package size on package "
++                 << pkg_idx << ".";
++      return false;
++    }
++    std::string sha256_bytes;
++    if (!base::Base64Decode(pkg.hash, &sha256_bytes) ||
++        sha256_bytes.size() != 32) {
++      LOG(ERROR) << "Offutt PQC verification failed: malformed package SHA-256 on package "
++                 << pkg_idx << ".";
++      return false;
++    }
++
++    uint8_t le_size[8];
++    for (int i = 0; i < 8; ++i) {
++      le_size[i] = static_cast<uint8_t>((payload_size >> (8 * i)) & 0xff);
++    }
++
++    // 1. Verify Ed25519 over "offutt-payload-v1:" || sha256(32) || size_le(8).
++    std::string msg_ed;
++    msg_ed.reserve(std::strlen(kOffuttPayloadSigDomain) + 32 + 8);
++    msg_ed.append(kOffuttPayloadSigDomain);
++    msg_ed.append(sha256_bytes);
++    msg_ed.append(reinterpret_cast<const char*>(le_size), sizeof(le_size));
++
++    EvpMdCtxPtr ed_ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
++    if (!ed_ctx ||
++        EVP_DigestVerifyInit(ed_ctx.get(), nullptr, nullptr, nullptr,
++                             ed_pkey.get()) != 1 ||
++        EVP_DigestVerify(
++            ed_ctx.get(),
++            reinterpret_cast<const uint8_t*>(ed_sig_bytes.data()),
++            ed_sig_bytes.size(),
++            reinterpret_cast<const uint8_t*>(msg_ed.data()),
++            msg_ed.size()) != 1) {
++      LOG(ERROR) << "Offutt Ed25519 payload signature verification failed on package "
++                 << pkg_idx << ".";
++      return false;
++    }
++
++    // 2. Verify FIPS 204 ML-DSA-87 over "offutt-payload-pqc-v1:" || sha256(32) || sha512(64) || size_le(8).
++    std::string msg_pqc;
++    msg_pqc.reserve(std::strlen(kOffuttPayloadPqcSigDomain) + 32 + 64 + 8);
++    msg_pqc.append(kOffuttPayloadPqcSigDomain);
++    msg_pqc.append(sha256_bytes);
++    msg_pqc.append(sha512_bytes);
++    msg_pqc.append(reinterpret_cast<const char*>(le_size), sizeof(le_size));
++
++    EvpPkeyCtxPtr ml_ctx(
++        EVP_PKEY_CTX_new_from_pkey(nullptr, ml_pkey.get(), nullptr),
++        &EVP_PKEY_CTX_free);
++    EvpSignaturePtr ml_alg(EVP_SIGNATURE_fetch(nullptr, "ML-DSA-87", nullptr),
++                           &EVP_SIGNATURE_free);
++    OSSL_PARAM params[] = {
++        OSSL_PARAM_construct_octet_string(
++            OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
++            const_cast<char*>(kOffuttPayloadMldsaContext),
++            std::strlen(kOffuttPayloadMldsaContext)),
++        OSSL_PARAM_construct_end()};
++    if (!ml_ctx || !ml_alg ||
++        EVP_PKEY_verify_message_init(ml_ctx.get(), ml_alg.get(), params) != 1 ||
++        EVP_PKEY_verify(
++            ml_ctx.get(),
++            reinterpret_cast<const uint8_t*>(ml_sig_bytes.data()),
++            ml_sig_bytes.size(),
++            reinterpret_cast<const uint8_t*>(msg_pqc.data()),
++            msg_pqc.size()) != 1) {
++      LOG(ERROR) << "Offutt FIPS 204 ML-DSA-87 payload signature verification failed on package "
++                 << pkg_idx << ".";
++      return false;
++    }
 +  }
 +
 +  LOG(INFO) << "Verified Offutt hybrid Ed25519 + ML-DSA-87 + SHA-512 signatures for version "
-+            << app.manifest.version;
++            << app.manifest.version << " (" << app.packages.size() << " package(s))";
 +  return true;
 +}
 +
@@ -368,7 +389,7 @@ index 07674e89..dce5ded3 100644
  bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
    if (parser_data_.apps.empty()) {
      completer->set_code(ErrorCode::kOmahaResponseInvalid);
-@@ -585,6 +797,15 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -585,6 +818,15 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
      }
    }
  
@@ -384,7 +405,7 @@ index 07674e89..dce5ded3 100644
    return true;
  }
  
-@@ -807,15 +1028,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
+@@ -807,15 +1049,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
      return;
    }
  

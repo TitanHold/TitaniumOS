@@ -1,0 +1,249 @@
+{
+  "schema_version": 1,
+  "description": "TitaniumOS upstream ChromiumOS fork registry and multi-stream CVE/advisory feeds",
+  "upstreams": [
+    {
+      "id": "overlay-reven",
+      "name": "ChromiumOS ChromeOS Flex (overlay-reven)",
+      "repo_url": "https://chromium.googlesource.com/chromiumos/overlays/board-overlays",
+      "subpath": "overlay-reven",
+      "feed_url": "https://chromium.googlesource.com/chromiumos/overlays/board-overlays/+log/refs/heads/main/overlay-reven?format=JSON",
+      "feed_type": "gitiles-json",
+      "category": "board-overlay",
+      "poll": true,
+      "notes": "Canonical ChromiumOS x86_64 generic PC/VM hardware enablement reference (mesa-reven, firmware, drivers)"
+    },
+    {
+      "id": "openFyde",
+      "name": "openFyde",
+      "repo_url": "https://github.com/openFyde/overlay-amd64-openfyde",
+      "feed_url": "https://github.com/openFyde/overlay-amd64-openfyde/commits.atom",
+      "feed_type": "atom",
+      "category": "chromiumos-fork",
+      "poll": true,
+      "notes": "Active open-source ChromiumOS amd64 PC overlay and kernel/firmware integration patterns"
+    },
+    {
+      "id": "Brunch",
+      "name": "Brunch Framework",
+      "repo_url": "https://github.com/sebanc/brunch",
+      "feed_url": "https://github.com/sebanc/brunch/releases.atom",
+      "feed_type": "atom",
+      "category": "chromiumos-fork",
+      "poll": true,
+      "notes": "x86_64 ChromeOS hardware compatibility patches, audio/touch/Wi-Fi quirks, and kernel configs"
+    },
+    {
+      "id": "ThoriumOS",
+      "name": "ThoriumOS",
+      "repo_url": "https://github.com/Alex313031/ThoriumOS",
+      "feed_url": "https://github.com/Alex313031/ThoriumOS/releases.atom",
+      "feed_type": "atom",
+      "category": "chromiumos-fork",
+      "poll": true,
+      "notes": "ChromiumOS derivative tracking Chromium/kernel build and overlay changes"
+    },
+    {
+      "id": "JemaOS",
+      "name": "JemaOS (openjema)",
+      "repo_url": "https://github.com/JemaTechnology/openjema",
+      "feed_url": "https://github.com/JemaTechnology/openjema/releases.atom",
+      "feed_type": "atom",
+      "category": "chromiumos-fork",
+      "poll": true,
+      "notes": "Open-source ChromiumOS derivative targeting generic x86_64 hardware"
+    },
+    {
+      "id": "linux-surface",
+      "name": "linux-surface",
+      "repo_url": "https://github.com/linux-surface/linux-surface",
+      "feed_url": "https://github.com/linux-surface/linux-surface/releases.atom",
+      "feed_type": "atom",
+      "category": "kernel-hardware",
+      "poll": true,
+      "notes": "Upstream Linux kernel patches for Surface ACPI/IPTS/touch/camera/HID hardware"
+    },
+    {
+      "id": "chromebook-linux-audio",
+      "name": "chromebook-linux-audio",
+      "repo_url": "https://github.com/WeirdTreeThing/chromebook-linux-audio",
+      "feed_url": "https://github.com/WeirdTreeThing/chromebook-linux-audio/commits.atom",
+      "feed_type": "atom",
+      "category": "audio-hardware",
+      "poll": true,
+      "notes": "SOF/ALSA/UCM topology and quirk fixes for Intel/AMD Chromebook audio codecs"
+    },
+    {
+      "id": "eupnea-project",
+      "name": "Eupnea Project",
+      "repo_url": "https://github.com/eupnea-linux/eupnea-os",
+      "feed_url": "https://github.com/eupnea-linux/eupnea-os/releases.atom",
+      "feed_type": "atom",
+      "category": "chromiumos-fork",
+      "status": "archived",
+      "poll": false,
+      "notes": "Archived/discontinued project; retained in registry for historical reference only"
+    },
+    {
+      "id": "WayneOS",
+      "name": "WayneOS",
+      "repo_url": "https://github.com/Alex313031/wayne-os",
+      "feed_url": "https://github.com/Alex313031/wayne-os/releases.atom",
+      "feed_type": "atom",
+      "category": "chromiumos-fork",
+      "status": "archived",
+      "poll": false,
+      "notes": "Archived legacy ChromiumOS fork; retained in registry with polling disabled"
+    }
+  ],
+  "cvefeeds": [
+    {
+      "id": "chromeos-chromiumdash",
+      "name": "ChromeOS Stable Releases (ChromiumDash)",
+      "url": "https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=ChromeOS&num=10",
+      "type": "json",
+      "category": "core-browser-os",
+      "poll": true
+    },
+    {
+      "id": "chrome-releases-atom",
+      "name": "Chrome Releases Security Blog",
+      "url": "https://chromereleases.googleblog.com/feeds/posts/default",
+      "type": "atom",
+      "category": "core-browser-os",
+      "poll": true
+    },
+    {
+      "id": "linux-cna-vulns-git",
+      "name": "Linux Kernel CNA vulns.git",
+      "url": "https://git.kernel.org/pub/scm/linux/security/vulns.git",
+      "type": "git",
+      "category": "kernel",
+      "poll": true
+    },
+    {
+      "id": "linux-cve-announce-atom",
+      "name": "Linux Kernel CVE Announce Atom",
+      "url": "https://lore.kernel.org/linux-cve-announce/new.atom",
+      "type": "atom",
+      "category": "kernel",
+      "poll": true
+    },
+    {
+      "id": "linux-firmware-atom",
+      "name": "linux-firmware Upstream Atom",
+      "url": "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/atom/?h=main",
+      "type": "atom",
+      "category": "firmware",
+      "poll": true
+    },
+    {
+      "id": "linux-firmware-osv",
+      "name": "OSV.dev linux-firmware Advisories",
+      "url": "https://api.osv.dev/v1/querybatch",
+      "type": "osv-querybatch",
+      "category": "firmware",
+      "package": "linux-firmware",
+      "ecosystem": "Linux",
+      "poll": true
+    },
+    {
+      "id": "intel-microcode-atom",
+      "name": "Intel Linux Processor Microcode Releases",
+      "url": "https://github.com/intel/Intel-Linux-Processor-Microcode-Data-Files/releases.atom",
+      "type": "atom",
+      "category": "microcode",
+      "poll": true
+    },
+    {
+      "id": "cvelistv5-hardware-cnas",
+      "name": "CVEProject cvelistV5 Hardware Vendor CNAs",
+      "url": "https://github.com/CVEProject/cvelistV5",
+      "type": "cvelistv5",
+      "category": "hardware-vendor-cnas",
+      "cnas": ["intel", "amd", "nvidia", "realtek", "mediatek", "qualcomm", "broadcom"],
+      "poll": true
+    },
+    {
+      "id": "cisa-kev",
+      "name": "CISA Known Exploited Vulnerabilities Catalog",
+      "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+      "type": "json",
+      "category": "kev",
+      "poll": true
+    },
+    {
+      "id": "mesa-releases-atom",
+      "name": "Mesa 3D Releases Atom",
+      "url": "https://gitlab.freedesktop.org/mesa/mesa/-/tags?format=atom",
+      "type": "atom",
+      "category": "driver-graphics",
+      "poll": true
+    },
+    {
+      "id": "gentoo-glsa-rss",
+      "name": "Gentoo Linux Security Advisories (GLSA)",
+      "url": "https://security.gentoo.org/glsa/feed.rss",
+      "type": "rss",
+      "category": "userspace",
+      "poll": true
+    },
+    {
+      "id": "vanadium-releases-atom",
+      "name": "GrapheneOS Vanadium Releases Atom",
+      "url": "https://github.com/GrapheneOS/Vanadium/releases.atom",
+      "type": "atom",
+      "category": "hardening",
+      "poll": true
+    },
+    {
+      "id": "hardened-malloc-releases-atom",
+      "name": "GrapheneOS hardened_malloc Releases Atom",
+      "url": "https://github.com/GrapheneOS/hardened_malloc/releases.atom",
+      "type": "atom",
+      "category": "hardening",
+      "poll": true
+    },
+    {
+      "id": "github-advisory-db",
+      "name": "GitHub Advisory Database REST API",
+      "url": "https://api.github.com/advisories?per_page=20",
+      "type": "json",
+      "category": "advisories",
+      "poll": true
+    }
+  ],
+  "excluded_kernel_prefixes": [
+    "fs/io_uring/",
+    "io_uring/",
+    "mm/userfaultfd.c",
+    "fs/ntfs3/",
+    "fs/smb/",
+    "fs/nfs/",
+    "fs/btrfs/",
+    "fs/xfs/",
+    "fs/ceph/",
+    "fs/reiserfs/",
+    "fs/debugfs/",
+    "net/bluetooth/",
+    "drivers/bluetooth/",
+    "drivers/thunderbolt/",
+    "drivers/usb/usb4/",
+    "drivers/media/usb/uvc/",
+    "drivers/firewire/",
+    "drivers/infiniband/",
+    "drivers/parport/",
+    "drivers/pcmcia/",
+    "drivers/isdn/",
+    "drivers/staging/",
+    "net/nfc/",
+    "net/dccp/",
+    "net/sctp/",
+    "net/tipc/",
+    "net/rds/",
+    "net/hamradio/",
+    "arch/x86/ia32/",
+    "kernel/kprobes.c",
+    "kernel/trace/"
+  ]
+}

@@ -61,15 +61,20 @@ src_install() {
 	while IFS= read -r svc || [[ -n "${svc}" ]]; do
 		case "${svc}" in
 			""|\#*) continue ;;
+			# cras.override and usbguard.override are installed by chromeos-base/titaniumos-hardening
+			# with merged pre-start / start-on stanzas to avoid Portage collision-protect failures.
+			cras|usbguard) continue ;;
 		esac
 		cat <<'EOF' > "${T}/${svc}.override" || die
 # TitaniumOS: preload GrapheneOS hardened_malloc
 env LD_PRELOAD=/usr/lib64/libhardened_malloc.so
 EOF
-		if [[ "${svc}" == "shill" ]]; then
-			# shill.conf caps soft RLIMIT_AS to 500 MB, which blocks hardened_malloc's PROT_NONE guard arenas.
-			echo "limit as unlimited unlimited" >> "${T}/${svc}.override" || die
-		fi
+		case "${svc}" in
+			shill|cros-disks|chronyd)
+				# Ensure RLIMIT_AS does not block hardened_malloc's PROT_NONE guard arenas.
+				echo "limit as unlimited unlimited" >> "${T}/${svc}.override" || die
+				;;
+		esac
 		doins "${T}/${svc}.override"
 	done < "${FILESDIR}/hardened-malloc-daemons.list"
 }

@@ -2,14 +2,55 @@
 
 | Security Layer | GrapheneOS (Android / Pixel) | TitaniumOS (`amd64-titanium` / ChromiumOS) | Implementation Location |
 | :--- | :--- | :--- | :--- |
-| **Account & Identity** | No Google Play Services by default; local offline profiles | Local TPM2-sealed `cryptohome` AuthFactors; Gaia OAuth stripped | `patches/chromiumos/0001-oobe-local-offline-accounts.patch` |
+| **Account & Identity** | No Google Play Services by default; local offline profiles | Pure TPM 2.0 (`-tpm tpm2 -tpm_dynamic`) local `cryptohome` AuthFactors (`0011` UEFI `TPMA_NV_AUTHREAD` fix); Gaia OAuth stripped | `patches/chromiumos/0001-oobe-local-offline-accounts.patch`, `0011-vboot-tpm2-uefi-nvread-authread.patch` |
 | **Telemetry, Probes, & Time** | Zero Google telemetry; GrapheneOS NTS time & non-Google checks | `missive`, `featured`, `private_computing`, `crash-reporter`, `rlz` masked; captive portal & `tlsdate` stripped; NTS `chrony` | `package.mask`, `chrony-nts.conf`, `0003` & `0005` patches |
 | **Update Delivery** | Signed OTA server with anti-rollback & verified keys | **Offutt** (`offutt.ca`) hybrid **Ed25519 + ML-DSA-87** + **SHA-512** enforced natively in `update_engine` via OpenSSL 3.5.9 + RSA-4096 payload + anti-freeze TTL | `0002-update-engine-offutt-pinning.patch`, `titaniumos-offutt-config`, `adpaolucci/Offutt` |
-| **Verified Boot & Peripherals** | AVB 2.0 + USB-C port control | UEFI Secure Boot (`PK`/`KEK`/`db`) + `vboot` + strict `dm-verity` + USBGuard peripheral policy (`rules.conf`) | `scripts/generate-keys.sh`, `usbguard-rules.conf` |
-| **Kernel Hardening** | KSPP + Clang CFI + slab/page allocator zeroing | Linux 6.6 `CFI_CLANG`, `LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY`, `INIT_ON_ALLOC`/`FREE`, `SHUFFLE_PAGE_ALLOCATOR`, `KFENCE`, IOMMU, 256-bit/`SHA-512`/`SHA-3` crypto hygiene | `kernel/configs/titaniumos-amd64-hardening.config`, `99-titaniumos-kspp.conf` |
+| **Verified Boot & Peripherals** | AVB 2.0 + USB-C port control | UEFI Secure Boot (`PK`/`KEK`/`db`) + `vboot` + strict `dm-verity` (`error_behavior=eio`) + USBGuard peripheral policy (`rules.conf`) | `scripts/generate-keys.sh`, `usbguard-rules.conf` |
+| **Kernel Hardening & Signed Modules** | KSPP + Clang CFI + slab/page allocator zeroing + signed modules | Linux 6.6 `CFI_CLANG` (non-permissive), `LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY`, `MODULE_SIG_FORCE=y` (SHA-512 PKCS#7), `INIT_ON_ALLOC`/`FREE`, `SHUFFLE_PAGE_ALLOCATOR`, `KFENCE`, IOMMU, early ucode | `kernel/configs/titaniumos-amd64-hardening.config`, `99-titaniumos-kspp.conf` |
 | **Attack Surface Reduction** | Disabled `io_uring`, `ptrace`, `kexec`, unused interfaces | Disabled `IA32_EMULATION`/`COMPAT`, `DEBUG_FS`/`KPROBES`/`FTRACE`/`STAGING`, `io_uring`, `userfaultfd`, `kexec`, `NTFS3`/`CIFS`/`BT`/`USB4`/`UVC`, legacy `MD4`/`DES`/`ARC4`/`Blowfish`/`CAST` | `titaniumos-amd64-hardening.config`, `titaniumos-blacklist.conf` |
-| **Userspace Memory Safety** | `hardened_malloc` across apps & system services | `hardened_malloc` v13 (`CONFIG_SEAL_METADATA=false` for non-PKU x86_64 portability) for system daemons + PartitionAlloc MiraclePtr for Chromium | `sys-libs/hardened_malloc`, `gn/chromium-titanium.args` |
-| **Browser Hardening** | **Vanadium** (JIT off, PDFium hardened, no extensions by default) | JIT off by default, PDFium V8/XFA & NaCl stripped, `ExtensionInstallBlocklist: ["*"]`, `SitePerProcess`, `HttpsOnlyMode`, `PostQuantumKeyAgreementEnabled` (`X25519MLKEM768`), `EncryptedClientHello`, Quad9 DoH, WebGL/printing/capture off | `titaniumos-hardening.json`, `chrome_dev.conf`, `chromium-titanium.args` |
+| **Userspace Memory Safety** | `hardened_malloc` across apps & system services | `hardened_malloc` v13 (`CONFIG_SEAL_METADATA=false` for non-PKU x86_64 portability) across 10 core system daemons + PartitionAlloc MiraclePtr for Chromium | `sys-libs/hardened_malloc`, `hardened-malloc-daemons.list`, `gn/chromium-titanium.args` |
+| **Browser Hardening** | **Vanadium** (JIT off, PDFium hardened, no extensions by default) | JIT off by default, PDFium V8/XFA & NaCl stripped, `ExtensionInstallBlocklist: ["*"]`, `SitePerProcess`, `HttpsOnlyMode`, `PostQuantumKeyAgreementEnabled` (`X25519MLKEM768`), `EncryptedClientHello`, Quad9 DoH, WebGL/printing/capture/GenAI off | `titaniumos-browser-policy` (`titaniumos-hardening.json`, `chrome_dev.conf`), `titaniumos-branding.json`, `chromium-titanium.args` |
 | **Post-Quantum Resistance** | TLS 1.3 PQC key agreement + 256-bit storage crypto | Browser `X25519MLKEM768` + ECH, Offutt hybrid Ed25519 + FIPS 204 **ML-DSA-87** + **SHA-512** OTA signatures, kernel 256-bit/`SHA-512`/`SHA-3` hygiene | `docs/PQC.md`, `titaniumos-hardening.json`, `update_engine.conf` |
 | **Network Privacy** | Per-connection Wi-Fi MAC randomization + firewall | `shill` random scan/connection MAC + `nftables` default-drop inbound | `titaniumos-firewall.nft`, `randomize-mac.sh` |
 | **Sandbox / VM Isolation** | Hardened app sandbox & secondary user profiles | Hardened `crosvm` (`vm_tools/concierge` enforces `vm-hardening.json` via `0010`: `enable_gpu_virgl=false`, USB/shared-dir off, guest RFC1918 blocked) + optional `profiles/appliance` without KVM | `0010-vm-tools-concierge-hardening.patch`, `vm-hardening.json`, `profiles/appliance/` |
+
+---
+
+## Per-Daemon `hardened_malloc` Scope (10 Daemons)
+
+`overlay-amd64-titanium/sys-libs/hardened_malloc/files/hardened-malloc-daemons.list` configures `LD_PRELOAD=/usr/lib64/libhardened_malloc.so` via `/etc/init/<job>.override` for exactly **10** security-sensitive system daemons:
+
+1. `update-engine`
+2. `shill` (with `limit as unlimited unlimited`)
+3. `cryptohomed`
+4. `chapsd`
+5. `trunksd`
+6. `attestationd`
+7. `cros-disks` (with `limit as unlimited unlimited`)
+8. `chronyd` (with `limit as unlimited unlimited`)
+9. `usbguard` (`usbguard.override` merged in `titaniumos-hardening` to avoid Portage collision-protect)
+10. `cras` (`cras.override` merged in `titaniumos-hardening` to avoid Portage collision-protect)
+
+`crosvm` is intentionally excluded from `hardened-malloc-daemons.list`; it is launched dynamically by `vm_concierge` under `0010-vm-tools-concierge-hardening.patch` and strict seccomp isolation. `99-titaniumos-kspp.conf` sets `vm.max_map_count = 1048576` so `hardened_malloc` guard pages never exhaust VMA limits.
+
+## Browser Hardening Policies & `chrome_dev.conf`
+
+Managed browser policies under `/etc/chromium/policies/managed/` are partitioned with **zero overlapping keys** across two packages:
+
+- **`titaniumos-branding/files/titaniumos-branding.json`**: Sets local start/new-tab/home URLs (`file:///usr/share/chromeos-assets/titaniumos/start/index.html`) and DuckDuckGo as the default search provider.
+- **`titaniumos-browser-policy/files/titaniumos-hardening.json`**: Disables `BrowserSignin`, `SyncDisabled`, metrics/crash/SafeBrowsing/feedback/cloud reporting, `Autofill*`, `PasswordManagerEnabled`, `NetworkPredictionOptions`, `Disable3DAPIs`, `EnableMediaRouter`, `ExtensionInstallBlocklist: ["*"]`, `PrintingEnabled`, `VideoCaptureAllowed`, `AudioCaptureAllowed`, `ExternalStorageDisabled`, `DriveDisabled`, `ArcEnabled`, `NearbyShareAllowed`, `PhoneHubAllowed`, `GoogleSearchSidePanelEnabled`, `LensOverlaySettings: 1`, `GenAiDefaultSettings: 2`, and `HelpMeWriteSettings: 2`. Enforces `SitePerProcess: true`, `DefaultJavaScriptJitSetting: 2`, `HttpsOnlyMode: "force_enabled"`, Quad9 `DnsOverHttpsMode: "secure"`, `SSLVersionMin: "tls1.2"`, `PostQuantumKeyAgreementEnabled: true` (`X25519MLKEM768`), and `AllowScreenLock: true` / `ChromeOsLockOnIdleSuspend: true` (rewritten to `false` only when `USE=titaniumos_autologin` is active in `profiles/dev-autologin`).
+- **`titaniumos-browser-policy/files/chrome_dev.conf`** (staged in `/etc/titaniumos/chrome_dev.conf` and installed to `/etc/chrome_dev.conf` in `pkg_postinst` to avoid collision-protect with `chromeos-login`): Enforces `--site-per-process`, `--disable-gaia-services`, `--disable-sync`, `--oobe-skip-postlogin`, `--disable-webgl`, `--disable-webgl2`, `--disable-print-preview`, `--disable-speech-api`, `--enforce-webrtc-ip-permission-check`, `--enable-strict-mixed-content-checking`, `--enable-strict-powerful-feature-restrictions`, `--enable-features=EncryptedClientHello`, and `--disable-features=AutofillServerCommunication,...,PdfXfaForms,CastMediaRouteProvider,DialMediaRouteProvider`.
+
+## Pure TPM 2.0, UEFI `TPMA_NV_AUTHREAD` (`0011`), & Signed Kernel Modules
+
+- **Pure TPM 2.0 Stack**: `profiles/base/make.defaults` and `profiles/base/package.use` enforce `-tpm tpm2 -tpm_dynamic` across the board, `vboot_reference`, `libhwsec-foundation`, `tpm2-simulator`, `ecryptfs-utils`, and `crosvm`.
+- **UEFI `TPMA_NV_AUTHREAD` Fix (`patches/chromiumos/0011-vboot-tpm2-uefi-nvread-authread.patch`)**: UEFI PC / Hyper-V / OVMF firmware leaves `phEnable=1` while randomizing `platformAuth` per the TCG PC Client Platform Firmware Profile specification, causing empty-password `TPM_RH_PLATFORM` `TPM2_NV_Read` calls on OS `TPMA_NV_AUTHREAD` NVRAM spaces (such as `0x800005` `encstateful`) to fail with `TPM_RC_BAD_AUTH` / `TPM_RC_NV_AUTHORIZATION`. Patch `0011` updates `TlclRead()` in `firmware/lib/tpm2_lite/tlcl.c` to retry with index-self authorization when `TPM2_NV_Read` fails with platform auth enabled.
+- **Enforced PKCS#7 Kernel Module Signing**: `kernel/configs/titaniumos-amd64-hardening.config` enforces `CONFIG_MODULE_SIG=y`, `CONFIG_MODULE_SIG_FORCE=y`, `CONFIG_MODULE_SIG_ALL=y`, `CONFIG_MODULE_SIG_SHA512=y`, and `CONFIG_MODULE_SIG_HASH="sha512"` with ephemeral build-time signing keys (`CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"`), paired with `CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY=y` and `LoadPin` (`446/446` `*.ko.gz` modules signed; `0` unsigned).
+
+## Runtime Boot Audit & KVM Verification (`verify-kvm.py`)
+
+At `boot-complete`, `titaniumos-hardening-audit.conf` logs runtime posture to syslog and `scripts/gcp/verify-kvm.py` verifies every gate across a 3-boot UEFI/OVMF KVM lifecycle (Boot 1 initial setup, Boot 2 persistent `encstateful` with `#RESET` `swtpm` cycling, Boot 3 orphan-vault recovery):
+
+- **Kernel & Serial Gates**: Confirms `Kernel is locked down`, `Using kCFI`, `LoadPin: load pinning engaged`, `enforcing=1`, `dm-verity-chromeos registered`, `Initialized simpledrm`, zero `Unknown kernel command line parameters`, and (under `--swtpm`) `tpm_version_major=2` + serial TPM 2.0 initialization trace.
+- **Userspace & Allocator Gates**: Confirms `vm.max_map_count=1048576`, `hardened_malloc=ACTIVE` across all 10 daemons in `hardened-malloc-daemons.list`, `nft_table_titaniumos_fw=ACTIVE`, `nft_policy_drop=ACTIVE`, `chronyd`/`usbguard`/`cros-disks`/`cras` running, `vm_concierge` state matching the active profile (`RUNNING` in `dev-autologin`, `NOT_RUNNING` pre-login in `base`/`appliance`), `tlsdated` absent, `usbguard_rules=PRESENT`, `chrome_flag_ech=PRESENT`, `vkms_loaded=NO`, `sysctl_kptr_restrict=2`, `sysctl_ptrace_scope=2`, `sysctl_perf_event_paranoid=3`, and zero unexpected SELinux AVC denials, seccomp `SIGSYS` kills, or daemon crash-loops.
+- **Disk, Signing, & Tamper Gates (`inspect_disk_boot` + `--test-verity-tamper`)**: Verifies `uefi_sbsign=VERIFIED`, `vboot_kern_a=VERIFIED`, `dm_verity.error_behavior=eio`, `kernel_modules_unsigned=0` across all `*.ko*` files in `ROOT-A`, `titaniumos-branding.json`/`titaniumos-hardening.json`, zero residual upstream Chrome strings in `.pak` resources, Offutt keys/config, `rootfs_vm_host_tools_count` (`0` for `appliance`, `>0` for `base`/`dev-autologin`), and 1-bit `ROOT-A` `dm-verity` tamper rejection.

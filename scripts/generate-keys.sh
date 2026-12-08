@@ -17,7 +17,7 @@ usage() {
 Usage: generate-keys.sh [--out-dir <dir>] [--bits <4096>] [--vboot-root-bits <4096|8192>] [--release-identity <email>] [--offutt-ctl <path>]
 
 Generates air-gapped key hierarchy for TitaniumOS (amd64-titanium):
-  <out-dir>/uefi/     PK, KEK, db RSA-4096 private keys, X.509 PEMs, and DER certificates
+  <out-dir>/uefi/     PK, KEK, db RSA-4096 private keys, X.509 PEMs, DER certificates, and optional .esl/.auth payloads
   <out-dir>/vboot/    root_key & recovery_key (RSA-8192 default) + kernel_data_key (RSA-4096) PEMs (SHA-512 in futility)
   <out-dir>/release/  OpenSSH ECDSA P-521 id_ecdsa(.pub) + allowed_signers for factory/disk images & release artifacts
   <out-dir>/offutt/   offutt-ed25519.key/.pub, offutt-mldsa87.key/.pub, and update-payload-key.pem/.pub.pem
@@ -86,12 +86,18 @@ fi
 mkdir -p "${OUT_DIR}/uefi" "${OUT_DIR}/vboot" "${OUT_DIR}/release" "${OUT_DIR}/offutt"
 chmod 700 "${OUT_DIR}" "${OUT_DIR}/uefi" "${OUT_DIR}/vboot" "${OUT_DIR}/release" "${OUT_DIR}/offutt"
 
+UEFI_ESL_GENERATED=0
+UEFI_AUTH_GENERATED=0
+
 gen_uefi_cert() {
   local name="$1"
   local cn="$2"
+  local signer_name="$3"
   local key_file="${OUT_DIR}/uefi/${name}.key"
   local crt_file="${OUT_DIR}/uefi/${name}.crt"
   local der_file="${OUT_DIR}/uefi/${name}.der"
+  local esl_file="${OUT_DIR}/uefi/${name}.esl"
+  local auth_file="${OUT_DIR}/uefi/${name}.auth"
 
   openssl req -newkey "rsa:${RSA_BITS}" -nodes -keyout "${key_file}" \
     -x509 -sha256 -days 3650 -subj "/CN=${cn}/O=TitaniumOS/" \
@@ -103,14 +109,30 @@ gen_uefi_cert() {
   if command -v cert-to-efi-sig-list >/dev/null 2>&1; then
     local guid
     guid="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid; print(uuid.uuid4())')"
-    cert-to-efi-sig-list -g "${guid}" "${crt_file}" "${OUT_DIR}/uefi/${name}.esl"
-    chmod 0644 "${OUT_DIR}/uefi/${name}.esl"
+    cert-to-efi-sig-list -g "${guid}" "${crt_file}" "${esl_file}"
+    chmod 0644 "${esl_file}"
+    UEFI_ESL_GENERATED=1
+
+    if command -v sign-efi-sig-list >/dev/null 2>&1; then
+      sign-efi-sig-list -g "${guid}" \
+        -c "${OUT_DIR}/uefi/${signer_name}.crt" \
+        -k "${OUT_DIR}/uefi/${signer_name}.key" \
+        "${name}" "${esl_file}" "${auth_file}" >/dev/null
+      chmod 0644 "${auth_file}"
+      UEFI_AUTH_GENERATED=1
+    fi
   fi
 }
 
-gen_uefi_cert "PK" "TitaniumOS Platform Key (PK)"
-gen_uefi_cert "KEK" "TitaniumOS Key Exchange Key (KEK)"
-gen_uefi_cert "db" "TitaniumOS Image Signature Database (db)"
+gen_uefi_cert "PK" "TitaniumOS Platform Key (PK)" "PK"
+gen_uefi_cert "KEK" "TitaniumOS Key Exchange Key (KEK)" "PK"
+gen_uefi_cert "db" "TitaniumOS Image Signature Database (db)" "KEK"
+
+if ! command -v cert-to-efi-sig-list >/dev/null 2>&1; then
+  echo "Notice: cert-to-efi-sig-list (efitools) not found; skipping UEFI .esl and .auth payload generation." >&2
+elif ! command -v sign-efi-sig-list >/dev/null 2>&1; then
+  echo "Notice: sign-efi-sig-list (efitools) not found; skipping signed UEFI .auth payload generation." >&2
+fi
 
 for vname in root_key recovery_key kernel_data_key; do
   priv="${OUT_DIR}/vboot/${vname}.pem"
@@ -163,8 +185,15 @@ if [[ -f "${OUT_DIR}/offutt/offutt-mldsa87.pub" ]]; then
   chmod 0644 "${OUT_DIR}/offutt/offutt-mldsa87.pub"
 fi
 
+uefi_exts="key,crt,der"
+if [[ "${UEFI_AUTH_GENERATED}" -eq 1 ]]; then
+  uefi_exts="key,crt,der,esl,auth"
+elif [[ "${UEFI_ESL_GENERATED}" -eq 1 ]]; then
+  uefi_exts="key,crt,der,esl"
+fi
+
 echo "Generated TitaniumOS key hierarchy in: ${OUT_DIR}"
-echo "  UEFI Secure Boot : ${OUT_DIR}/uefi/{PK,KEK,db}.{key,crt,der} (RSA-${RSA_BITS})"
+echo "  UEFI Secure Boot : ${OUT_DIR}/uefi/{PK,KEK,db}.{${uefi_exts}} (RSA-${RSA_BITS})"
 echo "  vboot keys       : ${OUT_DIR}/vboot/{root_key,recovery_key}.pem (RSA-${VBOOT_ROOT_BITS}, SHA-512), kernel_data_key.pem (RSA-${RSA_BITS}, SHA-512)"
 echo "  Release SSH key  : ${OUT_DIR}/release/{id_ecdsa,id_ecdsa.pub,allowed_signers} (ECDSA P-521)"
 if [[ -f "${OUT_DIR}/offutt/offutt-mldsa87.key" ]]; then

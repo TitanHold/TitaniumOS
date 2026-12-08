@@ -335,6 +335,51 @@ def check_shell_scripts(errors: list[str]) -> None:
             errors.append(f"Syntax error in {script}: {res.stderr.strip()}")
 
 
+def check_upstart_scripts(errors: list[str]) -> None:
+    sh_bin = shutil.which("dash") or shutil.which("sh")
+    if sh_bin is None:
+        return
+    start_re = re.compile(
+        r"^\s*(?:(?:pre-start|post-start|pre-stop|post-stop)\s+)?script\s*(?:#.*)?$"
+    )
+    end_re = re.compile(r"^\s*end\s+script\s*(?:#.*)?$")
+    overlay_root = REPO_ROOT / "overlay-amd64-titanium"
+    unit_files = sorted(list(overlay_root.rglob("*.conf")) + list(overlay_root.rglob("*.override")))
+    for unit_path in unit_files:
+        lines = unit_path.read_text(encoding="utf-8").splitlines()
+        in_block = False
+        block_start = 0
+        block_lines: list[str] = []
+        for lineno, line in enumerate(lines, start=1):
+            if not in_block:
+                if start_re.match(line):
+                    in_block = True
+                    block_start = lineno
+                    block_lines = []
+            else:
+                if end_re.match(line):
+                    block_text = "\n".join(block_lines) + "\n"
+                    res = subprocess.run(
+                        [sh_bin, "-n"],
+                        input=block_text,
+                        text=True,
+                        capture_output=True,
+                    )
+                    if res.returncode != 0:
+                        rel = unit_path.relative_to(REPO_ROOT).as_posix()
+                        errors.append(
+                            f"Upstart script syntax error in {rel} (script at line {block_start}): "
+                            f"{res.stderr.strip()}"
+                        )
+                    in_block = False
+                    block_lines = []
+                else:
+                    block_lines.append(line)
+        if in_block:
+            rel = unit_path.relative_to(REPO_ROOT).as_posix()
+            errors.append(f"Unclosed Upstart script block in {rel} starting at line {block_start}")
+
+
 def check_offutt_and_degoogling(errors: list[str]) -> None:
     lsb_path = (
         REPO_ROOT
@@ -547,6 +592,7 @@ def main() -> int:
     check_kernel_config(errors)
     check_package_masks_and_profiles(errors)
     check_shell_scripts(errors)
+    check_upstart_scripts(errors)
     check_offutt_and_degoogling(errors)
     check_firewall(errors)
     check_pqc_defenses(errors)

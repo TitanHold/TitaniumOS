@@ -75,8 +75,11 @@ def qmp(sock: socket.socket, cmd: str, args: dict | None = None):
                 raise RuntimeError(f"QMP error on {cmd}: {msg['error']}")
 
 
-def connect_qmp(sock_path: str) -> socket.socket:
+def connect_qmp(sock_path: str, proc: subprocess.Popen | None = None) -> socket.socket:
     for _ in range(60):
+        if proc is not None and proc.poll() is not None:
+            err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            raise RuntimeError(f"QEMU exited prematurely (rc={proc.returncode}) before QMP ready: {err}")
         if os.path.exists(sock_path):
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(30)
@@ -117,19 +120,28 @@ def move_and_verify_cursor(
 ) -> tuple[tuple[int, int, int, int] | None, str, str]:
     reset_pointer(sock)
     for _ in range(3):
-        hmp_move(sock, 110, 95)
-        time.sleep(0.05)
+        hmp_move(sock, 45, 40)
+        time.sleep(0.08)
     time.sleep(1.0)
     p1, _ = capture(sock, workdir, out_dir, name1)
 
     for _ in range(4):
-        hmp_move(sock, 80, 15)
-        time.sleep(0.05)
+        hmp_move(sock, 55, 30)
+        time.sleep(0.08)
     time.sleep(1.0)
     p2, _ = capture(sock, workdir, out_dir, name2)
 
     with Image.open(p1).convert("RGB") as i1, Image.open(p2).convert("RGB") as i2:
         bbox = ImageChops.difference(i1, i2).getbbox()
+    if bbox is None:
+        # Fallback if pointer acceleration clamped pos1 at bottom-right edge: move up-left.
+        for _ in range(4):
+            hmp_move(sock, -75, -60)
+            time.sleep(0.08)
+        time.sleep(1.0)
+        p2, _ = capture(sock, workdir, out_dir, name2)
+        with Image.open(p1).convert("RGB") as i1, Image.open(p2).convert("RGB") as i2:
+            bbox = ImageChops.difference(i1, i2).getbbox()
     print(f"CURSOR_DIFF {name1}->{name2}: {bbox}", flush=True)
     return bbox, p1, p2
 
@@ -206,8 +218,63 @@ def wait_for_desktop(
     return int(time.time() - t0)
 
 
+def start_swtpm(tpm_state_dir: str, tpm_sock: str) -> subprocess.Popen:
+    if not shutil.which("swtpm"):
+        raise FileNotFoundError("Missing 'swtpm' binary required for --swtpm")
+    os.makedirs(tpm_state_dir, exist_ok=True)
+    if os.path.exists(tpm_sock):
+        os.remove(tpm_sock)
+    vol_state = f"{tpm_state_dir}/tpm2-00.volatilestate"
+    if os.path.exists(vol_state):
+        os.remove(vol_state)
+    tpm_log = f"{tpm_state_dir}/swtpm.log"
+    cmd = [
+        "swtpm",
+        "socket",
+        "--tpmstate",
+        f"dir={tpm_state_dir}",
+        "--ctrl",
+        f"type=unixio,path={tpm_sock}",
+        "--tpm2",
+        "--flags",
+        "startup-clear",
+        "--log",
+        f"file={tpm_log},level=1",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            err = pathlib.Path(tpm_log).read_text(errors="replace") if os.path.exists(tpm_log) else ""
+            raise RuntimeError(f"swtpm exited prematurely ({proc.returncode}): {err}")
+        if os.path.exists(tpm_sock):
+            return proc
+        time.sleep(0.1)
+    proc.kill()
+    proc.wait()
+    raise RuntimeError(f"Timed out waiting for swtpm socket {tpm_sock}")
+
+
+def stop_swtpm(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def launch_qemu(
-    ovmf_code: str, vars_fd: str, disk_path: str, disk_fmt: str, qmp_sock: str, serial_log: str
+    ovmf_code: str,
+    vars_fd: str,
+    disk_path: str,
+    disk_fmt: str,
+    qmp_sock: str,
+    serial_log: str,
+    tpm_sock: str = "",
 ) -> subprocess.Popen:
     use_kvm = os.path.exists("/dev/kvm")
     cmd = [
@@ -240,6 +307,17 @@ def launch_qemu(
         "-serial",
         f"file:{serial_log}",
     ]
+    if tpm_sock:
+        cmd.extend(
+            [
+                "-chardev",
+                f"socket,id=chrtpm,path={tpm_sock}",
+                "-tpmdev",
+                "emulator,id=tpm0,chardev=chrtpm",
+                "-device",
+                "tpm-tis,tpmdev=tpm0",
+            ]
+        )
     return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
@@ -257,11 +335,12 @@ def shutdown_qemu(proc: subprocess.Popen, sock: socket.socket) -> None:
         sock.close()
 
 
-def inspect_encstateful(raw_disk: str, label: str) -> dict:
+def inspect_encstateful(raw_disk: str, label: str, tpm_dir: str = "") -> dict:
     script = r"""#!/usr/bin/env bash
 set -euo pipefail
 export PATH="/sbin:/usr/sbin:$PATH"
 RAW="$1"
+TPM_DIR="${2:-}"
 WORK="$(mktemp -d /tmp/tios-enc-XXXXXX)"
 mkdir -p "$WORK/s" "$WORK/e"
 LOOP="$(losetup --show -f -P "$RAW")"
@@ -279,22 +358,75 @@ trap cleanup EXIT
 
 mount -o ro "${LOOP}p1" "$WORK/s"
 echo "=== STATEFILES ==="
-if [ ! -f "$WORK/s/encrypted.key" ] || [ ! -f "$WORK/s/encrypted.block" ]; then
+KEY_FILE=""
+if [ -f "$WORK/s/encrypted.key" ]; then
+  KEY_FILE="$WORK/s/encrypted.key"
+elif [ -f "$WORK/s/encrypted.needs-finalization" ]; then
+  KEY_FILE="$WORK/s/encrypted.needs-finalization"
+fi
+if [ -z "$KEY_FILE" ] || [ ! -f "$WORK/s/encrypted.block" ]; then
   echo "NO_ENCSTATEFUL"
   ls -la "$WORK/s" || true
   exit 0
 fi
-ls -l "$WORK/s/encrypted.key" "$WORK/s/encrypted.block"
+ls -l "$KEY_FILE" "$WORK/s/encrypted.block"
 ls -1 "$WORK/s/home/.shadow" 2>/dev/null || true
 echo "=== ENCLOGS ==="
-SK="$(python3 -c 'import hashlib; print(hashlib.sha256(b"default unsafe static key").hexdigest())')"
-EK="$(openssl enc -d -aes-256-cbc -K "$SK" -iv 00000000000000000000000000000000 -in "$WORK/s/encrypted.key" | xxd -p -c 64)"
+mapfile -t SK_CANDIDATES < <(python3 - "$TPM_DIR" <<'PYSK'
+import hashlib, pathlib, struct, sys
+
+seen = []
+tpm_dir = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else None
+if tpm_dir and tpm_dir.is_dir():
+    hdrs = (
+        struct.pack("<II", 0x54504D32, 1),
+        struct.pack(">II", 0x54504D32, 1),
+    )
+    for fp in sorted(tpm_dir.rglob("*")):
+        if not fp.is_file():
+            continue
+        blob = fp.read_bytes()
+        for hdr in hdrs:
+            pos = 0
+            while True:
+                idx = blob.find(hdr, pos)
+                if idx < 0 or idx + 40 > len(blob):
+                    break
+                km = blob[idx + 8 : idx + 40]
+                sk = hashlib.sha256(km).hexdigest()
+                if sk not in seen:
+                    seen.append(sk)
+                pos = idx + 1
+for fallback_phrase in (b"default unsafe static key", b"needs finalization"):
+    fallback_sk = hashlib.sha256(fallback_phrase).hexdigest()
+    if fallback_sk not in seen:
+        seen.append(fallback_sk)
+for s in seen:
+    print(s)
+PYSK
+)
 BL="$(losetup --show -f -r "$WORK/s/encrypted.block")"
 SEC="$(blockdev --getsz "$BL")"
-DM="tios_audit_$$"
-dmsetup create "$DM" --noudevsync --table "0 $SEC crypt aes-cbc-essiv:sha256 $EK 0 $BL 0" --readonly
-MIN="$(dmsetup info -c --noheadings -o minor "$DM")"
-mount -o ro,noload "/dev/dm-$MIN" "$WORK/e"
+MOUNTED_ENC=0
+for SK in "${SK_CANDIDATES[@]}"; do
+  EK="$(openssl enc -d -aes-256-cbc -K "$SK" -iv 00000000000000000000000000000000 -in "$KEY_FILE" 2>/dev/null | xxd -p -c 64 | tr -d '\n' || true)"
+  if [ "${#EK}" -ne 64 ]; then
+    continue
+  fi
+  DM="tios_audit_$$"
+  dmsetup create "$DM" --noudevsync --table "0 $SEC crypt aes-cbc-essiv:sha256 $EK 0 $BL 0" --readonly
+  MIN="$(dmsetup info -c --noheadings -o minor "$DM")"
+  if mount -o ro,noload "/dev/dm-$MIN" "$WORK/e" 2>/dev/null; then
+    MOUNTED_ENC=1
+    break
+  fi
+  dmsetup remove "$DM" --noudevsync 2>/dev/null || true
+  DM=""
+done
+if [ "$MOUNTED_ENC" -ne 1 ]; then
+  echo "NO_ENCSTATEFUL"
+  exit 0
+fi
 
 ls -l "$WORK/e/var/lib/titaniumos/autologin.key" 2>/dev/null || true
 echo "--- AVC_DENIALS ---"
@@ -305,13 +437,17 @@ echo "--- AVC_DENIALS ---"
 echo "--- SECCOMP_SIGSYS ---"
 grep -a -E "sig=31|SIGSYS|seccomp.*kill|minijail.*killed" "$WORK/e/var/log/messages" 2>/dev/null || true
 echo "--- HARDENING_AUDIT ---"
-grep -aE "titaniumos-hardening(\[[0-9]+\])?:" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 30 || true
+grep -aE "titaniumos-hardening(\[[0-9]+\])?:" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 80 || true
 echo "--- CRYPTOHOME_AUTOLOGIN ---"
 grep -a -E "titaniumos-autologin|AuthSession:|Not a first mount|Mounted persistent cryptohome vault" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 40 || true
 echo "--- AUDIT_LOG ---"
 grep -a -iE "avc:|seccomp|sig=31|SYSCALL" "$WORK/e/var/log/audit/audit.log" 2>/dev/null | tail -n 60 || true
+echo "--- RESPAWN_ERRORS ---"
+grep -a -iE "respawning too fast|respawning|terminated with status [1-9]|post-start process.*terminated" "$WORK/e/var/log/messages" 2>/dev/null || true
+echo "--- UNKNOWN_CMDLINE ---"
+grep -a -i "Unknown kernel command line parameters" "$WORK/e/var/log/messages" 2>/dev/null || true
 echo "--- DAEMON_ERRORS ---"
-grep -a -iE "hardened_malloc|ld\.so|cannot open shared object|symbol lookup|abort|segfault|sig=31|SIGSYS|killed|respawning|pre-start|post-start|main process|cryptohomed|trunksd|chapsd|attestationd|shill|update_engine|update-engine|minijail|titaniumos-autologin|ui-pre-start|mount-encrypted|cros-disks|cras|vm_concierge|vhost_user_starter|chrony|tmpfiles\.d|usbguard" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 160 || true
+grep -a -iE "hardened_malloc|ld\.so|cannot open shared object|symbol lookup|abort|segfault|sig=31|SIGSYS|killed|respawning|pre-start|post-start|main process|cryptohomed|trunksd|chapsd|attestationd|shill|update_engine|update-engine|minijail|titaniumos-autologin|ui-pre-start|mount-encrypted|cros-disks|cras|vm_concierge|vhost_user_starter|chrony|tmpfiles\.d|usbguard|u2fd|traced_probes|traced|heartd|tlsdated|titaniumos-net-hardening" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 160 || true
 echo "--- CHROME_CMDLINE ---"
 grep -a -E "EncryptedClientHello|chromiumos_command_builder|chromeos-chrome|Browser command" "$WORK/e/var/log/ui/ui.LATEST" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 20 || true
 echo "--- UPSTART_LOG ---"
@@ -322,7 +458,7 @@ echo "--- UI_FLAGS ---"
 cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || true
 """
     proc = subprocess.run(
-        ["sudo", "bash", "-s", raw_disk],
+        ["sudo", "bash", "-s", raw_disk, tpm_dir],
         input=script.encode("utf-8"),
         capture_output=True,
         check=True,
@@ -349,6 +485,10 @@ cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || tr
             r'path="/mnt/stateful_partition/unencrypted/tpm2-simulator/NVChip".*'
             r'scontext=u:r:cros_cryptohomed:s0\s+tcontext=u:object_r:cros_stateful_partition_unencrypted:s0\s+tclass=file\s+permissive=0'
         ),
+        re.compile(
+            r'avc:\s+denied\s+\{\s*associate\s*\}.*comm="kdevtmpfs"\s+name="(?:event|hidraw|mouse|js)\d+".*'
+            r'scontext=u:object_r:unlabeled:s0\s+tcontext=u:object_r:device:s0\s+tclass=filesystem\s+permissive=0'
+        ),
     )
     all_avcs = sections.get("AVC_DENIALS", [])
     known_upstream_avcs = [
@@ -360,6 +500,8 @@ cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || tr
     sigs = sections.get("SECCOMP_SIGSYS", [])
     hard = sections.get("HARDENING_AUDIT", [])
     auth = sections.get("CRYPTOHOME_AUTOLOGIN", [])
+    respawn_errs = sections.get("RESPAWN_ERRORS", [])
+    unknown_cmdline = sections.get("UNKNOWN_CMDLINE", [])
     daemon_errs = sections.get("DAEMON_ERRORS", [])
     chrome_lines = sections.get("CHROME_CMDLINE", [])
     return {
@@ -374,6 +516,8 @@ cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || tr
         "sigsys": sigs,
         "hardening_lines": hard,
         "cryptohome_lines": auth,
+        "respawn_error_lines": respawn_errs,
+        "unknown_cmdline_lines": unknown_cmdline,
         "daemon_error_lines": daemon_errs,
         "chrome_lines": chrome_lines,
     }
@@ -388,11 +532,15 @@ KEYS_DIR="${2:-/opt/titaniumos-build/keys-dev}"
 WORK="$(mktemp -d /tmp/tios-diskchk-XXXXXX)"
 mkdir -p "$WORK/e" "$WORK/r"
 LOOP="$(losetup --show -f -P "$RAW")"
+STAGE_KA=""
+STAGE_VK=""
 cleanup() {
   umount "$WORK/e" 2>/dev/null || true
   umount "$WORK/r" 2>/dev/null || true
   losetup -d "$LOOP" 2>/dev/null || true
   rm -rf "$WORK"
+  if [ -n "${STAGE_KA:-}" ]; then rm -f "$STAGE_KA" 2>/dev/null || true; fi
+  if [ -n "${STAGE_VK:-}" ]; then rm -f "$STAGE_VK" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 mount -o ro "${LOOP}p12" "$WORK/e"
@@ -452,8 +600,65 @@ if [ -f "$WORK/r/etc/os-release" ] && grep -qx 'NAME=TitaniumOS' "$WORK/r/etc/os
 else
   echo "os_release_ok=NO"
 fi
+ue_conf="$WORK/r/etc/titaniumos/update_engine.conf"
+if [ -f "$ue_conf" ]; then
+  if grep -qx 'REQUIRE_PQC_HYBRID_SIG=true' "$ue_conf" && grep -qx 'AUSERVER=https://offutt\.ca/service/update2' "$ue_conf"; then
+    echo "rootfs_update_engine_conf=VERIFIED"
+  else
+    echo "rootfs_update_engine_conf=INVALID"
+  fi
+else
+  echo "rootfs_update_engine_conf=MISSING"
+fi
+offutt_pubkeys_ok="YES"
+for pk in update-payload-key.pub.pem offutt-ed25519.pub offutt-mldsa87.pub; do
+  rp="$WORK/r/usr/share/update_engine/$pk"
+  if [ ! -s "$rp" ]; then
+    offutt_pubkeys_ok="MISSING:$pk"
+    break
+  fi
+  if [ -f "$KEYS_DIR/offutt/$pk" ] && ! cmp -s "$rp" "$KEYS_DIR/offutt/$pk"; then
+    offutt_pubkeys_ok="MISMATCH:$pk"
+    break
+  fi
+done
+echo "rootfs_offutt_pubkeys=${offutt_pubkeys_ok}"
+if [ -f "$WORK/r/etc/chrony/chrony.conf" ] && [ -f "$WORK/r/etc/titaniumos/chrony-nts.conf" ] && cmp -s "$WORK/r/etc/chrony/chrony.conf" "$WORK/r/etc/titaniumos/chrony-nts.conf"; then
+  echo "rootfs_chrony_nts=VERIFIED"
+elif [ -f "$WORK/r/etc/chrony/chrony.conf" ] && grep -qE '^server[[:space:]].*[[:space:]]nts([[:space:]]|$)' "$WORK/r/etc/chrony/chrony.conf"; then
+  echo "rootfs_chrony_nts=ACTIVE"
+else
+  echo "rootfs_chrony_nts=INVALID"
+fi
+if [ -e "$WORK/r/etc/init/tlsdated.conf" ] || [ -e "$WORK/r/usr/bin/tlsdated" ] || [ -e "$WORK/r/usr/sbin/tlsdated" ]; then
+  echo "rootfs_tlsdated_absent=NO"
+else
+  echo "rootfs_tlsdated_absent=YES"
+fi
+vm_tools_found=""
+vm_tools_count=0
+for rel in \
+  usr/bin/crosvm \
+  usr/bin/vm_concierge \
+  usr/bin/vm_cicerone \
+  usr/bin/seneschal \
+  usr/bin/chunnel \
+  usr/bin/vhost_user_starter \
+  etc/init/vm_concierge.conf \
+  etc/init/vm_cicerone.conf \
+  etc/init/seneschal.conf \
+  etc/init/chunneld.conf \
+  etc/titaniumos/vm-hardening.json \
+  usr/share/policy/crosvm-seccomp-strict.policy; do
+  if [ -e "$WORK/r/$rel" ]; then
+    vm_tools_count=$((vm_tools_count + 1))
+    vm_tools_found="${vm_tools_found:+${vm_tools_found},}$rel"
+  fi
+done
+echo "rootfs_vm_host_tools_count=${vm_tools_count}"
+echo "rootfs_vm_host_tools_found=${vm_tools_found:-NONE}"
 python3 - "$WORK/r" <<'PYEOF'
-import gzip, json, pathlib, re, struct, subprocess, sys
+import gzip, json, lzma, pathlib, re, shutil, struct, subprocess, sys
 
 rootfs = pathlib.Path(sys.argv[1])
 brand_p = rootfs / "etc/chromium/policies/managed/titaniumos-branding.json"
@@ -540,6 +745,53 @@ else:
         elif "#1f4e79" not in txt or "#6ea8de" not in txt:
             ok = False
     print("pak_resources_svgs=" + ("VERIFIED" if ok else "INVALID"))
+
+ko_files = (
+    sorted(
+        p
+        for p in (rootfs / "lib/modules").rglob("*")
+        if p.is_file() and (p.name.endswith(".ko") or p.name.endswith((".ko.gz", ".ko.xz", ".ko.zst")))
+    )
+    if (rootfs / "lib/modules").is_dir()
+    else []
+)
+unsigned_kos = []
+sig_magic = b"~Module signature appended~\n"
+has_openssl = shutil.which("openssl") is not None
+for ko in ko_files:
+    raw_ko = ko.read_bytes()
+    if ko.name.endswith(".ko.gz"):
+        data = gzip.decompress(raw_ko)
+    elif ko.name.endswith(".ko.xz"):
+        data = lzma.decompress(raw_ko)
+    elif ko.name.endswith(".ko.zst"):
+        data = subprocess.run(["zstd", "-d", "-q", "--stdout"], input=raw_ko, capture_output=True, check=True).stdout
+    else:
+        data = raw_ko
+    if len(data) < len(sig_magic) + 12 or not data.endswith(sig_magic):
+        unsigned_kos.append(str(ko.relative_to(rootfs)))
+        continue
+    hdr_off = len(data) - len(sig_magic) - 12
+    _algo, _hash_alg, id_type, _slen, _klen, _p0, _p1, _p2, sig_len = struct.unpack_from(">BBBBBBBBI", data, hdr_off)
+    if id_type != 2 or sig_len == 0 or hdr_off < sig_len:
+        unsigned_kos.append(str(ko.relative_to(rootfs)))
+        continue
+    pkcs7_der = data[hdr_off - sig_len : hdr_off]
+    if pkcs7_der[0] != 0x30:
+        unsigned_kos.append(str(ko.relative_to(rootfs)))
+        continue
+    if has_openssl:
+        chk = subprocess.run(
+            ["openssl", "pkcs7", "-inform", "DER", "-print_certs", "-noout"],
+            input=pkcs7_der,
+            capture_output=True,
+        )
+        if chk.returncode != 0:
+            unsigned_kos.append(str(ko.relative_to(rootfs)))
+print(f"kernel_modules_total={len(ko_files)}")
+print(f"kernel_modules_unsigned={len(unsigned_kos)}")
+if unsigned_kos:
+    print("kernel_modules_unsigned_list=" + ",".join(unsigned_kos[:10]))
 PYEOF
 dd if="${LOOP}p2" of="$WORK/kern_a.bin" bs=1M status=none
 chmod 644 "$WORK/kern_a.bin"
@@ -597,15 +849,16 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+e2fsck -fp "${LOOP}p1" >/dev/null 2>&1 || true
 mount "${LOOP}p1" "$WORK/s"
-rm -f "$WORK/s/encrypted.block" "$WORK/s/encrypted.key"
+rm -f "$WORK/s/encrypted.block" "$WORK/s/encrypted.key" "$WORK/s/encrypted.needs-finalization"
 sync
 """
     subprocess.run(["sudo", "bash", "-s", raw_disk], input=script.encode("utf-8"), check=True)
 
 
 def test_dm_verity_tamper(
-    base_img: str, ovmf_code: str, ovmf_vars: str, workdir: str, out_dir: str
+    base_img: str, ovmf_code: str, ovmf_vars: str, workdir: str, out_dir: str, use_swtpm: bool = False
 ) -> tuple[bool, str]:
     """Flip 1 bit inside ROOT-A on a throwaway copy and verify dm-verity rejects boot."""
     tamper_img = f"{workdir}/verity_tamper.raw"
@@ -635,16 +888,24 @@ with open(p, "r+b") as fh:
     fh.seek(off)
     fh.write(bytes([b[0] ^ 0x01]))
 PYEOF
+chown "${3}:${4}" "$DST"
+chmod 0644 "$DST"
 sync
 """
     subprocess.run(
-        ["sudo", "bash", "-s", base_img, tamper_img],
+        ["sudo", "bash", "-s", base_img, tamper_img, str(os.getuid()), str(os.getgid())],
         input=tamper_script.encode("utf-8"),
         check=True,
     )
-    proc = launch_qemu(ovmf_code, tamper_vars, tamper_img, "raw", tamper_qmp, tamper_ser)
+    tpm_proc = None
+    tpm_sock = ""
+    tpm_tamper_dir = f"/tmp/tios-swtpm-tamper-{os.getpid()}"
+    if use_swtpm:
+        tpm_sock = f"{tpm_tamper_dir}/swtpm_tamper.sock"
+        tpm_proc = start_swtpm(tpm_tamper_dir, tpm_sock)
+    proc = launch_qemu(ovmf_code, tamper_vars, tamper_img, "raw", tamper_qmp, tamper_ser, tpm_sock=tpm_sock)
     try:
-        sock = connect_qmp(tamper_qmp)
+        sock = connect_qmp(tamper_qmp, proc=proc)
         t0 = time.time()
         saw_verity_err = False
         ser_txt = ""
@@ -663,6 +924,9 @@ sync
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        stop_swtpm(tpm_proc)
+        if os.path.isdir(tpm_tamper_dir):
+            shutil.rmtree(tpm_tamper_dir, ignore_errors=True)
         if os.path.exists(tamper_img):
             os.remove(tamper_img)
 
@@ -679,6 +943,17 @@ def collect_serial_checks(serial_text: str) -> dict[str, int]:
     return {tok: serial_text.count(tok) for tok in tokens}
 
 
+def collect_unknown_cmdline_lines(*sources: list[str] | str) -> list[str]:
+    seen: list[str] = []
+    for src in sources:
+        lines = src.splitlines() if isinstance(src, str) else src
+        for raw in lines:
+            line = raw.strip()
+            if "Unknown kernel command line parameters" in line and line not in seen:
+                seen.append(line)
+    return seen
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify TitaniumOS image in KVM QEMU.")
     ap.add_argument("--cros-root", default="/opt/titaniumos-build/chromiumos")
@@ -687,6 +962,13 @@ def main() -> int:
     ap.add_argument("--out-dir", default="/tmp/titaniumos-kvm-verify")
     ap.add_argument("--work-dir", default="")
     ap.add_argument("--daemons-file", default="")
+    ap.add_argument(
+        "--profile",
+        choices=("base", "appliance", "dev-autologin"),
+        default="dev-autologin",
+        help="TitaniumOS board profile under verification (default: dev-autologin)",
+    )
+    ap.add_argument("--swtpm", action="store_true", help="Attach swtpm TPM2 emulator socket to QEMU")
     ap.add_argument("--boot1-only", action="store_true")
     ap.add_argument("--skip-corners", action="store_true")
     ap.add_argument("--test-verity-tamper", action="store_true")
@@ -718,12 +1000,26 @@ def main() -> int:
     qmp3 = f"{workdir}/qmp3.sock"
     ser3 = f"{out_dir}/serial-boot3.log"
 
+    tpm_dir = f"/tmp/tios-swtpm-{os.getpid()}"
+    tpm_sock12 = f"{tpm_dir}/swtpm12.sock"
+    tpm_sock3 = f"{tpm_dir}/swtpm3.sock"
+    use_swtpm = bool(args.swtpm or args.profile in ("base", "appliance"))
+
     t_start = time.time()
     try:
         # ---- Boot 1 (+ Boot 2 unless --boot1-only) ----
         subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", base_img, disk12], check=True)
         shutil.copy2(ovmf_vars, vars12)
-        proc = launch_qemu(ovmf_code, vars12, disk12, "qcow2", qmp12, ser12)
+        tpm_proc12 = start_swtpm(tpm_dir, tpm_sock12) if use_swtpm else None
+        proc = launch_qemu(
+            ovmf_code,
+            vars12,
+            disk12,
+            "qcow2",
+            qmp12,
+            ser12,
+            tpm_sock=tpm_sock12 if use_swtpm else "",
+        )
         t2 = 0
         b2_diff = None
         try:
@@ -733,39 +1029,80 @@ def main() -> int:
             b1_diff, _, _ = move_and_verify_cursor(sock, workdir, out_dir, "boot1_cursor_pos1", "boot1_cursor_pos2")
 
             if not args.boot1_only:
-                with open(ser12, "a", encoding="utf-8") as fh:
-                    fh.write("\n=== TITANIUMOS_MARKER_BEFORE_BOOT2_RESET ===\n")
-                qmp(sock, "system_reset")
-                time.sleep(2)
-                t2 = wait_for_desktop(sock, workdir, out_dir, "boot2", min_wait=22, max_wait=110)
-                b2_diff, _, _ = move_and_verify_cursor(sock, workdir, out_dir, "boot2_cursor_pos1", "boot2_cursor_pos2")
-                if not args.skip_corners:
-                    corner_diff, corner_sz = verify_pointer_reach(
-                        sock, workdir, out_dir, "boot2_corner_tl", "boot2_corner_br"
+                if use_swtpm:
+                    # Simulate hardware TPM #RESET across reboot: tear down Boot 1 QEMU + swtpm
+                    # so volatile TPMA_NV_READLOCKED (STCLEAR) clears while persistent tpm2-00.permall
+                    # NVRAM 0x800005 and disk12/vars12 remain intact.
+                    shutdown_qemu(proc, sock)
+                    stop_swtpm(tpm_proc12)
+                    tpm_proc12 = None
+                    if os.path.exists(qmp12):
+                        os.remove(qmp12)
+                    ser2 = f"{workdir}/serial-boot2.log"
+                    tpm_proc12 = start_swtpm(tpm_dir, tpm_sock12)
+                    proc = launch_qemu(
+                        ovmf_code,
+                        vars12,
+                        disk12,
+                        "qcow2",
+                        qmp12,
+                        ser2,
+                        tpm_sock=tpm_sock12,
                     )
+                    sock = connect_qmp(qmp12, proc=proc)
+                    t2 = wait_for_desktop(sock, workdir, out_dir, "boot2", min_wait=22, max_wait=110)
+                    b2_diff, _, _ = move_and_verify_cursor(sock, workdir, out_dir, "boot2_cursor_pos1", "boot2_cursor_pos2")
+                    if not args.skip_corners:
+                        corner_diff, corner_sz = verify_pointer_reach(
+                            sock, workdir, out_dir, "boot2_corner_tl", "boot2_corner_br"
+                        )
+                    else:
+                        corner_diff, corner_sz = (0, 0, 1280, 800), (1280, 800)
+                    shutdown_qemu(proc, sock)
+                    if os.path.exists(ser2):
+                        with open(ser12, "a", encoding="utf-8") as fh:
+                            fh.write("\n=== TITANIUMOS_MARKER_BEFORE_BOOT2_RESET ===\n")
+                            fh.write(pathlib.Path(ser2).read_text(errors="replace"))
                 else:
-                    corner_diff, corner_sz = (0, 0, 1280, 800), (1280, 800)
-            shutdown_qemu(proc, sock)
+                    with open(ser12, "a", encoding="utf-8") as fh:
+                        fh.write("\n=== TITANIUMOS_MARKER_BEFORE_BOOT2_RESET ===\n")
+                    qmp(sock, "system_reset")
+                    time.sleep(2)
+                    t2 = wait_for_desktop(sock, workdir, out_dir, "boot2", min_wait=22, max_wait=110)
+                    b2_diff, _, _ = move_and_verify_cursor(sock, workdir, out_dir, "boot2_cursor_pos1", "boot2_cursor_pos2")
+                    if not args.skip_corners:
+                        corner_diff, corner_sz = verify_pointer_reach(
+                            sock, workdir, out_dir, "boot2_corner_tl", "boot2_corner_br"
+                        )
+                    else:
+                        corner_diff, corner_sz = (0, 0, 1280, 800), (1280, 800)
+                    shutdown_qemu(proc, sock)
+            else:
+                shutdown_qemu(proc, sock)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            stop_swtpm(tpm_proc12)
 
         subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", disk12, post2_raw], check=True)
         os.remove(disk12)
 
         if args.boot1_only:
-            audit1 = inspect_encstateful(post2_raw, "Boot 1 Diagnostic")
+            audit1 = inspect_encstateful(post2_raw, "Boot 1 Diagnostic", tpm_dir=tpm_dir)
             for fp in glob.glob(f"{out_dir}/boot1_t*.png"):
                 os.remove(fp)
             serial1_txt = pathlib.Path(ser12).read_text(errors="replace")
             sec_boot1 = collect_serial_checks(serial1_txt)
+            unk1 = collect_unknown_cmdline_lines(serial1_txt, audit1["unknown_cmdline_lines"], audit1["hardening_lines"])
             audit_lines = [
                 f"Image: {base_img}",
-                f"Mode: boot1-only",
+                f"Profile: {args.profile} (swtpm={use_swtpm})",
+                "Mode: boot1-only",
                 f"Total elapsed: {int(time.time() - t_start)}s (Boot1 settled={t1}s)",
                 f"Cursor diff: boot1={b1_diff}",
                 f"Serial security checks (boot1): {json.dumps(sec_boot1)}",
+                f"Unknown kernel command line parameters: {unk1 or ['NONE']}",
                 "",
                 "===== BOOT 1 DIAGNOSTIC AUDIT =====",
                 audit1["raw_report"],
@@ -776,17 +1113,29 @@ def main() -> int:
             print("HARDENING_AUDIT:\n" + "\n".join(audit1["hardening_lines"]), flush=True)
             print("AVC_DENIALS:\n" + "\n".join(audit1["avcs"]), flush=True)
             print("SECCOMP_SIGSYS:\n" + "\n".join(audit1["sigsys"]), flush=True)
+            print(f"unknown_kernel_cmdline_count={len(unk1)}", flush=True)
+            for ln in unk1:
+                print(f"UNKNOWN_CMDLINE: {ln}", flush=True)
             print("DAEMON_ERRORS (last 40):\n" + "\n".join(audit1["daemon_error_lines"][-40:]), flush=True)
             return 0 if b1_diff else 1
 
-        audit2 = inspect_encstateful(post2_raw, "Boot 2 Persistent")
+        audit2 = inspect_encstateful(post2_raw, "Boot 2 Persistent", tpm_dir=tpm_dir)
 
         # ---- Boot 3: Orphan-Vault Recovery (in-place on post2_raw -> orphan_base) ----
         make_orphan_inplace(post2_raw)
         os.replace(post2_raw, orphan_base)
         subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", orphan_base, disk3], check=True)
         shutil.copy2(ovmf_vars, vars3)
-        proc3 = launch_qemu(ovmf_code, vars3, disk3, "qcow2", qmp3, ser3)
+        tpm_proc3 = start_swtpm(tpm_dir, tpm_sock3) if use_swtpm else None
+        proc3 = launch_qemu(
+            ovmf_code,
+            vars3,
+            disk3,
+            "qcow2",
+            qmp3,
+            ser3,
+            tpm_sock=tpm_sock3 if use_swtpm else "",
+        )
         try:
             sock3 = connect_qmp(qmp3)
             t3 = wait_for_desktop(sock3, workdir, out_dir, "boot3", min_wait=28, max_wait=110)
@@ -796,10 +1145,11 @@ def main() -> int:
             if proc3.poll() is None:
                 proc3.kill()
                 proc3.wait()
+            stop_swtpm(tpm_proc3)
 
         subprocess.run(["qemu-img", "commit", disk3], check=True)
         os.remove(disk3)
-        audit3 = inspect_encstateful(orphan_base, "Boot 3 Orphan Recovery")
+        audit3 = inspect_encstateful(orphan_base, "Boot 3 Orphan Recovery", tpm_dir=tpm_dir)
 
         # Remove intermediate timeline frames to keep archive compact, keeping key cursor & recovery PNGs
         for pat in ("boot1_t*.png", "boot2_t*.png", "boot3_t*.png"):
@@ -814,12 +1164,21 @@ def main() -> int:
             tok: {"boot1_2": sec12[tok], "boot3": sec3[tok]}
             for tok in sec12
         }
+        unknown_cmdline = collect_unknown_cmdline_lines(
+            serial12_txt,
+            serial3_txt,
+            audit2["unknown_cmdline_lines"],
+            audit3["unknown_cmdline_lines"],
+            audit2["hardening_lines"],
+        )
 
         audit_lines = [
             f"Image: {base_img}",
+            f"Profile: {args.profile} (swtpm={use_swtpm})",
             f"Total elapsed: {int(time.time() - t_start)}s (Boot1 settled={t1}s, Boot2={t2}s, Boot3={t3}s)",
             f"Cursor diffs: boot1={b1_diff}, boot2={b2_diff}, boot3={b3_diff}",
             f"Serial security checks: {json.dumps(sec_checks)}",
+            f"Unknown kernel command line parameters: {unknown_cmdline or ['NONE']}",
             "",
             "===== BOOT 2 ENCSTATEFUL AUDIT =====",
             audit2["raw_report"],
@@ -857,40 +1216,65 @@ def main() -> int:
             elif "hardened_malloc=ACTIVE" not in matches[-1]:
                 failures.append(f"Daemon {svc} did not load hardened_malloc: {matches[-1]}")
 
-        if "Not a first mount" not in "\n".join(audit2["cryptohome_lines"]):
-            failures.append("Boot 2 missing 'Not a first mount' persistent vault confirmation")
-        if "Mounted persistent cryptohome vault" not in "\n".join(audit3["cryptohome_lines"]):
-            failures.append("Boot 3 missing clean vault mount after orphan recovery")
+        if args.profile == "dev-autologin":
+            if "Not a first mount" not in "\n".join(audit2["cryptohome_lines"]):
+                failures.append("Boot 2 missing 'Not a first mount' persistent vault confirmation")
+            if "Mounted persistent cryptohome vault" not in "\n".join(audit3["cryptohome_lines"]):
+                failures.append("Boot 3 missing clean vault mount after orphan recovery")
 
-        required_hardening = (
+        required_hardening = [
             "nft_table_titaniumos_fw=ACTIVE",
+            "nft_policy_drop=ACTIVE",
             "service=chronyd status=RUNNING",
             "service=usbguard status=RUNNING",
+            "usbguard_rules=PRESENT",
             "service=cros-disks status=RUNNING",
             "service=cras status=RUNNING",
-            "service=vm_concierge status=RUNNING",
             "service=tlsdated status=NOT_RUNNING",
+            "tlsdated_binary=ABSENT",
             "chrome_flag_ech=PRESENT",
             "sysctl_kptr_restrict=2",
             "sysctl_ptrace_scope=2",
             "sysctl_perf_event_paranoid=3",
             "vkms_loaded=NO",
-        )
+        ]
+        if args.profile == "dev-autologin":
+            required_hardening.append("service=vm_concierge status=RUNNING")
+        else:
+            # vm_concierge starts on start-user-session; pre-login base/appliance boots have no active user session.
+            required_hardening.append("service=vm_concierge status=NOT_RUNNING")
+
         for token in required_hardening:
             if token not in h_text:
                 failures.append(f"Boot 2 hardening audit missing '{token}'")
 
+        if "chrony_nts_conf=MATCH" not in h_text and "chrony_nts_conf=ACTIVE" not in h_text:
+            failures.append("Boot 2 hardening audit missing chrony_nts_conf=MATCH|ACTIVE")
+
+        if use_swtpm:
+            if "tpm_version_major=2" not in h_text:
+                failures.append("Boot 2 hardening audit missing tpm_version_major=2 with --swtpm")
+            tpm_serial_ok = bool(re.search(r"tpm(?:_tis|0|2)|TPM\s*2\.0", serial12_txt, re.I))
+            print(f"swtpm_tpm2_init={'VERIFIED' if tpm_serial_ok else 'MISSING'}")
+            if not tpm_serial_ok:
+                failures.append("Serial log missing TPM2 initialization trace under --swtpm")
+
         chrome_flag_ech = "PRESENT" if "chrome_flag_ech=PRESENT" in h_text else "MISSING"
         print(f"chrome_flag_ech={chrome_flag_ech}")
+        print(f"unknown_kernel_cmdline_count={len(unknown_cmdline)}")
+        for ln in unknown_cmdline:
+            print(f"UNKNOWN_CMDLINE: {ln}")
 
         crash_re = re.compile(
-            r"(cros-disks|cras|vm_concierge|vhost_user_starter|update-engine|usbguard|chronyd)"
+            r"(cros-disks|cras|vm_concierge|vhost_user_starter|update-engine|usbguard|chronyd|u2fd|traced_probes|traced|heartd)"
             r".*(respawning too fast|terminated with status [1-9]|post-start process.*terminated|segfault|FATAL|ABRT)",
             re.IGNORECASE,
         )
-        for ln in audit2["daemon_error_lines"]:
-            if crash_re.search(ln):
-                failures.append(f"Boot 2 daemon crash-loop detected: {ln}")
+        for aud in (audit2, audit3):
+            seen_err_lines = set(aud["daemon_error_lines"] + aud["respawn_error_lines"])
+            for ln in sorted(seen_err_lines):
+                if crash_re.search(ln):
+                    failures.append(f"{aud['label']} daemon crash-loop detected: {ln}")
 
         disk_boot = inspect_disk_boot(base_img, args.keys_dir)
         for k, v in sorted(disk_boot.items()):
@@ -921,9 +1305,32 @@ def main() -> int:
             failures.append(f"Expected pak_en_gb_chrome_rem=0, got {disk_boot.get('pak_en_gb_chrome_rem')}")
         if disk_boot.get("pak_resources_svgs") != "VERIFIED":
             failures.append(f"Expected pak_resources_svgs=VERIFIED, got {disk_boot.get('pak_resources_svgs')}")
+        if disk_boot.get("rootfs_update_engine_conf") != "VERIFIED":
+            failures.append(f"Expected rootfs_update_engine_conf=VERIFIED, got {disk_boot.get('rootfs_update_engine_conf')}")
+        if disk_boot.get("rootfs_offutt_pubkeys") != "YES":
+            failures.append(f"Expected rootfs_offutt_pubkeys=YES, got {disk_boot.get('rootfs_offutt_pubkeys')}")
+        if disk_boot.get("rootfs_chrony_nts") not in ("VERIFIED", "ACTIVE"):
+            failures.append(f"Expected rootfs_chrony_nts=VERIFIED|ACTIVE, got {disk_boot.get('rootfs_chrony_nts')}")
+        if disk_boot.get("rootfs_tlsdated_absent") != "YES":
+            failures.append(f"Expected rootfs_tlsdated_absent=YES, got {disk_boot.get('rootfs_tlsdated_absent')}")
+        if disk_boot.get("kernel_modules_unsigned") != "0":
+            failures.append(
+                f"Expected zero unsigned *.ko modules, got {disk_boot.get('kernel_modules_unsigned')} "
+                f"({disk_boot.get('kernel_modules_unsigned_list', '')})"
+            )
+        if args.profile == "appliance" and disk_boot.get("rootfs_vm_host_tools_count") != "0":
+            failures.append(
+                f"Appliance profile must exclude crosvm/vm_host_tools, found {disk_boot.get('rootfs_vm_host_tools_found')}"
+            )
+        elif args.profile != "appliance" and int(disk_boot.get("rootfs_vm_host_tools_count", "0")) == 0:
+            failures.append(
+                f"Profile '{args.profile}' must include crosvm/vm_host_tools artifacts in ROOT-A, found 0"
+            )
 
         if args.test_verity_tamper:
-            verity_ok, verity_tail = test_dm_verity_tamper(base_img, ovmf_code, ovmf_vars, workdir, out_dir)
+            verity_ok, verity_tail = test_dm_verity_tamper(
+                base_img, ovmf_code, ovmf_vars, workdir, out_dir, use_swtpm=use_swtpm
+            )
             print(f"verity_tamper_rejected={'YES' if verity_ok else 'NO'}")
             if not verity_ok:
                 failures.append(f"Adversarial dm-verity tamper was NOT rejected in serial log: {verity_tail}")
@@ -939,8 +1346,11 @@ def main() -> int:
         print("KVM_ALL_GATES_PASS")
         return 0
     finally:
-        if not args.keep_work and os.path.isdir(workdir):
-            shutil.rmtree(workdir, ignore_errors=True)
+        if not args.keep_work:
+            if os.path.isdir(workdir):
+                shutil.rmtree(workdir, ignore_errors=True)
+            if os.path.isdir(tpm_dir):
+                shutil.rmtree(tpm_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

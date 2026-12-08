@@ -1,21 +1,25 @@
 /*
  * Userspace ASan/UBSan + libFuzzer harness mirroring Offutt URL pinning,
- * PEM/raw ML-DSA-87 public key loader, and hybrid PQC payload validation from:
+ * fail-closed ShouldRequireOffuttPqc(), PEM/raw ML-DSA-87 public key loader,
+ * FIPS 204 ML-DSA-87 size/signature checks, OmahaParserXml attribute parsing,
+ * and multi-package hybrid PQC payload validation from:
  *   patches/chromiumos/0002-update-engine-offutt-pinning.patch
  */
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
-#if defined(__has_include) && __has_include(<openssl/evp.h>) && __has_include(<openssl/bio.h>) && __has_include(<openssl/pem.h>)
+#if defined(__has_include) && __has_include(<openssl/evp.h>) && __has_include(<openssl/bio.h>) && __has_include(<openssl/pem.h>) && __has_include(<openssl/opensslv.h>)
 #define HAVE_OPENSSL_HEADERS 1
 #include <openssl/bio.h>
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/opensslv.h>
 #include <openssl/pem.h>
 #else
 #define HAVE_OPENSSL_HEADERS 0
@@ -25,9 +29,65 @@ namespace {
 
 constexpr char kOffuttPayloadSigDomain[] = "offutt-payload-v1:";
 constexpr char kOffuttPayloadPqcSigDomain[] = "offutt-payload-pqc-v1:";
+#if HAVE_OPENSSL_HEADERS && defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x30500000L)
+constexpr char kOffuttPayloadMldsaContext[] = "offutt-payload-pqc-v1";
+#endif
+constexpr size_t kMlDsa87PublicKeyBytes = 2592;
+constexpr size_t kMlDsa87SignatureBytes = 4627;
 
 bool IsAllowedOffuttUpdateUrl(const std::string &update_url) {
     return update_url.rfind("https://offutt.ca/", 0) == 0;
+}
+
+std::string TrimAscii(const std::string &s) {
+    size_t start = 0;
+    while (start < s.size() &&
+           (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        start++;
+    }
+    size_t end = s.size();
+    while (end > start &&
+           (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        end--;
+    }
+    return s.substr(start, end - start);
+}
+
+bool ShouldRequireOffuttPqcSimulated(bool conf_present, const std::string &conf_text) {
+    // Mirrors ShouldRequireOffuttPqc() in 0002-update-engine-offutt-pinning.patch:
+    // Fail closed unless update_engine.conf exists and explicitly sets
+    // REQUIRE_PQC_HYBRID_SIG=false.
+    bool require_pqc = true;
+    if (!conf_present) {
+        return require_pqc;
+    }
+    size_t pos = 0;
+    while (pos <= conf_text.size()) {
+        size_t nl = conf_text.find('\n', pos);
+        std::string line = (nl == std::string::npos)
+                               ? conf_text.substr(pos)
+                               : conf_text.substr(pos, nl - pos);
+        std::string trimmed = TrimAscii(line);
+        if (!trimmed.empty() && trimmed[0] != '#') {
+            size_t eq = trimmed.find('=');
+            if (eq != std::string::npos) {
+                std::string key = TrimAscii(trimmed.substr(0, eq));
+                std::string val = TrimAscii(trimmed.substr(eq + 1));
+                if (key == "REQUIRE_PQC_HYBRID_SIG") {
+                    if (val == "false") {
+                        require_pqc = false;
+                    } else if (val == "true") {
+                        require_pqc = true;
+                    }
+                }
+            }
+        }
+        if (nl == std::string::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    return require_pqc;
 }
 
 bool ParseStrictUint64(const std::string &s, uint64_t *out) {
@@ -91,6 +151,24 @@ bool Base64DecodeStrict(const std::string &input, std::string *out) {
     return true;
 }
 
+std::string Base64Encode(const std::string &raw) {
+    static const char kEnc[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((raw.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < raw.size(); i += 3) {
+        uint32_t b0 = static_cast<unsigned char>(raw[i]);
+        uint32_t b1 = (i + 1 < raw.size()) ? static_cast<unsigned char>(raw[i + 1]) : 0;
+        uint32_t b2 = (i + 2 < raw.size()) ? static_cast<unsigned char>(raw[i + 2]) : 0;
+        uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kEnc[(triple >> 18) & 0x3f]);
+        out.push_back(kEnc[(triple >> 12) & 0x3f]);
+        out.push_back((i + 1 < raw.size()) ? kEnc[(triple >> 6) & 0x3f] : '=');
+        out.push_back((i + 2 < raw.size()) ? kEnc[triple & 0x3f] : '=');
+    }
+    return out;
+}
+
 bool ExtractCustomMlDsa87RawKey(const std::string &pem, std::string *raw_out) {
     constexpr char kBeginHdr[] = "-----BEGIN OFFUTT ML-DSA-87 PUBLIC KEY-----";
     constexpr char kEndHdr[] = "-----END OFFUTT ML-DSA-87 PUBLIC KEY-----";
@@ -108,6 +186,13 @@ bool ExtractCustomMlDsa87RawKey(const std::string &pem, std::string *raw_out) {
             clean.push_back(c);
     }
     return Base64DecodeStrict(clean, raw_out);
+}
+
+bool ExtractValidatedMlDsa87RawKey(const std::string &pem, std::string *raw_out) {
+    if (!ExtractCustomMlDsa87RawKey(pem, raw_out)) {
+        return false;
+    }
+    return raw_out->size() == kMlDsa87PublicKeyBytes;
 }
 
 #if HAVE_OPENSSL_HEADERS
@@ -130,61 +215,266 @@ bool VerifyEd25519WithSpkiPem(const std::string &ed_pem,
                reinterpret_cast<const uint8_t *>(sig_bytes.data()), sig_bytes.size(),
                reinterpret_cast<const uint8_t *>(msg.data()), msg.size()) == 1;
 }
+
+#if defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x30500000L)
+using EvpPkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+using EvpSignaturePtr = std::unique_ptr<EVP_SIGNATURE, decltype(&EVP_SIGNATURE_free)>;
+
+bool VerifyMlDsa87WithPem(const std::string &ml_pem,
+                          const std::string &sig_bytes,
+                          const std::string &msg) {
+    if (sig_bytes.size() != kMlDsa87SignatureBytes) {
+        return false;
+    }
+    EvpPkeyPtr ml_pkey(nullptr, &EVP_PKEY_free);
+    BioPtr bio(BIO_new_mem_buf(ml_pem.data(), static_cast<int>(ml_pem.size())), &BIO_free);
+    if (bio) {
+        ml_pkey.reset(PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr));
+    }
+    if (!ml_pkey) {
+        std::string raw;
+        if (!ExtractValidatedMlDsa87RawKey(ml_pem, &raw)) {
+            return false;
+        }
+        ml_pkey.reset(EVP_PKEY_new_raw_public_key_ex(
+            nullptr, "ML-DSA-87", nullptr,
+            reinterpret_cast<const uint8_t *>(raw.data()), raw.size()));
+    }
+    if (!ml_pkey) {
+        return false;
+    }
+    EvpPkeyCtxPtr ml_ctx(
+        EVP_PKEY_CTX_new_from_pkey(nullptr, ml_pkey.get(), nullptr),
+        &EVP_PKEY_CTX_free);
+    EvpSignaturePtr ml_alg(EVP_SIGNATURE_fetch(nullptr, "ML-DSA-87", nullptr),
+                           &EVP_SIGNATURE_free);
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string(
+            OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
+            const_cast<char *>(kOffuttPayloadMldsaContext),
+            std::strlen(kOffuttPayloadMldsaContext)),
+        OSSL_PARAM_construct_end()};
+    if (!ml_ctx || !ml_alg ||
+        EVP_PKEY_verify_message_init(ml_ctx.get(), ml_alg.get(), params) != 1) {
+        return false;
+    }
+    return EVP_PKEY_verify(
+        ml_ctx.get(),
+        reinterpret_cast<const uint8_t *>(sig_bytes.data()), sig_bytes.size(),
+        reinterpret_cast<const uint8_t *>(msg.data()), msg.size()) == 1;
+}
 #endif
+#endif
+
+struct MockPackage {
+    std::string hash;
+    std::string size;
+};
 
 struct MockOmahaAttrs {
     std::string update_url;
-    std::string pkg_hash;
-    std::string pkg_size;
+    std::vector<MockPackage> packages;
     std::string action_sha256;
     std::string offutt_sha512;
     std::string sig_ed25519;
     std::string sig_mldsa87;
     std::string ed_pem;
     std::string ml_pem;
+    bool conf_present = false;
+    std::string conf_text;
 };
 
+bool IsXmlSpace(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+bool IsXmlNameChar(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ':' || c == '.';
+}
+
+// Exercises OmahaParserXml element and attribute boundary parsing without
+// external XML dependencies, handling malformed/truncated attributes safely.
+void ParseOmahaXmlFragment(const std::string &xml, MockOmahaAttrs *out) {
+    size_t i = 0;
+    const size_t n = xml.size();
+    while (i < n) {
+        size_t lt = xml.find('<', i);
+        if (lt == std::string::npos) {
+            break;
+        }
+        size_t p = lt + 1;
+        if (p >= n) {
+            break;
+        }
+        if (xml[p] == '/' || xml[p] == '?' || xml[p] == '!') {
+            size_t gt = xml.find('>', p);
+            if (gt == std::string::npos) {
+                break;
+            }
+            i = gt + 1;
+            continue;
+        }
+        size_t name_start = p;
+        while (p < n && IsXmlNameChar(xml[p])) {
+            p++;
+        }
+        std::string tag = xml.substr(name_start, p - name_start);
+        std::map<std::string, std::string> attrs;
+
+        while (p < n) {
+            while (p < n && IsXmlSpace(xml[p])) {
+                p++;
+            }
+            if (p >= n || xml[p] == '>') {
+                break;
+            }
+            if (xml[p] == '/') {
+                p++;
+                while (p < n && IsXmlSpace(xml[p])) {
+                    p++;
+                }
+                break;
+            }
+            size_t kstart = p;
+            while (p < n && IsXmlNameChar(xml[p])) {
+                p++;
+            }
+            if (p == kstart) {
+                p++;
+                continue;
+            }
+            std::string key = xml.substr(kstart, p - kstart);
+            while (p < n && IsXmlSpace(xml[p])) {
+                p++;
+            }
+            std::string val;
+            if (p < n && xml[p] == '=') {
+                p++;
+                while (p < n && IsXmlSpace(xml[p])) {
+                    p++;
+                }
+                if (p < n && (xml[p] == '"' || xml[p] == '\'')) {
+                    char quote = xml[p++];
+                    size_t vstart = p;
+                    while (p < n && xml[p] != quote) {
+                        p++;
+                    }
+                    val = xml.substr(vstart, p - vstart);
+                    if (p < n && xml[p] == quote) {
+                        p++;
+                    }
+                } else {
+                    size_t vstart = p;
+                    while (p < n && !IsXmlSpace(xml[p]) && xml[p] != '>' && xml[p] != '/') {
+                        p++;
+                    }
+                    val = xml.substr(vstart, p - vstart);
+                }
+            }
+            attrs[key] = std::move(val);
+        }
+
+        if (tag == "package") {
+            MockPackage pkg;
+            auto h_it = attrs.find("hash");
+            auto s_it = attrs.find("size");
+            if (h_it != attrs.end()) pkg.hash = h_it->second;
+            if (s_it != attrs.end()) pkg.size = s_it->second;
+            out->packages.push_back(std::move(pkg));
+        } else if (tag == "action") {
+            auto ev = attrs.find("event");
+            if (ev == attrs.end() || ev->second == "postinstall") {
+                if (auto it = attrs.find("sha256"); it != attrs.end())
+                    out->action_sha256 = it->second;
+                if (auto it = attrs.find("OffuttSha512"); it != attrs.end())
+                    out->offutt_sha512 = it->second;
+                if (auto it = attrs.find("OffuttSignatureEd25519"); it != attrs.end())
+                    out->sig_ed25519 = it->second;
+                if (auto it = attrs.find("OffuttSignatureMlDsa87"); it != attrs.end())
+                    out->sig_mldsa87 = it->second;
+            }
+        }
+
+        if (p < n && xml[p] == '>') {
+            i = p + 1;
+        } else {
+            size_t gt = xml.find('>', p);
+            if (gt == std::string::npos) {
+                break;
+            }
+            i = gt + 1;
+        }
+    }
+}
+
 bool VerifyOffuttAttrsSimulated(const MockOmahaAttrs &a) {
+    if (!ShouldRequireOffuttPqcSimulated(a.conf_present, a.conf_text)) {
+        return true;
+    }
     if (!IsAllowedOffuttUpdateUrl(a.update_url))
         return false;
-    if (!a.action_sha256.empty() && a.action_sha256 != a.pkg_hash)
+    if (a.packages.empty())
         return false;
-    if (a.pkg_hash.empty() || a.pkg_size.empty() || a.offutt_sha512.empty() ||
-        a.sig_ed25519.empty() || a.sig_mldsa87.empty())
-        return false;
-
-    uint64_t payload_size = 0;
-    if (!ParseStrictUint64(a.pkg_size, &payload_size))
+    if (a.offutt_sha512.empty() || a.sig_ed25519.empty() || a.sig_mldsa87.empty())
         return false;
 
-    std::string sha256_bytes, sha512_bytes, ed_sig, ml_sig, ml_raw;
-    if (!Base64DecodeStrict(a.pkg_hash, &sha256_bytes) || sha256_bytes.size() != 32 ||
-        !Base64DecodeStrict(a.offutt_sha512, &sha512_bytes) || sha512_bytes.size() != 64 ||
+    std::string sha512_bytes, ed_sig, ml_sig, ml_raw;
+    if (!Base64DecodeStrict(a.offutt_sha512, &sha512_bytes) || sha512_bytes.size() != 64 ||
         !Base64DecodeStrict(a.sig_ed25519, &ed_sig) || ed_sig.size() != 64 ||
-        !Base64DecodeStrict(a.sig_mldsa87, &ml_sig) || ml_sig.empty())
+        !Base64DecodeStrict(a.sig_mldsa87, &ml_sig) || ml_sig.size() != kMlDsa87SignatureBytes)
         return false;
 
-    uint8_t le_size[8];
-    for (int i = 0; i < 8; i++)
-        le_size[i] = static_cast<uint8_t>((payload_size >> (8 * i)) & 0xffU);
+    bool has_valid_custom_ml_key = ExtractValidatedMlDsa87RawKey(a.ml_pem, &ml_raw);
+    (void)has_valid_custom_ml_key;
 
-    std::string msg_ed;
-    msg_ed.append(kOffuttPayloadSigDomain);
-    msg_ed.append(sha256_bytes);
-    msg_ed.append(reinterpret_cast<const char *>(le_size), sizeof(le_size));
+    for (const auto &pkg : a.packages) {
+        if (pkg.hash.empty() || pkg.size.empty())
+            return false;
+        if (!a.action_sha256.empty() && a.action_sha256 != pkg.hash)
+            return false;
 
-    std::string msg_pqc;
-    msg_pqc.append(kOffuttPayloadPqcSigDomain);
-    msg_pqc.append(sha256_bytes);
-    msg_pqc.append(sha512_bytes);
-    msg_pqc.append(reinterpret_cast<const char *>(le_size), sizeof(le_size));
+        uint64_t payload_size = 0;
+        if (!ParseStrictUint64(pkg.size, &payload_size))
+            return false;
 
-    (void)ExtractCustomMlDsa87RawKey(a.ml_pem, &ml_raw);
+        std::string sha256_bytes;
+        if (!Base64DecodeStrict(pkg.hash, &sha256_bytes) || sha256_bytes.size() != 32)
+            return false;
+
+        uint8_t le_size[8];
+        for (int i = 0; i < 8; i++)
+            le_size[i] = static_cast<uint8_t>((payload_size >> (8 * i)) & 0xffU);
+
+        std::string msg_ed;
+        msg_ed.append(kOffuttPayloadSigDomain);
+        msg_ed.append(sha256_bytes);
+        msg_ed.append(reinterpret_cast<const char *>(le_size), sizeof(le_size));
+
+        std::string msg_pqc;
+        msg_pqc.append(kOffuttPayloadPqcSigDomain);
+        msg_pqc.append(sha256_bytes);
+        msg_pqc.append(sha512_bytes);
+        msg_pqc.append(reinterpret_cast<const char *>(le_size), sizeof(le_size));
 
 #if HAVE_OPENSSL_HEADERS
-    if (!VerifyEd25519WithSpkiPem(a.ed_pem, ed_sig, msg_ed))
-        return false;
+        if (!VerifyEd25519WithSpkiPem(a.ed_pem, ed_sig, msg_ed))
+            return false;
+#if defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x30500000L)
+        if (!VerifyMlDsa87WithPem(a.ml_pem, ml_sig, msg_pqc))
+            return false;
+#else
+        (void)msg_pqc;
+        if (!has_valid_custom_ml_key)
+            return false;
 #endif
+#else
+        (void)msg_ed;
+        (void)msg_pqc;
+        if (!has_valid_custom_ml_key)
+            return false;
+#endif
+    }
     return true;
 }
 
@@ -196,10 +486,61 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     assert(!IsAllowedOffuttUpdateUrl("http://offutt.ca/service/update2"));
     assert(!IsAllowedOffuttUpdateUrl("https://offutt.ca"));
 
+    // Fail-closed ShouldRequireOffuttPqc() contract
+    assert(ShouldRequireOffuttPqcSimulated(false, ""));
+    assert(ShouldRequireOffuttPqcSimulated(true, ""));
+    assert(ShouldRequireOffuttPqcSimulated(true, "# REQUIRE_PQC_HYBRID_SIG=false\n"));
+    assert(ShouldRequireOffuttPqcSimulated(true, "REQUIRE_PQC_HYBRID_SIG=maybe\n"));
+    assert(ShouldRequireOffuttPqcSimulated(true, "REQUIRE_PQC_HYBRID_SIG=true\n"));
+    assert(!ShouldRequireOffuttPqcSimulated(true, "REQUIRE_PQC_HYBRID_SIG=false\n"));
+
     std::string raw;
-    assert(!ExtractCustomMlDsa87RawKey("-----END OFFUTT ML-DSA-87 PUBLIC KEY----------BEGIN OFFUTT ML-DSA-87 PUBLIC KEY-----", &raw));
-    assert(ExtractCustomMlDsa87RawKey("-----BEGIN OFFUTT ML-DSA-87 PUBLIC KEY-----\nAAAA\n-----END OFFUTT ML-DSA-87 PUBLIC KEY-----", &raw));
+    assert(!ExtractCustomMlDsa87RawKey(
+        "-----END OFFUTT ML-DSA-87 PUBLIC KEY----------BEGIN OFFUTT ML-DSA-87 PUBLIC KEY-----",
+        &raw));
+    assert(ExtractCustomMlDsa87RawKey(
+        "-----BEGIN OFFUTT ML-DSA-87 PUBLIC KEY-----\nAAAA\n-----END OFFUTT ML-DSA-87 PUBLIC KEY-----",
+        &raw));
     assert(raw.size() == 3);
+
+    std::string valid_ml_pem =
+        "-----BEGIN OFFUTT ML-DSA-87 PUBLIC KEY-----\n" +
+        Base64Encode(std::string(kMlDsa87PublicKeyBytes, '\x11')) +
+        "\n-----END OFFUTT ML-DSA-87 PUBLIC KEY-----\n";
+    std::string short_ml_pem =
+        "-----BEGIN OFFUTT ML-DSA-87 PUBLIC KEY-----\n" +
+        Base64Encode(std::string(kMlDsa87PublicKeyBytes - 1, '\x11')) +
+        "\n-----END OFFUTT ML-DSA-87 PUBLIC KEY-----\n";
+    std::string long_ml_pem =
+        "-----BEGIN OFFUTT ML-DSA-87 PUBLIC KEY-----\n" +
+        Base64Encode(std::string(kMlDsa87PublicKeyBytes + 1, '\x11')) +
+        "\n-----END OFFUTT ML-DSA-87 PUBLIC KEY-----\n";
+    assert(ExtractValidatedMlDsa87RawKey(valid_ml_pem, &raw) &&
+           raw.size() == kMlDsa87PublicKeyBytes);
+    assert(!ExtractValidatedMlDsa87RawKey(short_ml_pem, &raw));
+    assert(!ExtractValidatedMlDsa87RawKey(long_ml_pem, &raw));
+
+    // Omaha XML attribute boundary parsing (including multi-package & malformed quotes)
+    MockOmahaAttrs xml_attrs;
+    ParseOmahaXmlFragment(
+        "<response><app><manifest version=\"2026.12.08.0\"><packages>"
+        "<package hash=\"h1\" size=\"1024\"/>"
+        "<package hash='h2' size='2048'/>"
+        "</packages><actions><action event=\"postinstall\" sha256=\"h1\" "
+        "OffuttSha512=\"s512\" OffuttSignatureEd25519=\"sed\" "
+        "OffuttSignatureMlDsa87=\"sml\"/></actions></manifest></app></response>",
+        &xml_attrs);
+    assert(xml_attrs.packages.size() == 2);
+    assert(xml_attrs.packages[0].hash == "h1" && xml_attrs.packages[0].size == "1024");
+    assert(xml_attrs.packages[1].hash == "h2" && xml_attrs.packages[1].size == "2048");
+    assert(xml_attrs.action_sha256 == "h1");
+    assert(xml_attrs.offutt_sha512 == "s512");
+    assert(xml_attrs.sig_ed25519 == "sed");
+    assert(xml_attrs.sig_mldsa87 == "sml");
+
+    MockOmahaAttrs broken_xml;
+    ParseOmahaXmlFragment("<package hash=\"unterminated/><action event=postinstall sha256=", &broken_xml);
+    assert(broken_xml.packages.size() == 1);
 
 #if HAVE_OPENSSL_HEADERS
     /* Generate a live ephemeral Ed25519 keypair, sign domain-separated message, verify valid + tampered */
@@ -214,6 +555,7 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     std::string pub_pem(bptr->data, bptr->length);
 
     std::string sha256_32(32, '\x42');
+    std::string sha512_64(64, '\x55');
     uint8_t le_size[8] = {1, 0, 0, 0, 0, 0, 0, 0};
     std::string msg = std::string(kOffuttPayloadSigDomain) + sha256_32 +
                       std::string(reinterpret_cast<const char *>(le_size), 8);
@@ -227,13 +569,79 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     assert(VerifyEd25519WithSpkiPem(pub_pem, sig, msg));
     sig[0] ^= 0x01;
     assert(!VerifyEd25519WithSpkiPem(pub_pem, sig, msg));
+    sig[0] ^= 0x01;
+
+    std::string ml_sig_b64 = Base64Encode(std::string(kMlDsa87SignatureBytes, '\x22'));
+    std::string ml_pem_in_use = valid_ml_pem;
+#if defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x30500000L)
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> ml_kp(
+        EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-87"), &EVP_PKEY_free);
+    assert(ml_kp != nullptr);
+    std::unique_ptr<BIO, decltype(&BIO_free)> ml_bio(BIO_new(BIO_s_mem()), &BIO_free);
+    assert(PEM_write_bio_PUBKEY(ml_bio.get(), ml_kp.get()) == 1);
+    BUF_MEM *ml_bptr = nullptr;
+    BIO_get_mem_ptr(ml_bio.get(), &ml_bptr);
+    ml_pem_in_use.assign(ml_bptr->data, ml_bptr->length);
+
+    std::string msg_pqc = std::string(kOffuttPayloadPqcSigDomain) + sha256_32 + sha512_64 +
+                          std::string(reinterpret_cast<const char *>(le_size), 8);
+    EvpPkeyCtxPtr sctx(EVP_PKEY_CTX_new_from_pkey(nullptr, ml_kp.get(), nullptr), &EVP_PKEY_CTX_free);
+    EvpSignaturePtr salg(EVP_SIGNATURE_fetch(nullptr, "ML-DSA-87", nullptr), &EVP_SIGNATURE_free);
+    OSSL_PARAM sparams[] = {
+        OSSL_PARAM_construct_octet_string(
+            OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
+            const_cast<char *>(kOffuttPayloadMldsaContext),
+            std::strlen(kOffuttPayloadMldsaContext)),
+        OSSL_PARAM_construct_end()};
+    assert(sctx && salg);
+    assert(EVP_PKEY_sign_message_init(sctx.get(), salg.get(), sparams) == 1);
+    size_t ml_sig_len = kMlDsa87SignatureBytes;
+    std::string ml_sig_raw(kMlDsa87SignatureBytes, '\0');
+    assert(EVP_PKEY_sign(sctx.get(),
+                         reinterpret_cast<uint8_t *>(&ml_sig_raw[0]), &ml_sig_len,
+                         reinterpret_cast<const uint8_t *>(msg_pqc.data()), msg_pqc.size()) == 1);
+    assert(ml_sig_len == kMlDsa87SignatureBytes);
+    ml_sig_b64 = Base64Encode(ml_sig_raw);
+    assert(VerifyMlDsa87WithPem(ml_pem_in_use, ml_sig_raw, msg_pqc));
+    ml_sig_raw[0] ^= 0x01;
+    assert(!VerifyMlDsa87WithPem(ml_pem_in_use, ml_sig_raw, msg_pqc));
+#endif
+
+    // Multi-package fail-closed verification checks
+    MockOmahaAttrs base_attrs;
+    base_attrs.update_url = "https://offutt.ca/service/update2";
+    base_attrs.packages = {{Base64Encode(sha256_32), "1"}};
+    base_attrs.action_sha256 = Base64Encode(sha256_32);
+    base_attrs.offutt_sha512 = Base64Encode(sha512_64);
+    base_attrs.sig_ed25519 = Base64Encode(sig);
+    base_attrs.sig_mldsa87 = ml_sig_b64;
+    base_attrs.ed_pem = pub_pem;
+    base_attrs.ml_pem = ml_pem_in_use;
+    assert(VerifyOffuttAttrsSimulated(base_attrs));
+
+    // Reject wrong ML-DSA-87 signature length
+    MockOmahaAttrs bad_sig_len = base_attrs;
+    bad_sig_len.sig_mldsa87 = Base64Encode(std::string(kMlDsa87SignatureBytes - 1, '\x22'));
+    assert(!VerifyOffuttAttrsSimulated(bad_sig_len));
+
+    // Reject empty packages
+    MockOmahaAttrs empty_pkgs = base_attrs;
+    empty_pkgs.packages.clear();
+    assert(!VerifyOffuttAttrsSimulated(empty_pkgs));
+
+    // Reject unverified secondary package (empty or tampered hash)
+    MockOmahaAttrs unverified_second = base_attrs;
+    unverified_second.packages.push_back({"", "1"});
+    assert(!VerifyOffuttAttrsSimulated(unverified_second));
+    unverified_second.packages[1].hash = Base64Encode(std::string(32, '\x99'));
+    assert(!VerifyOffuttAttrsSimulated(unverified_second));
 #endif
     return 0;
 }
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     /* Split input on '\0' into fields to exercise all parsers cleanly */
-    std::vector<std::string> fields(9);
+    std::vector<std::string> fields(12);
     size_t idx = 0;
     for (size_t i = 0; i < size && idx < fields.size(); i++) {
         if (data[i] == 0) {
@@ -243,10 +651,36 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         }
     }
 
-    MockOmahaAttrs attrs{
-        fields[0], fields[1], fields[2], fields[3], fields[4],
-        fields[5], fields[6], fields[7], fields[8],
-    };
+    std::string raw_all(reinterpret_cast<const char *>(data), size);
+    std::string raw_key_out;
+    (void)ExtractValidatedMlDsa87RawKey(raw_all, &raw_key_out);
+    (void)ShouldRequireOffuttPqcSimulated(true, raw_all);
+
+    MockOmahaAttrs attrs;
+    if (!fields[0].empty() && fields[0][0] == '<') {
+        ParseOmahaXmlFragment(fields[0], &attrs);
+        attrs.update_url = fields[1];
+        attrs.ed_pem = fields[2];
+        attrs.ml_pem = fields[3];
+        attrs.conf_present = !fields[4].empty();
+        attrs.conf_text = fields[4];
+    } else {
+        attrs.update_url = fields[0];
+        if (!fields[1].empty() || !fields[2].empty()) {
+            attrs.packages.push_back({fields[1], fields[2]});
+        }
+        attrs.action_sha256 = fields[3];
+        attrs.offutt_sha512 = fields[4];
+        attrs.sig_ed25519 = fields[5];
+        attrs.sig_mldsa87 = fields[6];
+        attrs.ed_pem = fields[7];
+        attrs.ml_pem = fields[8];
+        if (!fields[9].empty() || !fields[10].empty()) {
+            attrs.packages.push_back({fields[9], fields[10]});
+        }
+        attrs.conf_present = !fields[11].empty();
+        attrs.conf_text = fields[11];
+    }
     (void)VerifyOffuttAttrsSimulated(attrs);
     return 0;
 }

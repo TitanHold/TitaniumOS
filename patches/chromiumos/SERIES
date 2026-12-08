@@ -11,3 +11,4 @@ src/third_party/mesa-reven 0007-mesa-reven-dmabuf-mmap.patch
 src/platform2 0008-titaniumos-autologin-session.patch
 src/platform2 0009-cros-disks-optional-smbfs-helper.patch
 src/platform2 0010-vm-tools-concierge-hardening.patch
+src/platform/vboot_reference 0011-vboot-tpm2-uefi-nvread-authread.patch

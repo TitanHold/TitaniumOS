@@ -6,15 +6,41 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: Policy, Unit, Static & Fuzz Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Validate PowerShell syntax and BOM-free UTF-8
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ps1Files = Get-ChildItem -Path . -Recurse -Filter '*.ps1' -File
+          if (-not $ps1Files) {
+            throw 'Expected at least one .ps1 file to validate'
+          }
+          foreach ($f in $ps1Files) {
+            $bytes = [IO.File]::ReadAllBytes($f.FullName)
+            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+              throw "UTF-8 BOM detected in $($f.FullName)"
+            }
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              $msg = ($errors | ForEach-Object { "$($_.Extent.StartLineNumber):$($_.Extent.StartColumnNumber) $($_.Message)" }) -join "`n"
+              throw "PowerShell parse error(s) in $($f.FullName):`n$msg"
+            }
+            Write-Host "OK: $($f.FullName) (ParseErrors=0, BOM-free UTF-8)"
+          }
       - name: Install CI verification & fuzz dependencies
         run: |
           sudo apt-get update

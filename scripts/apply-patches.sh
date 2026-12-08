@@ -12,6 +12,7 @@ DRY_RUN="${DRY_RUN:-false}"
 REQUIRE_CHROMIUM_SRC="${REQUIRE_CHROMIUM_SRC:-false}"
 REQUIRE_MINIGBM_SRC="${REQUIRE_MINIGBM_SRC:-false}"
 REQUIRE_MESA_REVEN_SRC="${REQUIRE_MESA_REVEN_SRC:-false}"
+REQUIRE_VBOOT_SRC="${REQUIRE_VBOOT_SRC:-false}"
 
 if [[ -z "${CROS_ROOT}" || "${CROS_ROOT}" == "-h" || "${CROS_ROOT}" == "--help" ]]; then
   cat <<'EOF'
@@ -55,6 +56,11 @@ while IFS= read -r line || [[ -n "${line}" ]]; do
     if [[ "${target_rel}" == "src/third_party/mesa-reven" && "${REQUIRE_MESA_REVEN_SRC}" != "true" ]]; then
       echo "Notice: optional mesa-reven source tree absent at ${target_dir}; skipping ${patch_name}."
       echo "        (Pass REQUIRE_MESA_REVEN_SRC=true to treat missing mesa-reven source as fatal.)"
+      continue
+    fi
+    if [[ "${target_rel}" == "src/platform/vboot_reference" && "${REQUIRE_VBOOT_SRC}" != "true" ]]; then
+      echo "Notice: optional vboot_reference source tree absent at ${target_dir}; skipping ${patch_name}."
+      echo "        (Pass REQUIRE_VBOOT_SRC=true to treat missing vboot_reference source as fatal.)"
       continue
     fi
     echo "Error: target checkout directory missing: ${target_dir}" >&2

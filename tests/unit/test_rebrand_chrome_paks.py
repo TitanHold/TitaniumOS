@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import importlib.util
 import io
+import os
 import re
 import shutil
 import struct
@@ -15,6 +17,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REBRAND_PATH = (
@@ -223,6 +226,205 @@ class RebrandTextRulesTests(unittest.TestCase):
             res_pak.write_bytes(MOD.build_datapack_v5(MOD.UTF8_ENCODING, bad_items, []))
             with self.assertRaises(ValueError):
                 MOD.rebrand_resources_pak(res_pak, assets_dir)
+
+
+class RebrandCoverageAndCliTests(unittest.TestCase):
+    def test_strict_mode_requires_pil_and_zstd(self) -> None:
+        if os.environ.get("TITANIUMOS_TEST_STRICT") == "1":
+            self.assertTrue(HAS_PIL, "Pillow (PIL) must be installed under TITANIUMOS_TEST_STRICT=1")
+            self.assertIsNotNone(shutil.which("zstd"), "zstd must be installed under TITANIUMOS_TEST_STRICT=1")
+
+        # Verify rebrand_chrome_paks.py itself fails closed if PIL is missing
+        with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+            spec = importlib.util.spec_from_file_location("rebrand_chrome_paks_no_pil", str(REBRAND_PATH))
+            mod = importlib.util.module_from_spec(spec)
+            assert spec.loader is not None
+            with self.assertRaises(ImportError):
+                spec.loader.exec_module(mod)
+
+    def test_png_resource_maps_contract(self) -> None:
+        expected_percent_rids = {11280, 37236, 11278, 47220}
+        self.assertEqual(set(MOD.CHROME_100_PNG_MAP.keys()), expected_percent_rids)
+        self.assertEqual(set(MOD.CHROME_200_PNG_MAP.keys()), expected_percent_rids)
+        self.assertEqual(
+            set(MOD.RESOURCES_PNG_MAP.keys()),
+            {11185, 11186, 11189, 11150, 11151, 11190, 11152},
+        )
+        for map_obj in (MOD.CHROME_100_PNG_MAP, MOD.CHROME_200_PNG_MAP, MOD.RESOURCES_PNG_MAP):
+            for rid, (fname, size) in map_obj.items():
+                self.assertIsInstance(rid, int)
+                self.assertTrue(fname.endswith(".png"))
+                self.assertEqual(len(size), 2)
+                self.assertGreater(size[0], 0)
+                self.assertGreater(size[1], 0)
+        self.assertEqual(MOD.CHROME_100_PNG_MAP[47220], ("avatar_384.png", (384, 384)))
+        self.assertEqual(MOD.CHROME_200_PNG_MAP[47220], ("avatar_384.png", (384, 384)))
+
+    def test_rebrand_en_gb_pak(self) -> None:
+        zstd_blob = b"\x28\xb5\x2f\xfd\x01\x02Google Chrome"
+        items = [
+            (10, b"About Google Chrome OS"),
+            (11, b"Powered by Chromium and Google LLC"),
+            (12, zstd_blob),
+        ]
+        pak = MOD.build_datapack_v5(MOD.UTF8_ENCODING, items, [])
+        with tempfile.TemporaryDirectory() as td:
+            gb_pak = Path(td) / "en-GB.pak"
+            gb_pak.write_bytes(gzip.compress(pak, mtime=0))
+
+            changed = MOD.rebrand_en_us_pak(gb_pak)
+            self.assertEqual(changed, 2)
+
+            _, out_items, _ = MOD.parse_datapack_v5(gzip.decompress(gb_pak.read_bytes()))
+            out_map = dict(out_items)
+            self.assertEqual(out_map[10], b"About TitaniumOS")
+            self.assertEqual(out_map[11], b"Powered by Titanium Browser and Google LLC")
+            self.assertEqual(out_map[12], zstd_blob)
+            self.assertEqual(MOD.rebrand_en_us_pak(gb_pak), 0)
+
+    def _stage_synthetic_assets(self, assets_dir: Path) -> None:
+        from PIL import Image
+
+        logos_dir = assets_dir / "logos"
+        logos_dir.mkdir(parents=True, exist_ok=True)
+        for map_obj in (MOD.CHROME_100_PNG_MAP, MOD.CHROME_200_PNG_MAP, MOD.RESOURCES_PNG_MAP):
+            for fname, size in map_obj.values():
+                buf = io.BytesIO()
+                Image.new("RGBA", size, (25, 65, 110, 255)).save(buf, format="PNG")
+                (logos_dir / fname).write_bytes(buf.getvalue())
+        for sname, _marker in MOD.RESOURCES_SVG_MAP.values():
+            svg_bytes = (
+                f'<svg id="{sname[:-4]}" xmlns="http://www.w3.org/2000/svg" '
+                f'width="32" height="32"><rect width="32" height="32" fill="#1f4e79"/></svg>'
+            ).encode("utf-8")
+            (logos_dir / sname).write_bytes(svg_bytes)
+
+    def _build_percent_pak(self, png_map: dict[int, tuple[str, tuple[int, int]]], extra: bool = True) -> bytes:
+        from PIL import Image
+
+        items: list[tuple[int, bytes]] = []
+        for rid, (_fname, size) in png_map.items():
+            buf = io.BytesIO()
+            Image.new("RGBA", size, (1, 2, 3, 255)).save(buf, format="PNG")
+            items.append((rid, buf.getvalue()))
+        if extra:
+            buf = io.BytesIO()
+            Image.new("RGBA", (8, 8), (9, 9, 9, 255)).save(buf, format="PNG")
+            items.append((65000, buf.getvalue()))
+        return MOD.build_datapack_v5(MOD.UTF8_ENCODING, items, [])
+
+    @unittest.skipUnless(HAS_PIL, "requires Pillow")
+    def test_rebrand_percent_pak_100_and_200_and_errors(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            assets_dir = root / "assets"
+            self._stage_synthetic_assets(assets_dir)
+
+            for pak_name, png_map in (
+                ("chrome_100_percent.pak", MOD.CHROME_100_PNG_MAP),
+                ("chrome_200_percent.pak", MOD.CHROME_200_PNG_MAP),
+            ):
+                pak_path = root / pak_name
+                pak_path.write_bytes(self._build_percent_pak(png_map))
+                replaced = MOD.rebrand_percent_pak(pak_path, png_map, assets_dir)
+                self.assertEqual(replaced, len(png_map))
+                _, out_items, _ = MOD.parse_datapack_v5(pak_path.read_bytes())
+                out_map = dict(out_items)
+                self.assertIn(65000, out_map)
+                for rid, (fname, expected_size) in png_map.items():
+                    self.assertEqual(out_map[rid], (assets_dir / "logos" / fname).read_bytes())
+                    self.assertEqual(Image.open(io.BytesIO(out_map[rid])).size, expected_size)
+
+            # Error path: missing resource id
+            missing_pak = root / "missing.pak"
+            missing_pak.write_bytes(MOD.build_datapack_v5(MOD.UTF8_ENCODING, [(1, b"x")], []))
+            with self.assertRaises(KeyError):
+                MOD.rebrand_percent_pak(missing_pak, MOD.CHROME_100_PNG_MAP, assets_dir)
+
+            # Error path: non-PNG payload
+            bad_magic_items = [(rid, b"NOTPNG00") for rid in MOD.CHROME_100_PNG_MAP]
+            bad_magic_pak = root / "bad_magic.pak"
+            bad_magic_pak.write_bytes(MOD.build_datapack_v5(MOD.UTF8_ENCODING, bad_magic_items, []))
+            with self.assertRaises(ValueError):
+                MOD.rebrand_percent_pak(bad_magic_pak, MOD.CHROME_100_PNG_MAP, assets_dir)
+
+            # Error path: source PNG size mismatch
+            wrong_size_buf = io.BytesIO()
+            Image.new("RGBA", (4, 4), (0, 0, 0, 255)).save(wrong_size_buf, format="PNG")
+            wrong_items = [(rid, wrong_size_buf.getvalue()) for rid in MOD.CHROME_100_PNG_MAP]
+            wrong_pak = root / "wrong_size.pak"
+            wrong_pak.write_bytes(MOD.build_datapack_v5(MOD.UTF8_ENCODING, wrong_items, []))
+            with self.assertRaises(ValueError):
+                MOD.rebrand_percent_pak(wrong_pak, MOD.CHROME_100_PNG_MAP, assets_dir)
+
+            # Error path: replacement asset PNG size mismatch
+            bad_assets = root / "bad_assets"
+            self._stage_synthetic_assets(bad_assets)
+            (bad_assets / "logos" / "icon_16.png").write_bytes(wrong_size_buf.getvalue())
+            valid_100 = root / "valid_100.pak"
+            valid_100.write_bytes(self._build_percent_pak(MOD.CHROME_100_PNG_MAP))
+            with self.assertRaises(ValueError):
+                MOD.rebrand_percent_pak(valid_100, MOD.CHROME_100_PNG_MAP, bad_assets)
+
+    @unittest.skipUnless(HAS_PIL and shutil.which("zstd"), "requires Pillow and zstd CLI")
+    def test_main_cli_end_to_end(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            chrome_dir = root / "chrome"
+            locales_dir = chrome_dir / "locales"
+            locales_dir.mkdir(parents=True)
+            assets_dir = root / "assets"
+            self._stage_synthetic_assets(assets_dir)
+
+            en_us_pak = MOD.build_datapack_v5(MOD.UTF8_ENCODING, [(1, b"Google Chrome")], [])
+            en_gb_pak = MOD.build_datapack_v5(MOD.UTF8_ENCODING, [(1, b"Google Chrome OS")], [])
+            (locales_dir / "en-US.pak").write_bytes(gzip.compress(en_us_pak, mtime=0))
+            (locales_dir / "en-GB.pak").write_bytes(gzip.compress(en_gb_pak, mtime=0))
+            (chrome_dir / "chrome_100_percent.pak").write_bytes(self._build_percent_pak(MOD.CHROME_100_PNG_MAP))
+            (chrome_dir / "chrome_200_percent.pak").write_bytes(self._build_percent_pak(MOD.CHROME_200_PNG_MAP))
+
+            res_items: list[tuple[int, bytes]] = []
+            for rid, (_fname, size) in MOD.RESOURCES_PNG_MAP.items():
+                buf = io.BytesIO()
+                Image.new("RGBA", size, (5, 5, 5, 255)).save(buf, format="PNG")
+                res_items.append((rid, buf.getvalue()))
+            for rid in MOD.RESOURCES_SVG_MAP:
+                orig_svg = b'<svg xmlns="http://www.w3.org/2000/svg"><g id="card_chrome_product"/></svg>'
+                res_items.append((rid, MOD.zstd_compress_chrome_frame(orig_svg)))
+            iconset_orig = (
+                b'<iron-iconset-svg name="multidevice-setup-icons-32"><svg><defs>'
+                b'<g id="google-g"><path d="M0 0h10v10z"/></g></defs></svg></iron-iconset-svg>'
+            )
+            res_items.append((MOD.MULTIDEVICE_GOOGLE_G_RID, MOD.zstd_compress_chrome_frame(iconset_orig)))
+            (chrome_dir / "resources.pak").write_bytes(MOD.build_datapack_v5(MOD.UTF8_ENCODING, res_items, []))
+
+            stdout_buf = io.StringIO()
+            with mock.patch.object(
+                sys,
+                "argv",
+                ["rebrand_chrome_paks.py", "--chrome-dir", str(chrome_dir), "--assets-dir", str(assets_dir)],
+            ), contextlib.redirect_stdout(stdout_buf):
+                rc = MOD.main()
+            self.assertEqual(rc, 0)
+            out = stdout_buf.getvalue()
+            self.assertIn("en-US=1 strings", out)
+            self.assertIn("en-GB=1 strings", out)
+            self.assertIn(f"100%={len(MOD.CHROME_100_PNG_MAP)} PNGs", out)
+            self.assertIn(f"200%={len(MOD.CHROME_200_PNG_MAP)} PNGs", out)
+
+            # Remove en-GB.pak and test actual subprocess CLI invocation
+            (locales_dir / "en-GB.pak").unlink()
+            proc = subprocess.run(
+                [sys.executable, str(REBRAND_PATH), "--chrome-dir", str(chrome_dir), "--assets-dir", str(assets_dir)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("en-US=0 strings, en-GB=0 strings", proc.stdout)
 
 
 if __name__ == "__main__":

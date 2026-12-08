@@ -18,7 +18,6 @@
   "DnsOverHttpsTemplates": "https://dns.quad9.net/dns-query",
   "HttpsOnlyMode": "force_enabled",
   "SitePerProcess": true,
-  "IsolateOrigins": "",
   "DefaultJavaScriptJitSetting": 2,
   "BlockThirdPartyCookies": true,
   "PrivacySandboxPromptEnabled": false,

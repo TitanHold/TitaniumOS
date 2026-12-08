@@ -18,11 +18,19 @@ param(
     [string]$DriveRoot = "G:\My Drive\TitaniumOS",
     [string]$BuildLog = "",
     [string]$VerifyDir = "",
-    [switch]$WithDebug = $true,
+    [ValidateSet("base", "appliance", "dev-autologin")]
+    [string]$Profile = "dev-autologin",
+    [ValidateSet("", "base", "appliance", "dev-autologin")]
+    [string]$VerifyProfile = "",
+    [switch]$NoDebug,
     [switch]$Hyperv = $true,
-    [int]$Jobs = 16,
+    [int]$Jobs = 8,
     [switch]$LogsOnly,
-    [switch]$DevAutologin = $true
+    [switch]$TestVerityTamper,
+    [switch]$Swtpm,
+    [switch]$Extract,
+    [int]$KeepVersions = 0,
+    [switch]$AutoShutdown
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,25 +44,41 @@ $vmOutDir = Join-Path (Split-Path -Parent $repoRoot) "vm"
 
 function Invoke-Gcloud {
     param([string[]]$ArgsList)
-    & gcloud.cmd @ArgsList
+    $finalArgs = @($ArgsList)
+    if ($finalArgs -notcontains "--quiet") {
+        $finalArgs += "--quiet"
+    }
+    & gcloud.cmd @finalArgs
     if ($LASTEXITCODE -ne 0) {
         throw "gcloud.cmd failed with exit code $LASTEXITCODE"
     }
 }
 
 function Ensure-VmRunning {
-    $st = (& gcloud.cmd compute instances describe $VmName --project=$Project --zone=$Zone --format="value(status)").Trim()
+    $descOut = (& gcloud.cmd compute instances describe $VmName --project=$Project --zone=$Zone --format="value(status)" --quiet 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        $descMsg = ($descOut | Out-String).Trim()
+        throw "gcloud.cmd describe failed for $VmName ($Project / $Zone) with exit code ${LASTEXITCODE}: $descMsg"
+    }
+    $st = ($descOut | Out-String).Trim()
     if ($st -ne "RUNNING") {
         Write-Host "Starting $VmName ($Project / $Zone)..."
-        Invoke-Gcloud @("compute", "instances", "start", $VmName, "--project=$Project", "--zone=$Zone")
+        Invoke-Gcloud @("compute", "instances", "start", $VmName, "--project=$Project", "--zone=$Zone", "--quiet")
+        $sshReady = $false
         for ($i = 0; $i -lt 15; $i++) {
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             & gcloud.cmd compute ssh --quiet $VmName --project=$Project --zone=$Zone --tunnel-through-iap --command="true" 2>&1 | Out-Null
             $rc = $LASTEXITCODE
             $ErrorActionPreference = $prevEap
-            if ($rc -eq 0) { break }
+            if ($rc -eq 0) {
+                $sshReady = $true
+                break
+            }
             Start-Sleep -Seconds 3
+        }
+        if (-not $sshReady) {
+            throw "Timed out waiting for SSH readiness on $VmName ($Project / $Zone) after 15 attempts."
         }
     }
 }
@@ -80,65 +104,272 @@ function Invoke-VmSshScript {
     }
 }
 
-switch ($Action) {
-    "up" {
-        Invoke-Gcloud @("compute", "instances", "start", $VmName, "--project=$Project", "--zone=$Zone")
+function Expand-ZstdVhdx {
+    param(
+        [string]$SourceZst,
+        [string]$DestinationVhdx
+    )
+    $dllCandidates = @(
+        "C:\Program Files\Git\ucrt64\bin\libzstd.dll",
+        (Join-Path $env:ProgramFiles "Git\ucrt64\bin\libzstd.dll")
+    )
+    $dllPath = $dllCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if (-not $dllPath) {
+        $cmdZstd = Get-Command "libzstd.dll" -ErrorAction SilentlyContinue
+        if ($cmdZstd) { $dllPath = $cmdZstd.Source }
     }
-    "down" {
-        Invoke-Gcloud @("compute", "instances", "stop", $VmName, "--project=$Project", "--zone=$Zone")
+    if (-not $dllPath) {
+        throw "libzstd.dll not found (expected C:\Program Files\Git\ucrt64\bin\libzstd.dll) for -Extract."
     }
-    "status" {
-        Invoke-Gcloud @("compute", "instances", "describe", $VmName, "--project=$Project", "--zone=$Zone", "--format=table(name,status,machineType.basename(),zone.basename(),disks[].source.basename())")
+
+    if (-not ([System.Management.Automation.PSTypeName]"TitaniumOsZstd").Type) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class TitaniumOsZstd {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct InBuffer {
+        public IntPtr src;
+        public UIntPtr size;
+        public UIntPtr pos;
     }
-    "ssh" {
-        Invoke-Gcloud @("compute", "ssh", $VmName, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct OutBuffer {
+        public IntPtr dst;
+        public UIntPtr size;
+        public UIntPtr pos;
     }
-    "sync" {
-        Ensure-VmRunning
-        $tmpTgz = Join-Path $env:TEMP "titaniumos-sync.tgz"
-        if (Test-Path -LiteralPath $tmpTgz) { Remove-Item -LiteralPath $tmpTgz -Force }
-        & tar.exe -czf $tmpTgz --exclude=".git" -C $repoRoot .
-        if ($LASTEXITCODE -ne 0) { throw "tar.exe failed creating archive" }
-        Invoke-Gcloud @("compute", "scp", $tmpTgz, "${VmName}:/tmp/titaniumos-sync.tgz", "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
-        Invoke-VmSshScript @"
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr LoadLibrary(string lpFileName);
+
+    [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr ZSTD_createDCtx();
+
+    [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern UIntPtr ZSTD_freeDCtx(IntPtr dctx);
+
+    [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern UIntPtr ZSTD_DStreamInSize();
+
+    [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern UIntPtr ZSTD_DStreamOutSize();
+
+    [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern UIntPtr ZSTD_decompressStream(IntPtr zds, ref OutBuffer output, ref InBuffer input);
+
+    [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint ZSTD_isError(UIntPtr code);
+
+    [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr ZSTD_getErrorName(UIntPtr code);
+
+    public static void DecompressFile(string dllPath, string srcPath, string dstPath) {
+        if (LoadLibrary(dllPath) == IntPtr.Zero) {
+            throw new DllNotFoundException("Failed to load libzstd.dll from: " + dllPath);
+        }
+        int inCap = checked((int)ZSTD_DStreamInSize().ToUInt64());
+        int outCap = checked((int)ZSTD_DStreamOutSize().ToUInt64());
+        byte[] inBytes = new byte[inCap];
+        byte[] outBytes = new byte[outCap];
+        IntPtr dctx = ZSTD_createDCtx();
+        if (dctx == IntPtr.Zero) {
+            throw new InvalidOperationException("ZSTD_createDCtx failed");
+        }
+        GCHandle inHandle = GCHandle.Alloc(inBytes, GCHandleType.Pinned);
+        GCHandle outHandle = GCHandle.Alloc(outBytes, GCHandleType.Pinned);
+        try {
+            using (FileStream fsIn = File.OpenRead(srcPath))
+            using (FileStream fsOut = File.Create(dstPath)) {
+                UIntPtr lastRet = UIntPtr.Zero;
+                int bytesRead;
+                while ((bytesRead = fsIn.Read(inBytes, 0, inCap)) > 0) {
+                    InBuffer inBuf = new InBuffer {
+                        src = inHandle.AddrOfPinnedObject(),
+                        size = (UIntPtr)(ulong)bytesRead,
+                        pos = UIntPtr.Zero
+                    };
+                    while (inBuf.pos.ToUInt64() < inBuf.size.ToUInt64()) {
+                        OutBuffer outBuf = new OutBuffer {
+                            dst = outHandle.AddrOfPinnedObject(),
+                            size = (UIntPtr)(ulong)outCap,
+                            pos = UIntPtr.Zero
+                        };
+                        lastRet = ZSTD_decompressStream(dctx, ref outBuf, ref inBuf);
+                        if (ZSTD_isError(lastRet) != 0) {
+                            string err = Marshal.PtrToStringAnsi(ZSTD_getErrorName(lastRet));
+                            throw new InvalidDataException("libzstd decompression error: " + err);
+                        }
+                        int produced = checked((int)outBuf.pos.ToUInt64());
+                        if (produced > 0) {
+                            fsOut.Write(outBytes, 0, produced);
+                        }
+                    }
+                }
+                if (lastRet != UIntPtr.Zero) {
+                    throw new InvalidDataException("Truncated zstd stream in: " + srcPath);
+                }
+            }
+        } finally {
+            if (inHandle.IsAllocated) inHandle.Free();
+            if (outHandle.IsAllocated) outHandle.Free();
+            ZSTD_freeDCtx(dctx);
+        }
+    }
+}
+"@
+    }
+
+    $tmpVhdx = "$DestinationVhdx.tmp"
+    if (Test-Path -LiteralPath $tmpVhdx) { Remove-Item -LiteralPath $tmpVhdx -Force }
+    try {
+        [TitaniumOsZstd]::DecompressFile($dllPath, $SourceZst, $tmpVhdx)
+        $hdr = New-Object byte[] 8
+        $fs = [IO.File]::OpenRead($tmpVhdx)
+        try {
+            $readCount = $fs.Read($hdr, 0, 8)
+        } finally {
+            $fs.Dispose()
+        }
+        $magic = [Text.Encoding]::ASCII.GetString($hdr, 0, $readCount)
+        if ($readCount -ne 8 -or $magic -ne "vhdxfile") {
+            throw "Extracted VHDX header verification failed for '$tmpVhdx' (got '$magic', expected 'vhdxfile')."
+        }
+        if (Test-Path -LiteralPath $DestinationVhdx) { Remove-Item -LiteralPath $DestinationVhdx -Force }
+        Move-Item -LiteralPath $tmpVhdx -Destination $DestinationVhdx -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmpVhdx) { Remove-Item -LiteralPath $tmpVhdx -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Prune-OldVhdxVersions {
+    param(
+        [string]$Dir,
+        [int]$Keep,
+        [string]$ProtectedVersion
+    )
+    if ($Keep -le 0 -or -not (Test-Path -LiteralPath $Dir)) { return }
+    $items = Get-ChildItem -LiteralPath $Dir -File | Where-Object {
+        $_.Name -match '^titaniumos-(.+)-amd64-titanium\.vhdx(?:\.zst)?$'
+    }
+    $byVer = @{}
+    foreach ($it in $items) {
+        if ($it.Name -match '^titaniumos-(.+)-amd64-titanium\.vhdx(?:\.zst)?$') {
+            $v = $Matches[1]
+            if (-not $byVer.ContainsKey($v)) {
+                $byVer[$v] = [PSCustomObject]@{
+                    Version = $v
+                    Latest  = $it.LastWriteTimeUtc
+                    Files   = New-Object System.Collections.Generic.List[object]
+                }
+            }
+            $byVer[$v].Files.Add($it)
+            if ($it.LastWriteTimeUtc -gt $byVer[$v].Latest) {
+                $byVer[$v].Latest = $it.LastWriteTimeUtc
+            }
+        }
+    }
+    $ordered = $byVer.Values | Sort-Object -Property @{
+        Expression = { if ($_.Version -eq $ProtectedVersion) { 1 } else { 0 } }
+    }, @{
+        Expression = { $_.Latest }
+    } -Descending
+    $toRemove = $ordered | Select-Object -Skip $Keep
+    foreach ($entry in $toRemove) {
+        if ($entry.Version -eq $ProtectedVersion) { continue }
+        foreach ($f in $entry.Files) {
+            Remove-Item -LiteralPath $f.FullName -Force
+            Write-Host "Pruned old VHDX artifact: $($f.Name)"
+        }
+    }
+}
+
+try {
+    switch ($Action) {
+        "up" {
+            Invoke-Gcloud @("compute", "instances", "start", $VmName, "--project=$Project", "--zone=$Zone", "--quiet")
+        }
+        "down" {
+            Invoke-Gcloud @("compute", "instances", "stop", $VmName, "--project=$Project", "--zone=$Zone", "--quiet")
+        }
+        "status" {
+            Invoke-Gcloud @("compute", "instances", "describe", $VmName, "--project=$Project", "--zone=$Zone", "--quiet", "--format=table(name,status,machineType.basename(),zone.basename(),disks[].source.basename())")
+        }
+        "ssh" {
+            Invoke-Gcloud @("compute", "ssh", "--quiet", $VmName, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
+        }
+        "sync" {
+            Ensure-VmRunning
+            $localGitHead = (& git -C $repoRoot rev-parse HEAD 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $localGitHead -notmatch '^[0-9a-fA-F]{7,64}$') {
+                $localGitHead = "unknown"
+            }
+            $tmpTgz = Join-Path $env:TEMP "titaniumos-sync.tgz"
+            if (Test-Path -LiteralPath $tmpTgz) { Remove-Item -LiteralPath $tmpTgz -Force }
+            & tar.exe -czf $tmpTgz --exclude=".git" --exclude="__pycache__" --exclude="*.pyc" --exclude="tests/fuzz/crash-*" -C $repoRoot .
+            if ($LASTEXITCODE -ne 0) { throw "tar.exe failed creating archive" }
+            Invoke-Gcloud @("compute", "scp", "--quiet", $tmpTgz, "${VmName}:/tmp/titaniumos-sync.tgz", "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
+            Invoke-VmSshScript @"
 set -euo pipefail
 rm -rf /tmp/tios-unpack
 mkdir -p /tmp/tios-unpack
 tar -xzf /tmp/titaniumos-sync.tgz -C /tmp/tios-unpack
 sudo -u builder mkdir -p /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo
-sudo -u builder rsync -a --delete --exclude='.git' /tmp/tios-unpack/ /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/
+sudo -u builder rsync -a --delete --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' --exclude='tests/fuzz/crash-*' /tmp/tios-unpack/ /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/
+printf '%s\n' '$localGitHead' | sudo -u builder tee /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/.titaniumos-git-head >/dev/null
 sudo -u builder chmod +x /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/*.sh /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/*.py /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/*.sh /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/*.py
 rm -rf /tmp/tios-unpack /tmp/titaniumos-sync.tgz
 "@
-        Remove-Item -LiteralPath $tmpTgz -Force
-        Write-Host "Synced TitaniumOS working tree to $VmName."
-    }
-    "build" {
-        if ([string]::IsNullOrWhiteSpace($Version)) {
-            $Version = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd") + ".0"
+            Remove-Item -LiteralPath $tmpTgz -Force
+            Write-Host "Synced TitaniumOS working tree to $VmName (HEAD=$localGitHead)."
         }
-        Ensure-VmRunning
-        $dbgFlag = if ($WithDebug) { "--withdebug" } else { "" }
-        $hvFlag = if ($Hyperv) { "--hyperv" } else { "" }
-        $profileFlag = if ($DevAutologin) { "--dev-autologin" } else { "--profile base" }
-        $logPath = "/opt/titaniumos-build/build_${Version}.log"
-        Invoke-VmSshScript @"
+        "build" {
+            if ([string]::IsNullOrWhiteSpace($Version)) {
+                $Version = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd") + ".0"
+            }
+            Ensure-VmRunning
+            $dbgFlag = if ($NoDebug) { "" } else { "--withdebug" }
+            $hvFlag = if ($Hyperv) { "--hyperv" } else { "" }
+            $profileFlag = "--profile $Profile"
+            $logPath = "/opt/titaniumos-build/build_${Version}.log"
+            Invoke-VmSshScript @"
 sudo -u builder bash -lc 'set -euo pipefail; export PATH=/opt/titaniumos-build/depot_tools:/home/builder/.cargo/bin:`$PATH; cd /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo; bash scripts/build-image.sh --cros-root /opt/titaniumos-build/chromiumos --keys-dir /opt/titaniumos-build/keys-dev --version $Version --channel stable $profileFlag $dbgFlag $hvFlag --jobs $Jobs --offutt-ctl /opt/titaniumos-build/offutt/target/release/offutt-ctl --catalog /opt/titaniumos-build/offutt-out/catalog.json --storage-dir /opt/titaniumos-build/offutt-out/payloads 2>&1 | tee $logPath; /opt/titaniumos-build/offutt/target/release/offutt-ctl verify-catalog --catalog /opt/titaniumos-build/offutt-out/catalog.json --pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-ed25519.pub --mldsa87-pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-mldsa87.pub'
 "@
-    }
-    "verify" {
-        Ensure-VmRunning
-        $imgArg = if (-not [string]::IsNullOrWhiteSpace($Version)) { "--image /opt/titaniumos-build/chromiumos/src/build/images/amd64-titanium/latest/titaniumos-${Version}-amd64-titanium.bin" } else { "" }
-        $outArg = if (-not [string]::IsNullOrWhiteSpace($VerifyDir)) { "--out-dir $VerifyDir" } else { "--out-dir /tmp/titaniumos-kvm-verify" }
-        Invoke-VmSshScript "sudo -u builder python3 /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/verify-kvm.py --keys-dir /opt/titaniumos-build/keys-dev $imgArg $outArg"
-    }
-    "pull-vhdx" {
-        if ([string]::IsNullOrWhiteSpace($Version)) { throw "-Version is required for pull-vhdx" }
-        Ensure-VmRunning
-        if (-not (Test-Path -LiteralPath $vmOutDir)) { New-Item -ItemType Directory -Path $vmOutDir -Force | Out-Null }
-        $remoteZst = "/tmp/titaniumos-${Version}-amd64-titanium.vhdx.zst"
-        $localZst = Join-Path $vmOutDir "titaniumos-${Version}-amd64-titanium.vhdx.zst"
-        Invoke-VmSshScript @"
+        }
+        "verify" {
+            Ensure-VmRunning
+            $verifyArgs = @("--keys-dir", "/opt/titaniumos-build/keys-dev")
+            if (-not [string]::IsNullOrWhiteSpace($Version)) {
+                $verifyArgs += @("--image", "/opt/titaniumos-build/chromiumos/src/build/images/amd64-titanium/latest/titaniumos-${Version}-amd64-titanium.bin")
+            }
+            if (-not [string]::IsNullOrWhiteSpace($VerifyDir)) {
+                $verifyArgs += @("--out-dir", $VerifyDir)
+            } else {
+                $verifyArgs += @("--out-dir", "/tmp/titaniumos-kvm-verify")
+            }
+            if (-not [string]::IsNullOrWhiteSpace($VerifyProfile)) {
+                $verifyArgs += @("--profile", $VerifyProfile)
+            }
+            if ($TestVerityTamper) {
+                $verifyArgs += "--test-verity-tamper"
+            }
+            if ($Swtpm) {
+                $verifyArgs += "--swtpm"
+            }
+            $verifyArgStr = $verifyArgs -join " "
+            Invoke-VmSshScript "sudo -u builder python3 /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/verify-kvm.py $verifyArgStr"
+        }
+        "pull-vhdx" {
+            if ([string]::IsNullOrWhiteSpace($Version)) { throw "-Version is required for pull-vhdx" }
+            Ensure-VmRunning
+            if (-not (Test-Path -LiteralPath $vmOutDir)) { New-Item -ItemType Directory -Path $vmOutDir -Force | Out-Null }
+            $remoteZst = "/tmp/titaniumos-${Version}-amd64-titanium.vhdx.zst"
+            $localZst = Join-Path $vmOutDir "titaniumos-${Version}-amd64-titanium.vhdx.zst"
+            $localVhdx = Join-Path $vmOutDir "titaniumos-${Version}-amd64-titanium.vhdx"
+            Invoke-VmSshScript @"
 set -euo pipefail
 RAW=/opt/titaniumos-build/chromiumos/src/build/images/amd64-titanium/latest/titaniumos-${Version}-amd64-titanium.bin
 V=/tmp/tios-${Version}.vhdx
@@ -147,54 +378,119 @@ qemu-img check "`$V"
 zstd -T0 -3 -f -q "`$V" -o "$remoteZst"
 rm -f "`$V"
 "@
-        Invoke-Gcloud @("compute", "scp", "${VmName}:$remoteZst", $localZst, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
-        Invoke-VmSshScript "rm -f '$remoteZst'"
-        Write-Host "Downloaded compressed VHDX to $localZst"
+            Invoke-Gcloud @("compute", "scp", "--quiet", "${VmName}:$remoteZst", $localZst, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
+            Invoke-VmSshScript "rm -f '$remoteZst'"
+            Write-Host "Downloaded compressed VHDX to $localZst"
+            if ($Extract) {
+                Expand-ZstdVhdx -SourceZst $localZst -DestinationVhdx $localVhdx
+                Write-Host "Extracted and verified VHDX header ('vhdxfile') at $localVhdx"
+            }
+            if ($KeepVersions -gt 0) {
+                Prune-OldVhdxVersions -Dir $vmOutDir -Keep $KeepVersions -ProtectedVersion $Version
+            }
+        }
+        "archive" {
+            if ([string]::IsNullOrWhiteSpace($Version)) { throw "-Version is required for archive" }
+            if (-not (Test-Path -LiteralPath $DriveRoot)) { throw "Google Drive archive folder not found: $DriveRoot" }
+            Ensure-VmRunning
+            $withVhdxFlag = if ($LogsOnly) { "" } else { "--with-vhdx" }
+            $logArg = if (-not [string]::IsNullOrWhiteSpace($BuildLog)) { "--log $BuildLog" } else { "--log /opt/titaniumos-build/build_${Version}.log" }
+            $vArg = if (-not [string]::IsNullOrWhiteSpace($VerifyDir)) { "--verify-dir $VerifyDir" } else { "--verify-dir /tmp/titaniumos-kvm-verify" }
+            $remoteStage = "/tmp/titaniumos-archive-${Version}"
+            Invoke-VmSshScript "bash /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/package-build-archive.sh --version $Version $logArg $vArg $withVhdxFlag --out-dir $remoteStage"
+
+            $localStage = Join-Path $env:TEMP "tios-archive-$Version"
+            if (Test-Path -LiteralPath $localStage) { Remove-Item -LiteralPath $localStage -Recurse -Force }
+            Invoke-Gcloud @("compute", "scp", "--quiet", "--recurse", "${VmName}:$remoteStage", $localStage, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
+            Invoke-VmSshScript "rm -rf '$remoteStage'"
+            $stagePayload = if (Test-Path -LiteralPath (Join-Path $localStage "builds")) { $localStage } else { Join-Path $localStage "titaniumos-archive-$Version" }
+
+            $tag = "${Version}-gcp-hyperv"
+            foreach ($sub in @("builds", "logs", "verification")) {
+                $dst = Join-Path (Join-Path $DriveRoot $sub) $tag
+                if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
+                $srcSub = Join-Path $stagePayload $sub
+                if (Test-Path -LiteralPath $srcSub) {
+                    $subItems = @(Get-ChildItem -LiteralPath $srcSub -Force)
+                    foreach ($item in $subItems) {
+                        Copy-Item -LiteralPath $item.FullName -Destination $dst -Recurse -Force
+                    }
+                }
+            }
+
+            $stagedSums = Join-Path $stagePayload "SHA512SUMS.txt"
+            if (-not (Test-Path -LiteralPath $stagedSums)) {
+                $stagedSums = Join-Path (Join-Path $stagePayload "builds") "SHA512SUMS.txt"
+            }
+            if (Test-Path -LiteralPath $stagedSums) {
+                $alignedLines = New-Object System.Collections.Generic.List[string]
+                foreach ($line in (Get-Content -LiteralPath $stagedSums -Encoding UTF8)) {
+                    if ($line -match '^([0-9a-fA-F]+\s+\*?)(builds|logs|verification)/(.+)$') {
+                        $alignedLines.Add("$($Matches[1])$($Matches[2])/$tag/$($Matches[3])")
+                    } elseif (-not [string]::IsNullOrWhiteSpace($line)) {
+                        $alignedLines.Add($line)
+                    }
+                }
+                $dstSums = Join-Path (Join-Path (Join-Path $DriveRoot "builds") $tag) "SHA512SUMS.txt"
+                [IO.File]::WriteAllText($dstSums, (($alignedLines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
+            }
+
+            Remove-Item -LiteralPath $localStage -Recurse -Force
+
+            $indexFile = Join-Path $DriveRoot "INDEX.md"
+            if (Test-Path -LiteralPath $indexFile) {
+                $buildsTagDir = Join-Path (Join-Path $DriveRoot "builds") $tag
+                $manifestFile = Join-Path $buildsTagDir "build-manifest.json"
+                $gitSha = "unknown"
+                if (Test-Path -LiteralPath $manifestFile) {
+                    try {
+                        $mObj = Get-Content -LiteralPath $manifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                        if ($mObj.git_commit) { $gitSha = ($mObj.git_commit).Substring(0, [Math]::Min(12, $mObj.git_commit.Length)) }
+                    } catch {}
+                }
+
+                $offuttEpoch = "-"
+                $catalogFile = Join-Path $buildsTagDir "catalog.json"
+                if (Test-Path -LiteralPath $catalogFile) {
+                    try {
+                        $catObj = Get-Content -LiteralPath $catalogFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                        if ($null -ne $catObj.epoch) {
+                            $offuttEpoch = [string]$catObj.epoch
+                        } elseif ($catObj.catalog_json) {
+                            $innerCat = $catObj.catalog_json | ConvertFrom-Json
+                            if ($null -ne $innerCat.epoch) {
+                                $offuttEpoch = [string]$innerCat.epoch
+                            }
+                        }
+                    } catch {}
+                }
+
+                $verStatus = "Unverified"
+                $auditFile = Join-Path (Join-Path (Join-Path $DriveRoot "logs") $tag) "encstateful-audit.txt"
+                if (Test-Path -LiteralPath $auditFile) {
+                    $auditText = Get-Content -LiteralPath $auditFile -Raw -Encoding UTF8
+                    if ($auditText -match '(?m)^KVM_ALL_GATES_PASS\s*$') {
+                        $verStatus = "KVM verified"
+                    }
+                }
+
+                $utcDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
+                $row = "| ``$tag`` | GCP ``$VmName`` | $utcDate | ``$gitSha`` | $offuttEpoch | $verStatus | Archived via titaniumos-gcp.ps1 |"
+                $existingIdx = Get-Content -LiteralPath $indexFile -Raw -Encoding UTF8
+                $lines = @($existingIdx -split "`r?`n" | Where-Object { $_ -notmatch ("^\|\s*``" + [Regex]::Escape($tag) + "``\s*\|") })
+                $updatedIdx = (($lines -join "`n").TrimEnd() + "`n" + $row + "`n")
+                [IO.File]::WriteAllText($indexFile, $updatedIdx, (New-Object System.Text.UTF8Encoding $false))
+            }
+            Write-Host "Archived $tag into $DriveRoot"
+        }
     }
-    "archive" {
-        if ([string]::IsNullOrWhiteSpace($Version)) { throw "-Version is required for archive" }
-        if (-not (Test-Path -LiteralPath $DriveRoot)) { throw "Google Drive archive folder not found: $DriveRoot" }
-        Ensure-VmRunning
-        $withVhdxFlag = if ($LogsOnly) { "" } else { "--with-vhdx" }
-        $logArg = if (-not [string]::IsNullOrWhiteSpace($BuildLog)) { "--log $BuildLog" } else { "--log /opt/titaniumos-build/build_${Version}.log" }
-        $vArg = if (-not [string]::IsNullOrWhiteSpace($VerifyDir)) { "--verify-dir $VerifyDir" } else { "--verify-dir /tmp/titaniumos-kvm-verify" }
-        $remoteStage = "/tmp/titaniumos-archive-${Version}"
-        Invoke-VmSshScript "bash /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/package-build-archive.sh --version $Version $logArg $vArg $withVhdxFlag --out-dir $remoteStage"
-
-        $localStage = Join-Path $env:TEMP "tios-archive-$Version"
-        if (Test-Path -LiteralPath $localStage) { Remove-Item -LiteralPath $localStage -Recurse -Force }
-        Invoke-Gcloud @("compute", "scp", "--quiet", "--recurse", "${VmName}:$remoteStage", $localStage, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
-        Invoke-VmSshScript "rm -rf '$remoteStage'"
-        $stagePayload = if (Test-Path -LiteralPath (Join-Path $localStage "builds")) { $localStage } else { Join-Path $localStage "titaniumos-archive-$Version" }
-
-        $tag = "${Version}-gcp-hyperv"
-        foreach ($sub in @("builds", "logs", "verification")) {
-            $dst = Join-Path (Join-Path $DriveRoot $sub) $tag
-            if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
-            $srcSub = Join-Path $stagePayload $sub
-            if (Test-Path -LiteralPath $srcSub) {
-                Copy-Item -Path (Join-Path $srcSub "*") -Destination $dst -Force -ErrorAction SilentlyContinue
-            }
+} finally {
+    if ($AutoShutdown -and $Action -in @("sync", "build", "verify", "pull-vhdx", "archive")) {
+        Write-Host "AutoShutdown: stopping $VmName ($Project / $Zone)..."
+        try {
+            Invoke-Gcloud @("compute", "instances", "stop", $VmName, "--project=$Project", "--zone=$Zone", "--quiet")
+        } catch {
+            Write-Warning "AutoShutdown failed to stop ${VmName}: $_"
         }
-        Remove-Item -LiteralPath $localStage -Recurse -Force
-        $indexFile = Join-Path $DriveRoot "INDEX.md"
-        if (Test-Path -LiteralPath $indexFile) {
-            $shaLine = ""
-            $manifestFile = Join-Path (Join-Path (Join-Path $DriveRoot "builds") $tag) "build-manifest.json"
-            $gitSha = "unknown"
-            if (Test-Path -LiteralPath $manifestFile) {
-                try {
-                    $mObj = Get-Content -LiteralPath $manifestFile -Raw | ConvertFrom-Json
-                    if ($mObj.git_commit) { $gitSha = ($mObj.git_commit).Substring(0, [Math]::Min(12, $mObj.git_commit.Length)) }
-                } catch {}
-            }
-            $utcDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
-            $row = "| ``$tag`` | GCP ``$VmName`` | $utcDate | ``$gitSha`` | - | KVM verified | Archived via titaniumos-gcp.ps1 |"
-            $existingIdx = Get-Content -LiteralPath $indexFile -Raw -Encoding UTF8
-            $lines = @($existingIdx -split "`r?`n" | Where-Object { $_ -notmatch ("^\|\s*``" + [Regex]::Escape($tag) + "``\s*\|") })
-            $updatedIdx = (($lines -join "`n").TrimEnd() + "`n" + $row + "`n")
-            [IO.File]::WriteAllText($indexFile, $updatedIdx, (New-Object System.Text.UTF8Encoding $false))
-        }
-        Write-Host "Archived $tag into $DriveRoot"
     }
 }

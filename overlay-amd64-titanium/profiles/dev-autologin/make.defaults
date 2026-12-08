@@ -2,4 +2,4 @@
 # Dev/VM headless testing profile: enables zero-OOBE autologin and software TPM fallback
 # for KVM/Hyper-V CI verification. Do NOT use for production hardware releases.
 
-USE="${USE} titaniumos_autologin tpm_insecure_fallback"
+USE="titaniumos_autologin tpm_insecure_fallback"

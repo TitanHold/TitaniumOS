@@ -11,6 +11,9 @@ VERIFY_DIR=""
 WITH_VHDX="false"
 CROS_ROOT="/opt/titaniumos-build/chromiumos"
 OFFUTT_OUT="/opt/titaniumos-build/offutt-out"
+KEYS_DIR="${KEYS_DIR:-/opt/titaniumos-build/keys-dev}"
+OFFUTT_CTL="${OFFUTT_CTL:-}"
+OFFUTT_CTL_EXPLICIT=0
 OUT_DIR=""
 
 usage() {
@@ -24,6 +27,8 @@ Options:
   --with-vhdx          Export dynamic VHDX via qemu-img convert, verify, and zstd-compress it
   --cros-root <dir>    ChromiumOS workspace (default: /opt/titaniumos-build/chromiumos)
   --offutt-out <dir>   Offutt catalog dir (default: /opt/titaniumos-build/offutt-out)
+  --keys-dir <dir>     Keys directory for catalog verification (default: /opt/titaniumos-build/keys-dev)
+  --offutt-ctl <path>  Optional path to offutt-ctl binary
   --out-dir <dir>      Output staging directory (default: /tmp/titaniumos-archive-<ver>)
 EOF
 }
@@ -36,6 +41,8 @@ while [[ $# -gt 0 ]]; do
     --with-vhdx) WITH_VHDX="true"; shift ;;
     --cros-root) CROS_ROOT="${2:?}"; shift 2 ;;
     --offutt-out) OFFUTT_OUT="${2:?}"; shift 2 ;;
+    --keys-dir) KEYS_DIR="${2:?}"; shift 2 ;;
+    --offutt-ctl) OFFUTT_CTL="${2:?}"; OFFUTT_CTL_EXPLICIT=1; shift 2 ;;
     --out-dir) OUT_DIR="${2:?}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -61,10 +68,51 @@ fi
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}/builds" "${OUT_DIR}/logs" "${OUT_DIR}/verification"
 
-for sig in "${RAW_BIN}.sig" "${RAW_BIN}.offutt.sig.json" "${IMG_DIR}/titaniumos-${VERSION}-full.bin.sig"; do
-  [[ -f "${sig}" ]] && cp -f "${sig}" "${OUT_DIR}/builds/"
+for artifact in \
+  "${RAW_BIN}.sig" \
+  "${RAW_BIN}.offutt.sig.json" \
+  "${IMG_DIR}/titaniumos-${VERSION}-full.bin" \
+  "${IMG_DIR}/titaniumos-${VERSION}-full.bin.sig" \
+  "${IMG_DIR}/titaniumos-${VERSION}-full.bin.offutt.sig.json"; do
+  [[ -f "${artifact}" ]] && cp -f "${artifact}" "${OUT_DIR}/builds/"
 done
-[[ -f "${OFFUTT_OUT}/catalog.json" ]] && cp -f "${OFFUTT_OUT}/catalog.json" "${OUT_DIR}/builds/"
+
+OVERLAY_REPO="${CROS_ROOT}/src/overlays/overlay-amd64-titanium-repo"
+for hb in \
+  "${VERIFY_DIR:+${VERIFY_DIR}/hardware-baseline.json}" \
+  "${IMG_DIR}/hardware-baseline.json" \
+  "${OVERLAY_REPO}/scripts/hardware-baseline.json"; do
+  if [[ -n "${hb}" && -f "${hb}" ]]; then
+    cp -f "${hb}" "${OUT_DIR}/builds/hardware-baseline.json"
+    break
+  fi
+done
+
+if [[ -z "${OFFUTT_CTL}" ]]; then
+  if command -v offutt-ctl >/dev/null 2>&1; then
+    OFFUTT_CTL="offutt-ctl"
+  elif [[ -x "/opt/titaniumos-build/offutt/target/release/offutt-ctl" ]]; then
+    OFFUTT_CTL="/opt/titaniumos-build/offutt/target/release/offutt-ctl"
+  fi
+fi
+
+if [[ -f "${OFFUTT_OUT}/catalog.json" ]]; then
+  cp -f "${OFFUTT_OUT}/catalog.json" "${OUT_DIR}/builds/"
+  ed_pub="${KEYS_DIR}/offutt/offutt-ed25519.pub"
+  ml_pub="${KEYS_DIR}/offutt/offutt-mldsa87.pub"
+  if [[ -n "${OFFUTT_CTL}" ]] && (command -v "${OFFUTT_CTL}" >/dev/null 2>&1 || [[ -x "${OFFUTT_CTL}" ]]) \
+     && [[ -f "${ed_pub}" && -f "${ml_pub}" ]]; then
+    "${OFFUTT_CTL}" verify-catalog \
+      --catalog "${OUT_DIR}/builds/catalog.json" \
+      --pubkey "${ed_pub}" \
+      --mldsa87-pubkey "${ml_pub}"
+  elif [[ "${OFFUTT_CTL_EXPLICIT}" -eq 1 ]]; then
+    echo "Error: --offutt-ctl specified but offutt-ctl or Offutt pubkeys missing for catalog verification." >&2
+    exit 1
+  else
+    echo "Notice: skipping offutt-ctl verify-catalog (offutt-ctl or Offutt pubkeys missing)." >&2
+  fi
+fi
 
 if [[ -n "${BUILD_LOG}" && -f "${BUILD_LOG}" ]]; then
   zstd -T0 -3 -q -f "${BUILD_LOG}" -o "${OUT_DIR}/logs/build.log.zst"
@@ -87,7 +135,13 @@ if [[ "${WITH_VHDX}" == "true" ]]; then
   rm -f "${VHDX_TMP}"
 fi
 
-GIT_SHA="$(git -C "${CROS_ROOT}/src/overlays/overlay-amd64-titanium-repo" rev-parse HEAD 2>/dev/null || echo unknown)"
+GIT_SHA=""
+if [[ -f "${OVERLAY_REPO}/.titaniumos-git-head" ]]; then
+  GIT_SHA="$(tr -d '[:space:]' < "${OVERLAY_REPO}/.titaniumos-git-head")"
+fi
+if [[ -z "${GIT_SHA}" ]]; then
+  GIT_SHA="$(git -C "${OVERLAY_REPO}" rev-parse HEAD 2>/dev/null || echo unknown)"
+fi
 python3 - "${VERSION}" "${GIT_SHA}" "${OUT_DIR}" <<'PY'
 import json, pathlib, sys
 ver, sha, out = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
@@ -103,7 +157,7 @@ PY
 
 (
   cd "${OUT_DIR}"
-  find . -type f ! -name "SHA512SUMS.txt" | LC_ALL=C sort | sed 's|^\./||' | xargs sha512sum > "${OUT_DIR}/builds/SHA512SUMS.txt"
+  find . -type f ! -name "SHA512SUMS.txt" -print0 | LC_ALL=C sort -z | xargs -0 sha512sum | sed 's|  \./|  |' > "${OUT_DIR}/SHA512SUMS.txt"
 )
 
 echo "Packaged archive bundle at ${OUT_DIR}:"

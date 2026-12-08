@@ -1,0 +1,251 @@
+name: Upstream & CVE Monitor
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    name: Validate Registry & Triage Upstream CVE Feeds
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate upstream-sources.json and poll active feeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import glob
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import tempfile
+          import urllib.error
+          import urllib.request
+          import xml.etree.ElementTree as ET
+
+          repo_root = pathlib.Path(".").resolve()
+          reg_path = repo_root / "scripts/upstream-sources.json"
+          reg = json.loads(reg_path.read_text(encoding="utf-8"))
+
+          assert reg.get("schema_version") == 1, "Invalid schema_version"
+          upstreams = reg.get("upstreams", [])
+          cvefeeds = reg.get("cvefeeds", [])
+          excluded_prefixes = tuple(reg.get("excluded_kernel_prefixes", []))
+
+          upstream_ids = {u["id"]: u for u in upstreams}
+          required_active = {
+              "overlay-reven",
+              "openFyde",
+              "Brunch",
+              "ThoriumOS",
+              "JemaOS",
+              "linux-surface",
+              "chromebook-linux-audio",
+          }
+          required_archived = {"eupnea-project", "WayneOS"}
+          missing_active = required_active - set(upstream_ids)
+          assert not missing_active, f"Missing active upstreams: {missing_active}"
+          missing_archived = required_archived - set(upstream_ids)
+          assert not missing_archived, f"Missing archived upstreams: {missing_archived}"
+          for aid in required_archived:
+              assert upstream_ids[aid].get("poll") is False, f"{aid} must have poll=false"
+
+          feed_ids = {f["id"]: f for f in cvefeeds}
+          required_feeds = {
+              "chromeos-chromiumdash",
+              "chrome-releases-atom",
+              "linux-cna-vulns-git",
+              "linux-cve-announce-atom",
+              "linux-firmware-atom",
+              "linux-firmware-osv",
+              "intel-microcode-atom",
+              "cvelistv5-hardware-cnas",
+              "cisa-kev",
+              "mesa-releases-atom",
+              "gentoo-glsa-rss",
+              "vanadium-releases-atom",
+              "hardened-malloc-releases-atom",
+              "github-advisory-db",
+          }
+          missing_feeds = required_feeds - set(feed_ids)
+          assert not missing_feeds, f"Missing cvefeeds: {missing_feeds}"
+
+          for entry in upstreams + cvefeeds:
+              url = entry.get("url") or entry.get("feed_url") or entry.get("repo_url", "")
+              assert url.startswith("https://"), f"Non-HTTPS URL in {entry['id']}: {url}"
+
+          baseline_path = repo_root / "scripts/hardware-baseline.json"
+          baseline = None
+          enabled_driver_prefixes: tuple[str, ...] = ()
+          if baseline_path.is_file():
+              baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+              extra_excl = baseline.get("excluded_kernel_prefixes", [])
+              if isinstance(extra_excl, list):
+                  excluded_prefixes = tuple(set(excluded_prefixes) | set(extra_excl))
+              drv_prefixes = baseline.get("enabled_driver_prefixes", [])
+              if isinstance(drv_prefixes, list):
+                  enabled_driver_prefixes = tuple(drv_prefixes)
+
+          def fetch(url: str, data: bytes | None = None, headers: dict[str, str] | None = None) -> bytes:
+              hdrs = {"User-Agent": "TitaniumOS-UpstreamMonitor/1.0"}
+              if headers:
+                  hdrs.update(headers)
+              req = urllib.request.Request(url, data=data, headers=hdrs)
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  return resp.read()
+
+          def parse_feed_titles(raw: bytes, limit: int = 5) -> list[str]:
+              root = ET.fromstring(raw)
+              titles: list[str] = []
+              for tag in ("{http://www.w3.org/2005/Atom}entry", "item"):
+                  for node in root.findall(f".//{tag}"):
+                      tnode = node.find("{http://www.w3.org/2005/Atom}title")
+                      if tnode is None:
+                          tnode = node.find("title")
+                      if tnode is not None and tnode.text:
+                          titles.append(tnode.text.strip())
+                      if len(titles) >= limit:
+                          return titles
+              return titles
+
+          summary: list[str] = [
+              "## TitaniumOS Upstream & CVE Triage Summary",
+              f"- Run UTC: `{datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}`",
+              f"- Hardware baseline present: `{baseline_path.is_file()}`",
+              "",
+              "### Tracked Upstreams",
+              "| ID | Poll | Status | Latest Sample |",
+              "| :--- | :--- | :--- | :--- |",
+          ]
+
+          for u in upstreams:
+              if not u.get("poll", False):
+                  summary.append(f"| `{u['id']}` | `false` | archived (skipped) | - |")
+                  continue
+              furl = u.get("feed_url") or u.get("repo_url", "")
+              try:
+                  raw = fetch(furl)
+                  if u.get("feed_type") == "gitiles-json":
+                      txt = raw.decode("utf-8", errors="replace")
+                      if txt.startswith(")]}'"):
+                          txt = txt.split("\n", 1)[1]
+                      commits = json.loads(txt).get("log", [])
+                      sample = commits[0].get("message", "").splitlines()[0][:80] if commits else "empty"
+                  else:
+                      titles = parse_feed_titles(raw, limit=1)
+                      sample = titles[0][:80] if titles else "ok"
+                  summary.append(f"| `{u['id']}` | `true` | OK | {sample.replace('|', '/')} |")
+              except Exception as exc:
+                  summary.append(f"| `{u['id']}` | `true` | WARN ({type(exc).__name__}) | - |")
+
+          summary.extend([
+              "",
+              "### CVE & Advisory Feeds",
+              "| Feed | Category | Status | Highlights |",
+              "| :--- | :--- | :--- | :--- |",
+          ])
+
+          kernel_filtered_hits: list[str] = []
+          kernel_skipped_count = 0
+
+          for f in cvefeeds:
+              if not f.get("poll", False):
+                  summary.append(f"| `{f['id']}` | {f['category']} | disabled | - |")
+                  continue
+              ftype = f["type"]
+              furl = f["url"]
+              try:
+                  if ftype == "git" and f["id"] == "linux-cna-vulns-git":
+                      year = str(datetime.datetime.now(datetime.timezone.utc).year)
+                      with tempfile.TemporaryDirectory() as td:
+                          vdir = pathlib.Path(td) / "vulns"
+                          subprocess.run(
+                              ["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", furl, str(vdir)],
+                              check=True,
+                              capture_output=True,
+                              text=True,
+                              timeout=120,
+                          )
+                          subprocess.run(
+                              ["git", "-C", str(vdir), "sparse-checkout", "set", f"cve/published/{year}"],
+                              check=True,
+                              capture_output=True,
+                              text=True,
+                              timeout=60,
+                          )
+                          cve_files = sorted(glob.glob(str(vdir / f"cve/published/{year}/CVE-*.json")))[-100:]
+                          for cp in cve_files:
+                              data = json.loads(pathlib.Path(cp).read_text(encoding="utf-8"))
+                              cid = data.get("cveMetadata", {}).get("cveId", pathlib.Path(cp).stem)
+                              affected = data.get("containers", {}).get("cna", {}).get("affected", [])
+                              pfiles = [pf for aff in affected for pf in aff.get("programFiles", [])]
+                              if pfiles and all(pf.startswith(excluded_prefixes) for pf in pfiles):
+                                  kernel_skipped_count += 1
+                                  continue
+                              hw_tag = ""
+                              if enabled_driver_prefixes and any(pf.startswith(enabled_driver_prefixes) for pf in pfiles):
+                                  hw_tag = "[HW-BASELINE] "
+                              kernel_filtered_hits.append(f"{hw_tag}{cid} ({', '.join(pfiles[:3]) or 'no-programFiles'})")
+                      summary.append(
+                          f"| `{f['id']}` | {f['category']} | OK | Checked {len(cve_files)} {year} CVEs; excluded {kernel_skipped_count}, relevant {len(kernel_filtered_hits)} |"
+                      )
+                  elif ftype == "osv-querybatch":
+                      payload = json.dumps({
+                          "queries": [{"package": {"name": f.get("package", "linux-firmware"), "ecosystem": f.get("ecosystem", "Linux")}}]
+                      }).encode("utf-8")
+                      resp = json.loads(fetch(furl, data=payload, headers={"Content-Type": "application/json"}))
+                      vulns = resp.get("results", [{}])[0].get("vulns", [])
+                      summary.append(f"| `{f['id']}` | {f['category']} | OK | {len(vulns)} OSV entries |")
+                  elif ftype == "cvelistv5":
+                      gh_hdrs = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}"} if os.environ.get("GH_TOKEN") else {}
+                      meta = json.loads(fetch("https://api.github.com/repos/CVEProject/cvelistV5/commits/main", headers=gh_hdrs))
+                      sha = meta.get("sha", "")[:12]
+                      cnas = ",".join(f.get("cnas", []))
+                      summary.append(f"| `{f['id']}` | {f['category']} | OK | HEAD `{sha}` (CNAs: {cnas}) |")
+                  elif ftype == "json":
+                      hdrs = {}
+                      if "api.github.com" in furl and os.environ.get("GH_TOKEN"):
+                          hdrs["Authorization"] = f"Bearer {os.environ['GH_TOKEN']}"
+                      obj = json.loads(fetch(furl, headers=hdrs))
+                      if f["id"] == "chromeos-chromiumdash" and isinstance(obj, list) and obj:
+                          rel = obj[0]
+                          summary.append(f"| `{f['id']}` | {f['category']} | OK | Stable `{rel.get('version')}` (M{rel.get('milestone')}) |")
+                      elif f["id"] == "cisa-kev" and isinstance(obj, dict):
+                          vulns = obj.get("vulnerabilities", [])
+                          summary.append(f"| `{f['id']}` | {f['category']} | OK | {len(vulns)} KEV entries |")
+                      elif isinstance(obj, list):
+                          summary.append(f"| `{f['id']}` | {f['category']} | OK | {len(obj)} recent advisories |")
+                      else:
+                          summary.append(f"| `{f['id']}` | {f['category']} | OK | JSON payload parsed |")
+                  else:
+                      titles = parse_feed_titles(fetch(furl), limit=2)
+                      sample = "; ".join(titles)[:100] if titles else "ok"
+                      summary.append(f"| `{f['id']}` | {f['category']} | OK | {sample.replace('|', '/')} |")
+              except Exception as exc:
+                  summary.append(f"| `{f['id']}` | {f['category']} | WARN ({type(exc).__name__}) | - |")
+
+          if kernel_filtered_hits:
+              summary.extend([
+                  "",
+                  "### Non-Excluded Recent Kernel CVEs (Sample, max 25)",
+                  *[f"- {item}" for item in kernel_filtered_hits[-25:]],
+              ])
+
+          summary_txt = "\n".join(summary) + "\n"
+          print(summary_txt)
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(summary_txt)
+          PY

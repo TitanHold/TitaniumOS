@@ -1,0 +1,26 @@
+diff --git a/firmware/lib/tpm2_lite/tlcl.c b/firmware/lib/tpm2_lite/tlcl.c
+index 1111111..2222222 100644
+--- a/firmware/lib/tpm2_lite/tlcl.c
++++ b/firmware/lib/tpm2_lite/tlcl.c
+@@ -519,6 +519,21 @@ uint32_t TlclRead(uint32_t index, void* data, uint32_t length)
+ 	nv_readc.size = length;
+ 
+ 	rv = tpm_send_receive(TPM2_NV_Read, &nv_readc, response);
++	if (rv != TPM_SUCCESS && !tpm_is_ph_disabled()) {
++		/*
++		 * UEFI PC / Hyper-V / OVMF firmware leaves phEnable=1 while
++		 * randomizing platformAuth per the TCG PC Client Platform
++		 * Firmware Profile specification, causing TPM_RH_PLATFORM
++		 * empty-password NV_Read to fail with TPM_RC_BAD_AUTH (0x9a2)
++		 * or TPM_RC_NV_AUTHORIZATION (0x149) on OS TPMA_NV_AUTHREAD
++		 * spaces (e.g. 0x800005 encstateful). Retry with index-self
++		 * authorization.
++		 */
++		tpm_set_ph_disabled(1);
++		rv = tpm_send_receive(TPM2_NV_Read, &nv_readc, response);
++		if (rv != TPM_SUCCESS)
++			tpm_set_ph_disabled(0);
++	}
+ 
+ 	/* Need to map tpm error codes into internal values. */
+ 	switch (rv) {

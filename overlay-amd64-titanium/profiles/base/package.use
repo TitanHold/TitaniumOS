@@ -6,16 +6,18 @@
 # enforce policy/flags; full source builds use gn/chromium-titanium.args).
 chromeos-base/chromeos-chrome bluetooth chrome_remoting oobe_config
 chromeos-base/chrome-icu cups
-chromeos-base/chromeos-init -oobe_config
+chromeos-base/chromeos-init -oobe_config -vtpm_proxy
 chromeos-base/cros-disks seccomp
 chromeos-base/update_engine -cros_p2p
 chromeos-base/metrics -metrics_uploader
 chromeos-base/crosvm tpm2
 chromeos-base/tpm2-simulator -tpm
 chromeos-base/vboot_reference -tpm -tpm_dynamic
+chromeos-base/libhwsec-foundation -tpm -tpm_dynamic
 sys-fs/ecryptfs-utils -tpm
 chromeos-base/shill -cellular
 net-firewall/nftables -doc
-sys-kernel/chromeos-kernel-6_6 kcfi lockdown module_sign
+sys-kernel/chromeos-kernel-6_6 kcfi lockdown module_sign builtin_fw_x86_amd_ucode builtin_fw_x86_intel_ucode
 sys-libs/hardened_malloc -light
-media-libs/mesa-reven egl gles2 shared-glapi
+media-libs/mesa-reven egl gles2 shared-glapi gallium llvm vulkan
+media-libs/alsa-ucm-conf upstream-ucm2

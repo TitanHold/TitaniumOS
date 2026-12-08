@@ -41,6 +41,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 export TITANIUMOS_TEST_STRICT="${STRICT}"
+export PYTHONDONTWRITEBYTECODE=1
 
 if [[ "${STRICT}" -eq 1 ]]; then
   for cmd in python3 pytest shellcheck nft clang clang++ gcc g++ jq zstd rsvg-convert openssl ssh-keygen; do
@@ -122,28 +123,42 @@ run_standalone_target fuzz_offutt_pqc
 
 if [[ "${FUZZ_SECONDS}" -gt 0 ]] && command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1; then
   echo "=== [4b] Native libFuzzer ASan/UBSan Runs (${FUZZ_SECONDS}s/target) ==="
-  CRASH_OUT="${REPO_ROOT}/tests/fuzz"
   FUZZ_CFLAGS=(-O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer -Wall -Wextra -Werror)
   FUZZ_CXXFLAGS=(-std=c++17 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer -Wall -Wextra -Werror)
 
+  run_libfuzzer_target() {
+    local bin="$1"
+    local corpus_dir="$2"
+    local work_corpus="${TMP_BUILD}/corpus_${bin##*/}"
+    mkdir -p "${work_corpus}"
+    if ! "${bin}" "${work_corpus}" "${corpus_dir}" \
+      -max_total_time="${FUZZ_SECONDS}" \
+      -artifact_prefix="${TMP_BUILD}/"; then
+      echo "ERROR: libFuzzer target failed: ${bin}" >&2
+      local artifact
+      for artifact in "${TMP_BUILD}"/crash-* "${TMP_BUILD}"/leak-* "${TMP_BUILD}"/timeout-* "${TMP_BUILD}"/oom-*; do
+        if [[ -e "${artifact}" ]]; then
+          echo "ERROR: libFuzzer crash artifact: ${artifact}" >&2
+        fi
+      done
+      return 1
+    fi
+  }
+
   clang "${FUZZ_CFLAGS[@]}" "${REPO_ROOT}/tests/fuzz/fuzz_hyperv_mouse.c" -o "${TMP_BUILD}/lf_hyperv_mouse"
-  "${TMP_BUILD}/lf_hyperv_mouse" "${REPO_ROOT}/tests/fuzz/corpus/hyperv_mouse" \
-    -max_total_time="${FUZZ_SECONDS}" -artifact_prefix="${CRASH_OUT}/"
+  run_libfuzzer_target "${TMP_BUILD}/lf_hyperv_mouse" "${REPO_ROOT}/tests/fuzz/corpus/hyperv_mouse"
 
   clang "${FUZZ_CFLAGS[@]}" "${REPO_ROOT}/tests/fuzz/fuzz_hyperv_cursor.c" -o "${TMP_BUILD}/lf_hyperv_cursor"
-  "${TMP_BUILD}/lf_hyperv_cursor" "${REPO_ROOT}/tests/fuzz/corpus/hyperv_cursor" \
-    -max_total_time="${FUZZ_SECONDS}" -artifact_prefix="${CRASH_OUT}/"
+  run_libfuzzer_target "${TMP_BUILD}/lf_hyperv_cursor" "${REPO_ROOT}/tests/fuzz/corpus/hyperv_cursor"
 
   clang "${FUZZ_CFLAGS[@]}" "${REPO_ROOT}/tests/fuzz/fuzz_cups_stub.c" \
     "${REPO_ROOT}/overlay-amd64-titanium/chromeos-base/titaniumos-cups-stub/files/cups-stub.c" \
     -o "${TMP_BUILD}/lf_cups_stub"
-  "${TMP_BUILD}/lf_cups_stub" "${REPO_ROOT}/tests/fuzz/corpus/cups_stub" \
-    -max_total_time="${FUZZ_SECONDS}" -artifact_prefix="${CRASH_OUT}/"
+  run_libfuzzer_target "${TMP_BUILD}/lf_cups_stub" "${REPO_ROOT}/tests/fuzz/corpus/cups_stub"
 
   clang++ "${FUZZ_CXXFLAGS[@]}" "${REPO_ROOT}/tests/fuzz/fuzz_offutt_pqc.cc" "${CRYPTO_LIBS[@]}" \
     -o "${TMP_BUILD}/lf_offutt_pqc"
-  "${TMP_BUILD}/lf_offutt_pqc" "${REPO_ROOT}/tests/fuzz/corpus/offutt_pqc" \
-    -max_total_time="${FUZZ_SECONDS}" -artifact_prefix="${CRASH_OUT}/"
+  run_libfuzzer_target "${TMP_BUILD}/lf_offutt_pqc" "${REPO_ROOT}/tests/fuzz/corpus/offutt_pqc"
 fi
 
 echo "ALL_TITANIUMOS_TESTS_PASSED"

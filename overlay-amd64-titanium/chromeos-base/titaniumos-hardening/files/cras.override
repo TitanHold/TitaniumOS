@@ -1,4 +1,6 @@
 # Ensure /run/bluetooth/audio exists when bluetooth is disabled so cras.sh minijail bind-mount succeeds.
+# TitaniumOS: preload GrapheneOS hardened_malloc
+env LD_PRELOAD=/usr/lib64/libhardened_malloc.so
 
 pre-start script
   mkdir -p -m 0755 /run/bluetooth/audio

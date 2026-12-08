@@ -38,6 +38,10 @@ Options:
   --profile <name>          Portage board profile: base|appliance|dev-autologin (default: base)
   --dev-autologin           Shortcut for --profile dev-autologin (headless VM/CI testing only)
   --hyperv                  Enable Hyper-V guest drivers + SimpleDRM/serial console for VM testing
+
+Environment:
+  TITANIUMOS_KEY_PASSPHRASE_FD    File descriptor supplying passphrase for encrypted signing keys
+  TITANIUMOS_KEY_PASSPHRASE_FILE  File path supplying passphrase for encrypted signing keys
 EOF
 }
 
@@ -117,11 +121,86 @@ if [[ ! -d "${CROS_ROOT}/src/scripts" ]]; then
   exit 1
 fi
 
+if [[ -z "${OFFUTT_CTL}" ]] && command -v offutt-ctl >/dev/null 2>&1; then
+  OFFUTT_CTL="offutt-ctl"
+fi
+
+if [[ -n "${PUBLISH_CATALOG}" ]]; then
+  if [[ -z "${OFFUTT_CTL}" ]] || { ! command -v "${OFFUTT_CTL}" >/dev/null 2>&1 && [[ ! -x "${OFFUTT_CTL}" ]]; }; then
+    echo "Error: --catalog requires offutt-ctl (pass --offutt-ctl <path> or install on PATH)." >&2
+    exit 1
+  fi
+  for cat_kf in \
+    "${KEYS_DIR}/offutt/update-payload-key.pem" \
+    "${KEYS_DIR}/offutt/update-payload-key.pub.pem" \
+    "${KEYS_DIR}/offutt/offutt-ed25519.key" \
+    "${KEYS_DIR}/offutt/offutt-mldsa87.key" \
+    "${KEYS_DIR}/offutt/offutt-mldsa87.pub"; do
+    if [[ ! -f "${cat_kf}" ]]; then
+      echo "Error: --catalog requires Offutt key file: ${cat_kf}" >&2
+      exit 1
+    fi
+  done
+fi
+
 SIGNING_STAGE_DIR="${CROS_ROOT}/.cache/titaniumos-signing"
+PASS_TMPDIR=""
+HAS_KEY_PASSPHRASE="false"
+OPENSSL_PASSIN_ARGS=()
+
 cleanup_staging() {
   rm -rf "${SIGNING_STAGE_DIR}"
+  if [[ -n "${PASS_TMPDIR:-}" ]]; then
+    rm -rf "${PASS_TMPDIR}"
+  fi
 }
 trap cleanup_staging EXIT
+
+init_key_passphrase() {
+  local fd_val="${TITANIUMOS_KEY_PASSPHRASE_FD:-}"
+  local file_val="${TITANIUMOS_KEY_PASSPHRASE_FILE:-}"
+  if [[ -n "${fd_val}" && -n "${file_val}" ]]; then
+    echo "Error: set only one of TITANIUMOS_KEY_PASSPHRASE_FD or TITANIUMOS_KEY_PASSPHRASE_FILE." >&2
+    exit 2
+  fi
+  local key_pass=""
+  if [[ -n "${fd_val}" ]]; then
+    if [[ ! "${fd_val}" =~ ^[0-9]+$ ]]; then
+      echo "Error: TITANIUMOS_KEY_PASSPHRASE_FD must be a numeric file descriptor (got '${fd_val}')." >&2
+      exit 2
+    fi
+    IFS= read -r -u "${fd_val}" key_pass || [[ -n "${key_pass}" ]]
+    HAS_KEY_PASSPHRASE="true"
+  elif [[ -n "${file_val}" ]]; then
+    if [[ ! -f "${file_val}" || ! -r "${file_val}" ]]; then
+      echo "Error: TITANIUMOS_KEY_PASSPHRASE_FILE is missing or unreadable: ${file_val}" >&2
+      exit 1
+    fi
+    IFS= read -r key_pass < "${file_val}" || [[ -n "${key_pass}" ]]
+    key_pass="${key_pass%$'\r'}"
+    HAS_KEY_PASSPHRASE="true"
+  fi
+
+  if [[ "${HAS_KEY_PASSPHRASE}" == "true" ]]; then
+    if [[ -d /dev/shm && -w /dev/shm ]]; then
+      PASS_TMPDIR="$(mktemp -d /dev/shm/titaniumos-pass.XXXXXXXXXX)"
+    else
+      PASS_TMPDIR="$(mktemp -d)"
+    fi
+    chmod 0700 "${PASS_TMPDIR}"
+    printf '%s\n' "${key_pass}" > "${PASS_TMPDIR}/passphrase"
+    chmod 0600 "${PASS_TMPDIR}/passphrase"
+    unset key_pass
+    cat > "${PASS_TMPDIR}/askpass.sh" <<EOF
+#!/usr/bin/env bash
+exec head -n 1 "${PASS_TMPDIR}/passphrase"
+EOF
+    chmod 0700 "${PASS_TMPDIR}/askpass.sh"
+    OPENSSL_PASSIN_ARGS=(-passin "file:${PASS_TMPDIR}/passphrase")
+  fi
+}
+
+init_key_passphrase
 
 echo "[1/6] Linking TitaniumOS overlay (relative symlink for cros_sdk)..."
 OVERLAY_SRC="${REPO_ROOT}/overlay-amd64-titanium"
@@ -151,10 +230,15 @@ install -m 0644 "${KEYS_DIR}/offutt/offutt-mldsa87.pub" \
   "${OFFUTT_STAGE_DIR}/offutt-mldsa87.pub"
 
 KCONFIG_SRC="${REPO_ROOT}/kernel/configs/titaniumos-amd64-hardening.config"
+KCONFIG_HW_SRC="${REPO_ROOT}/kernel/configs/titaniumos-amd64-hardware.config"
 KCONFIG_HYPERV_SRC="${REPO_ROOT}/kernel/configs/titaniumos-hyperv.config"
 KCONFIG_STAGE="${CROS_ROOT}/.cache/titaniumos-kernel-hardening.config"
 if [[ -f "${KCONFIG_SRC}" ]]; then
   install -m 0644 "${KCONFIG_SRC}" "${KCONFIG_STAGE}"
+  if [[ -f "${KCONFIG_HW_SRC}" ]]; then
+    printf '\n' >> "${KCONFIG_STAGE}"
+    cat "${KCONFIG_HW_SRC}" >> "${KCONFIG_STAGE}"
+  fi
   if [[ "${ENABLE_HYPERV}" == "true" && -f "${KCONFIG_HYPERV_SRC}" ]]; then
     printf '\n' >> "${KCONFIG_STAGE}"
     cat "${KCONFIG_HYPERV_SRC}" >> "${KCONFIG_STAGE}"
@@ -208,14 +292,21 @@ else
 
     # Enable cros-workon for patched platform2 packages so Portage compiles the
     # patched working tree rather than upstream CROS_WORKON_COMMIT snapshots.
-    cros_sdk -- cros workon --board="${BOARD}" start \
-      chromeos-base/cryptohome \
-      chromeos-base/chromeos-login \
-      chromeos-base/update_engine \
-      chromeos-base/metrics \
-      chromeos-base/shill \
-      chromeos-base/cros-disks \
-      chromeos-base/vm_host_tools
+    workon_pkgs=(
+      chromeos-base/cryptohome
+      chromeos-base/chromeos-login
+      chromeos-base/update_engine
+      chromeos-base/metrics
+      chromeos-base/shill
+      chromeos-base/cros-disks
+    )
+    if [[ -d "${CROS_ROOT}/src/platform/vboot_reference" ]]; then
+      workon_pkgs+=(chromeos-base/vboot_reference)
+    fi
+    if [[ "${PROFILE}" != "appliance" ]]; then
+      workon_pkgs+=(chromeos-base/vm_host_tools)
+    fi
+    cros_sdk -- cros workon --board="${BOARD}" start "${workon_pkgs[@]}"
 
     if [[ -d "${CROS_ROOT}/src/third_party/mesa-reven" ]]; then
       cros_sdk -- cros workon --board="${BOARD}" start media-libs/mesa-reven
@@ -322,9 +413,34 @@ PY
     cros_sdk -- env "${build_pkg_env[@]}" \
       cros build-packages "${build_pkg_args[@]}"
 
+    rebuild_dirty_tree_pkg() {
+      local pkg_atom="$1"
+      local tbz_rel="$2"
+      local stamp_name="$3"
+      local repo_dir="$4"
+      local subpath="$5"
+      local cur_hash
+      if [[ -n "${subpath}" ]]; then
+        cur_hash="$({ git -C "${repo_dir}" diff HEAD -- "${subpath}"; git -C "${repo_dir}" status --porcelain -- "${subpath}"; } | sha256sum | awk '{print $1}')"
+      else
+        cur_hash="$({ git -C "${repo_dir}" diff HEAD; git -C "${repo_dir}" status --porcelain; } | sha256sum | awk '{print $1}')"
+      fi
+      local stamp_file="/build/${BOARD}/etc/portage/${stamp_name}"
+      local prev_hash
+      prev_hash="$(cros_sdk -- bash -c "cat '${stamp_file}' 2>/dev/null || true" | tr -d '[:space:]')"
+      local has_9999
+      has_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/${tbz_rel}' && echo yes || echo no" | tr -d '[:space:]')"
+      if [[ "${cur_hash}" != "${prev_hash}" || "${has_9999}" != "yes" ]]; then
+        echo "Building patched ${pkg_atom}-9999 standalone (--nodeps)..."
+        cros_sdk -- env "${build_pkg_env[@]}" \
+          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps "${pkg_atom}"
+        printf '%s\n' "${cur_hash}" | cros_sdk -- sudo tee "${stamp_file}" >/dev/null
+      fi
+    }
+
     if [[ -d "${CROS_ROOT}/src/platform/minigbm" ]]; then
       cros_sdk -- cros workon --board="${BOARD}" start media-libs/minigbm
-      MINIGBM_HASH="$(sha256sum "${CROS_ROOT}/src/platform/minigbm/drv.c" "${CROS_ROOT}/src/platform/minigbm/dumb_driver.c" | sha256sum | awk '{print $1}')"
+      MINIGBM_HASH="$({ sha256sum "${CROS_ROOT}/src/platform/minigbm/drv.c" "${CROS_ROOT}/src/platform/minigbm/dumb_driver.c"; git -C "${CROS_ROOT}/src/platform/minigbm" diff HEAD 2>/dev/null || true; git -C "${CROS_ROOT}/src/platform/minigbm" status --porcelain 2>/dev/null || true; } | sha256sum | awk '{print $1}')"
       MINIGBM_STAMP="/build/${BOARD}/etc/portage/.titaniumos-minigbm.sha256"
       PREV_MINIGBM_HASH="$(cros_sdk -- bash -c "cat '${MINIGBM_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
       HAS_MINIGBM_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/media-libs/minigbm-9999.tbz2' && echo yes || echo no" | tr -d '[:space:]')"
@@ -336,57 +452,43 @@ PY
       fi
     fi
 
-    if [[ -d "${CROS_ROOT}/src/platform2/login_manager" ]]; then
-      LOGIN_HASH="$(git -C "${CROS_ROOT}/src/platform2" diff HEAD -- login_manager | sha256sum | awk '{print $1}')"
-      LOGIN_STAMP="/build/${BOARD}/etc/portage/.titaniumos-chromeos-login.sha256"
-      PREV_LOGIN_HASH="$(cros_sdk -- bash -c "cat '${LOGIN_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
-      HAS_LOGIN_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/chromeos-base/chromeos-login-9999.tbz2' && echo yes || echo no" | tr -d '[:space:]')"
-      if [[ "${LOGIN_HASH}" != "${PREV_LOGIN_HASH}" || "${HAS_LOGIN_9999}" != "yes" ]]; then
-        echo "Building patched chromeos-base/chromeos-login-9999 standalone (--nodeps)..."
-        cros_sdk -- env "${build_pkg_env[@]}" \
-          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/chromeos-login
-        printf '%s\n' "${LOGIN_HASH}" | cros_sdk -- sudo tee "${LOGIN_STAMP}" >/dev/null
-      fi
+    if [[ -d "${CROS_ROOT}/src/platform/vboot_reference" ]]; then
+      rebuild_dirty_tree_pkg \
+        "chromeos-base/vboot_reference" \
+        "chromeos-base/vboot_reference-9999.tbz2" \
+        ".titaniumos-vboot-reference.sha256" \
+        "${CROS_ROOT}/src/platform/vboot_reference" \
+        ""
     fi
 
-    if [[ -d "${CROS_ROOT}/src/platform2/cros-disks" ]]; then
-      DISKS_HASH="$(git -C "${CROS_ROOT}/src/platform2" diff HEAD -- cros-disks | sha256sum | awk '{print $1}')"
-      DISKS_STAMP="/build/${BOARD}/etc/portage/.titaniumos-cros-disks.sha256"
-      PREV_DISKS_HASH="$(cros_sdk -- bash -c "cat '${DISKS_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
-      HAS_DISKS_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/chromeos-base/cros-disks-9999.tbz2' && echo yes || echo no" | tr -d '[:space:]')"
-      if [[ "${DISKS_HASH}" != "${PREV_DISKS_HASH}" || "${HAS_DISKS_9999}" != "yes" ]]; then
-        echo "Building patched chromeos-base/cros-disks-9999 standalone (--nodeps)..."
-        cros_sdk -- env "${build_pkg_env[@]}" \
-          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/cros-disks
-        printf '%s\n' "${DISKS_HASH}" | cros_sdk -- sudo tee "${DISKS_STAMP}" >/dev/null
-      fi
+    if [[ -d "${CROS_ROOT}/src/third_party/mesa-reven" ]]; then
+      rebuild_dirty_tree_pkg \
+        "media-libs/mesa-reven" \
+        "media-libs/mesa-reven-9999.tbz2" \
+        ".titaniumos-mesa-reven.sha256" \
+        "${CROS_ROOT}/src/third_party/mesa-reven" \
+        ""
     fi
 
-    if [[ -d "${CROS_ROOT}/src/platform2/update_engine" ]]; then
-      UE_HASH="$(git -C "${CROS_ROOT}/src/platform2" diff HEAD -- update_engine | sha256sum | awk '{print $1}')"
-      UE_STAMP="/build/${BOARD}/etc/portage/.titaniumos-update-engine.sha256"
-      PREV_UE_HASH="$(cros_sdk -- bash -c "cat '${UE_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
-      HAS_UE_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/chromeos-base/update_engine-9999.tbz2' && echo yes || echo no" | tr -d '[:space:]')"
-      if [[ "${UE_HASH}" != "${PREV_UE_HASH}" || "${HAS_UE_9999}" != "yes" ]]; then
-        echo "Building patched chromeos-base/update_engine-9999 standalone (--nodeps)..."
-        cros_sdk -- env "${build_pkg_env[@]}" \
-          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/update_engine
-        printf '%s\n' "${UE_HASH}" | cros_sdk -- sudo tee "${UE_STAMP}" >/dev/null
-      fi
+    platform2_dirty_pkgs=(
+      "login_manager:chromeos-base/chromeos-login:chromeos-base/chromeos-login-9999.tbz2:.titaniumos-chromeos-login.sha256"
+      "cros-disks:chromeos-base/cros-disks:chromeos-base/cros-disks-9999.tbz2:.titaniumos-cros-disks.sha256"
+      "update_engine:chromeos-base/update_engine:chromeos-base/update_engine-9999.tbz2:.titaniumos-update-engine.sha256"
+      "cryptohome:chromeos-base/cryptohome:chromeos-base/cryptohome-9999.tbz2:.titaniumos-cryptohome.sha256"
+      "metrics:chromeos-base/metrics:chromeos-base/metrics-9999.tbz2:.titaniumos-metrics.sha256"
+      "shill:chromeos-base/shill:chromeos-base/shill-9999.tbz2:.titaniumos-shill.sha256"
+    )
+    if [[ "${PROFILE}" != "appliance" ]]; then
+      platform2_dirty_pkgs+=(
+        "vm_tools:chromeos-base/vm_host_tools:chromeos-base/vm_host_tools-9999.tbz2:.titaniumos-vm-host-tools.sha256"
+      )
     fi
-
-    if [[ -d "${CROS_ROOT}/src/platform2/vm_tools" ]]; then
-      VM_HASH="$(git -C "${CROS_ROOT}/src/platform2" diff HEAD -- vm_tools | sha256sum | awk '{print $1}')"
-      VM_STAMP="/build/${BOARD}/etc/portage/.titaniumos-vm-host-tools.sha256"
-      PREV_VM_HASH="$(cros_sdk -- bash -c "cat '${VM_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
-      HAS_VM_9999="$(cros_sdk -- bash -c "test -f '/build/${BOARD}/packages/chromeos-base/vm_host_tools-9999.tbz2' && echo yes || echo no" | tr -d '[:space:]')"
-      if [[ "${VM_HASH}" != "${PREV_VM_HASH}" || "${HAS_VM_9999}" != "yes" ]]; then
-        echo "Building patched chromeos-base/vm_host_tools-9999 standalone (--nodeps)..."
-        cros_sdk -- env "${build_pkg_env[@]}" \
-          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/vm_host_tools
-        printf '%s\n' "${VM_HASH}" | cros_sdk -- sudo tee "${VM_STAMP}" >/dev/null
+    for p2_entry in "${platform2_dirty_pkgs[@]}"; do
+      IFS=: read -r p2_sub p2_atom p2_tbz p2_stamp <<<"${p2_entry}"
+      if [[ -d "${CROS_ROOT}/src/platform2/${p2_sub}" ]]; then
+        rebuild_dirty_tree_pkg "${p2_atom}" "${p2_tbz}" "${p2_stamp}" "${CROS_ROOT}/src/platform2" "${p2_sub}"
       fi
-    fi
+    done
 
     OFFUTT_PKG_DIR="${OVERLAY_SRC}/chromeos-base/titaniumos-offutt-config"
     if [[ -d "${OFFUTT_PKG_DIR}" ]]; then
@@ -448,10 +550,6 @@ IMAGE_DIR="${CROS_ROOT}/src/build/images/${BOARD}/latest"
 RAW_IMAGE="${IMAGE_DIR}/chromiumos_base_image.bin"
 OUT_IMAGE="${IMAGE_DIR}/titaniumos-${VERSION}-${BOARD}.bin"
 
-if [[ -z "${OFFUTT_CTL}" ]] && command -v offutt-ctl >/dev/null 2>&1; then
-  OFFUTT_CTL="offutt-ctl"
-fi
-
 echo "[5/6] Signing UEFI bootloader, vboot kernels, image, and generating Offutt OTA payload..."
 if [[ -f "${RAW_IMAGE}" ]]; then
   if ! command -v sbsign >/dev/null 2>&1 || ! command -v sbverify >/dev/null 2>&1; then
@@ -459,19 +557,31 @@ if [[ -f "${RAW_IMAGE}" ]]; then
     exit 1
   fi
 
-  SIGN_WORK="$(mktemp -d)"
-  SIGN_LOOP="$(sudo losetup --show -f -P "${RAW_IMAGE}")"
-  cleanup_img_mounts() {
-    sudo umount "${SIGN_WORK}/esp" 2>/dev/null || true
-    sudo umount "${SIGN_WORK}/esp_img" 2>/dev/null || true
-    if [[ -n "${SIGN_LOOP:-}" ]]; then
-      sudo losetup -d "${SIGN_LOOP}" 2>/dev/null || true
-    fi
-    rm -rf "${SIGN_WORK:-}"
-  }
-
   (
+    SIGN_WORK=""
+    SIGN_LOOP=""
+    cleanup_img_mounts() {
+      if [[ -n "${SIGN_WORK:-}" ]]; then
+        sudo umount "${SIGN_WORK}/esp" 2>/dev/null || true
+        sudo umount "${SIGN_WORK}/esp_img" 2>/dev/null || true
+      fi
+      if [[ -n "${SIGN_LOOP:-}" ]]; then
+        sudo losetup -d "${SIGN_LOOP}" 2>/dev/null || true
+      fi
+      if [[ -n "${SIGN_WORK:-}" ]]; then
+        rm -rf "${SIGN_WORK}"
+      fi
+    }
     trap cleanup_img_mounts EXIT
+
+    SIGN_WORK="$(mktemp -d)"
+    SIGN_LOOP="$(sudo losetup --show -f -P "${RAW_IMAGE}")"
+
+    UEFI_DB_KEY="${KEYS_DIR}/uefi/db.key"
+    if [[ "${HAS_KEY_PASSPHRASE}" == "true" ]]; then
+      UEFI_DB_KEY="${SIGN_WORK}/db.key"
+      (umask 077 && openssl pkey -in "${KEYS_DIR}/uefi/db.key" "${OPENSSL_PASSIN_ARGS[@]}" -out "${UEFI_DB_KEY}")
+    fi
 
     # 1. UEFI Authenticode signing of EFI-SYSTEM/efi/boot/bootx64.efi
     mkdir -p "${SIGN_WORK}/esp"
@@ -487,7 +597,7 @@ if [[ -f "${RAW_IMAGE}" ]]; then
       echo "SECURITY ERROR: bootx64.efi not found inside ${RAW_IMAGE} p12." >&2
       exit 1
     fi
-    sudo sbsign --key "${KEYS_DIR}/uefi/db.key" --cert "${KEYS_DIR}/uefi/db.crt" \
+    sudo sbsign --key "${UEFI_DB_KEY}" --cert "${KEYS_DIR}/uefi/db.crt" \
       --output "${EFI_TARGET}.signed" "${EFI_TARGET}"
     sudo mv -f "${EFI_TARGET}.signed" "${EFI_TARGET}"
     sbverify --cert "${KEYS_DIR}/uefi/db.crt" "${EFI_TARGET}"
@@ -499,7 +609,7 @@ if [[ -f "${RAW_IMAGE}" ]]; then
       sudo mount -o loop "${IMAGE_DIR}/esp.img" "${SIGN_WORK}/esp_img"
       for cand in "${SIGN_WORK}/esp_img/efi/boot/bootx64.efi" "${SIGN_WORK}/esp_img/EFI/BOOT/bootx64.efi"; do
         if [[ -f "${cand}" ]]; then
-          sudo sbsign --key "${KEYS_DIR}/uefi/db.key" --cert "${KEYS_DIR}/uefi/db.crt" \
+          sudo sbsign --key "${UEFI_DB_KEY}" --cert "${KEYS_DIR}/uefi/db.crt" \
             --output "${cand}.signed" "${cand}"
           sudo mv -f "${cand}.signed" "${cand}"
           sbverify --cert "${KEYS_DIR}/uefi/db.crt" "${cand}"
@@ -516,8 +626,16 @@ if [[ -f "${RAW_IMAGE}" ]]; then
     rm -rf "${VBOOT_STAGE}"
     mkdir -p "${VBOOT_STAGE}"
     chmod 0700 "${VBOOT_STAGE}"
-    install -m 0600 "${KEYS_DIR}/vboot/root_key.pem" "${VBOOT_STAGE}/root_key.pem"
-    install -m 0600 "${KEYS_DIR}/vboot/kernel_data_key.pem" "${VBOOT_STAGE}/kernel_data_key.pem"
+    if [[ "${HAS_KEY_PASSPHRASE}" == "true" ]]; then
+      (
+        umask 077
+        openssl pkey -in "${KEYS_DIR}/vboot/root_key.pem" "${OPENSSL_PASSIN_ARGS[@]}" -out "${VBOOT_STAGE}/root_key.pem"
+        openssl pkey -in "${KEYS_DIR}/vboot/kernel_data_key.pem" "${OPENSSL_PASSIN_ARGS[@]}" -out "${VBOOT_STAGE}/kernel_data_key.pem"
+      )
+    else
+      install -m 0600 "${KEYS_DIR}/vboot/root_key.pem" "${VBOOT_STAGE}/root_key.pem"
+      install -m 0600 "${KEYS_DIR}/vboot/kernel_data_key.pem" "${VBOOT_STAGE}/kernel_data_key.pem"
+    fi
 
     cat > "${VBOOT_STAGE}/pack-vboot-keys.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -553,7 +671,7 @@ EOF
       cd "${CROS_ROOT}"
       cros_sdk -- bash "${CHROOT_VBOOT_STAGE}/pack-vboot-keys.sh" "${CHROOT_VBOOT_STAGE}"
     )
-    install -m 0644 "${VBOOT_STAGE}/root_key.vbpubk" "${KEYS_DIR}/vboot/root_key.vbpubk"
+    install -m 0644 "${VBOOT_STAGE}/root_key.vbpubk" "${IMAGE_DIR}/root_key.vbpubk"
 
     for kpart in 2 4; do
       sudo dd if="${SIGN_LOOP}p${kpart}" of="${VBOOT_STAGE}/kern_p${kpart}.bin" bs=1M status=none
@@ -630,11 +748,19 @@ if [[ -f "${RAW_IMAGE}" ]]; then
   CHROOT_SIGNING_DIR="/mnt/host/source/.cache/titaniumos-signing"
   (
     cd "${CROS_ROOT}"
+    # Upstream cros_generate_update_payload.py passes GenerateUpdatePayload()'s list
+    # return value to sys.exit(), which prints the path list and exits 1 even on success.
+    gen_rc=0
     cros_sdk -- cros_generate_update_payload \
       --tgt-image "${CHROOT_IMAGE_DIR}/chromiumos_base_image.bin" \
-      --output "${CHROOT_SIGNING_DIR}/unsigned-payload.bin" || true
+      --output "${CHROOT_SIGNING_DIR}/unsigned-payload.bin" || gen_rc=$?
     if [[ ! -s "${SIGNING_STAGE_DIR}/unsigned-payload.bin" ]]; then
-      echo "Error: unsigned payload generation failed (${SIGNING_STAGE_DIR}/unsigned-payload.bin missing or empty)." >&2
+      echo "Error: unsigned payload generation failed (rc=${gen_rc}; ${SIGNING_STAGE_DIR}/unsigned-payload.bin missing or empty)." >&2
+      exit 1
+    fi
+
+    if [[ ! -f "${KEYS_DIR}/offutt/update-payload-key.pem" ]]; then
+      echo "Error: missing Offutt payload signing private key: ${KEYS_DIR}/offutt/update-payload-key.pem" >&2
       exit 1
     fi
 
@@ -645,12 +771,14 @@ if [[ -f "${RAW_IMAGE}" ]]; then
       --out_metadata_hash_file="${CHROOT_SIGNING_DIR}/metadata.hash"
 
     openssl pkeyutl -sign \
+      "${OPENSSL_PASSIN_ARGS[@]}" \
       -inkey "${KEYS_DIR}/offutt/update-payload-key.pem" \
       -pkeyopt rsa_padding_mode:pkcs1 \
       -pkeyopt digest:sha256 \
       -in "${SIGNING_STAGE_DIR}/payload.hash" \
       -out "${SIGNING_STAGE_DIR}/payload.sig"
     openssl pkeyutl -sign \
+      "${OPENSSL_PASSIN_ARGS[@]}" \
       -inkey "${KEYS_DIR}/offutt/update-payload-key.pem" \
       -pkeyopt rsa_padding_mode:pkcs1 \
       -pkeyopt digest:sha256 \
@@ -670,6 +798,7 @@ if [[ -f "${RAW_IMAGE}" ]]; then
       --public_key="${CHROOT_SIGNING_DIR}/update-payload-key.pub.pem"
   )
   PAYLOAD_METADATA_SIZE="$(tr -d '[:space:]' < "${SIGNING_STAGE_DIR}/metadata_size.txt")"
+  chmod 0644 "${PAYLOAD_OUT}"
   rm -f "${SIGNING_STAGE_DIR}/unsigned-payload.bin"
 
   if ! command -v ssh-keygen >/dev/null 2>&1; then
@@ -688,27 +817,79 @@ if [[ -f "${RAW_IMAGE}" ]]; then
   for release_artifact in "${OUT_IMAGE}" "${PAYLOAD_OUT}"; do
     [[ -f "${release_artifact}" ]] || continue
     rm -f "${release_artifact}.sig"
-    ssh-keygen -Y sign -n "titaniumos-images" -f "${KEYS_DIR}/release/id_ecdsa" "${release_artifact}"
+    if [[ "${HAS_KEY_PASSPHRASE}" == "true" ]]; then
+      SSH_ASKPASS="${PASS_TMPDIR}/askpass.sh" \
+      SSH_ASKPASS_REQUIRE="force" \
+      DISPLAY="${DISPLAY:-:0}" \
+        ssh-keygen -Y sign -n "titaniumos-images" -f "${KEYS_DIR}/release/id_ecdsa" "${release_artifact}" </dev/null
+    else
+      ssh-keygen -Y sign -n "titaniumos-images" -f "${KEYS_DIR}/release/id_ecdsa" "${release_artifact}"
+    fi
     ssh-keygen -Y verify -f "${KEYS_DIR}/release/allowed_signers" -I "${RELEASE_IDENTITY}" \
       -n "titaniumos-images" -s "${release_artifact}.sig" < "${release_artifact}"
   done
 
-  if [[ -n "${OFFUTT_CTL}" && -f "${KEYS_DIR}/offutt/update-payload-key.pem" \
-        && -f "${KEYS_DIR}/offutt/offutt-ed25519.key" && -f "${KEYS_DIR}/offutt/offutt-mldsa87.key" ]]; then
+  OFFUTT_RSA_KEY="${KEYS_DIR}/offutt/update-payload-key.pem"
+  if [[ "${HAS_KEY_PASSPHRASE}" == "true" ]] && grep -q "BEGIN ENCRYPTED PRIVATE KEY" "${OFFUTT_RSA_KEY}"; then
+    OFFUTT_RSA_KEY="${PASS_TMPDIR}/offutt-rsa.pem"
+    (umask 077 && openssl pkey -in "${KEYS_DIR}/offutt/update-payload-key.pem" "${OPENSSL_PASSIN_ARGS[@]}" -out "${OFFUTT_RSA_KEY}")
+  fi
+
+  if [[ -n "${OFFUTT_CTL}" ]]; then
+    if ! command -v "${OFFUTT_CTL}" >/dev/null 2>&1 && [[ ! -x "${OFFUTT_CTL}" ]]; then
+      echo "Error: offutt-ctl binary not found or not executable: ${OFFUTT_CTL}" >&2
+      exit 1
+    fi
+    for sp_kf in \
+      "${OFFUTT_RSA_KEY}" \
+      "${KEYS_DIR}/offutt/offutt-ed25519.key" \
+      "${KEYS_DIR}/offutt/offutt-mldsa87.key"; do
+      if [[ ! -f "${sp_kf}" ]]; then
+        echo "Error: missing Offutt sign-payload private key: ${sp_kf}" >&2
+        exit 1
+      fi
+    done
     "${OFFUTT_CTL}" sign-payload \
       --file "${OUT_IMAGE}" \
-      --rsa-key "${KEYS_DIR}/offutt/update-payload-key.pem" \
+      --rsa-key "${OFFUTT_RSA_KEY}" \
       --ed25519-key "${KEYS_DIR}/offutt/offutt-ed25519.key" \
       --mldsa87-key "${KEYS_DIR}/offutt/offutt-mldsa87.key" \
       > "${OUT_IMAGE}.offutt.sig.json"
+  else
+    echo "Notice: offutt-ctl not found; skipping detached .offutt.sig.json signing." >&2
   fi
 fi
 
 echo "[6/6] Optional Offutt catalog publication..."
-if [[ -n "${PUBLISH_CATALOG}" && -f "${PAYLOAD_OUT}" ]]; then
-  if [[ -z "${OFFUTT_CTL}" ]]; then
-    OFFUTT_CTL="offutt-ctl"
+if [[ -n "${PUBLISH_CATALOG}" && ! "${VERSION}" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+  echo "Notice: skipping Offutt catalog publication for non-numeric profile version '${VERSION}' (Omaha requires numeric dot segments)."
+elif [[ -n "${PUBLISH_CATALOG}" ]]; then
+  if [[ -z "${OFFUTT_CTL}" ]] || { ! command -v "${OFFUTT_CTL}" >/dev/null 2>&1 && [[ ! -x "${OFFUTT_CTL}" ]]; }; then
+    echo "Error: --catalog requires offutt-ctl (pass --offutt-ctl <path> or install on PATH)." >&2
+    exit 1
   fi
+  if [[ ! -f "${PAYLOAD_OUT}" ]]; then
+    echo "Error: --catalog specified but OTA payload is missing: ${PAYLOAD_OUT}" >&2
+    exit 1
+  fi
+  OFFUTT_RSA_KEY="${KEYS_DIR}/offutt/update-payload-key.pem"
+  if [[ "${HAS_KEY_PASSPHRASE}" == "true" ]] && grep -q "BEGIN ENCRYPTED PRIVATE KEY" "${OFFUTT_RSA_KEY}"; then
+    OFFUTT_RSA_KEY="${PASS_TMPDIR}/offutt-rsa.pem"
+    if [[ ! -f "${OFFUTT_RSA_KEY}" ]]; then
+      (umask 077 && openssl pkey -in "${KEYS_DIR}/offutt/update-payload-key.pem" "${OPENSSL_PASSIN_ARGS[@]}" -out "${OFFUTT_RSA_KEY}")
+    fi
+  fi
+  for cat_kf in \
+    "${OFFUTT_RSA_KEY}" \
+    "${KEYS_DIR}/offutt/update-payload-key.pub.pem" \
+    "${KEYS_DIR}/offutt/offutt-ed25519.key" \
+    "${KEYS_DIR}/offutt/offutt-mldsa87.key" \
+    "${KEYS_DIR}/offutt/offutt-mldsa87.pub"; do
+    if [[ ! -f "${cat_kf}" ]]; then
+      echo "Error: --catalog requires Offutt key file: ${cat_kf}" >&2
+      exit 1
+    fi
+  done
   if [[ ! -f "${PUBLISH_CATALOG}" ]]; then
     mkdir -p "$(dirname "${PUBLISH_CATALOG}")"
     "${OFFUTT_CTL}" init-catalog \
@@ -725,7 +906,7 @@ if [[ -n "${PUBLISH_CATALOG}" && -f "${PAYLOAD_OUT}" ]]; then
     --channel "${CHANNEL}"
     --version "${VERSION}"
     --file "${PAYLOAD_OUT}"
-    --rsa-key "${KEYS_DIR}/offutt/update-payload-key.pem"
+    --rsa-key "${OFFUTT_RSA_KEY}"
     --ed25519-key "${KEYS_DIR}/offutt/offutt-ed25519.key"
     --mldsa87-key "${KEYS_DIR}/offutt/offutt-mldsa87.key"
     --mldsa87-pubkey "${KEYS_DIR}/offutt/offutt-mldsa87.pub"

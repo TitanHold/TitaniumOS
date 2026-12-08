@@ -1,4 +1,6 @@
 # Keep usbguard-daemon active continuously from boot (do not stop on user session).
+# TitaniumOS: preload GrapheneOS hardened_malloc
+env LD_PRELOAD=/usr/lib64/libhardened_malloc.so
 
 start on started system-services
 stop on stopping system-services
