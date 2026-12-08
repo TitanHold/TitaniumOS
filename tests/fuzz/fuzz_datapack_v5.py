@@ -76,7 +76,7 @@ def main() -> int:
 
         @given(
             st.lists(
-                st.tuples(st.integers(0, 65535), st.binary(0, 128)),
+                st.tuples(st.integers(0, 65535), st.binary(min_size=0, max_size=128)),
                 min_size=1,
                 max_size=16,
             ),

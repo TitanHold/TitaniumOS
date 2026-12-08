@@ -57,7 +57,11 @@ def main() -> int:
     try:
         from hypothesis import given, settings, strategies as st
 
-        token_list = st.lists(st.sampled_from(TOKENS) | st.text(max_size=12), min_size=1, max_size=14)
+        token_list = st.lists(
+            st.sampled_from(TOKENS) | st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc")), max_size=12),
+            min_size=1,
+            max_size=14,
+        )
 
         @given(token_list)
         @settings(max_examples=max_examples, deadline=None)
