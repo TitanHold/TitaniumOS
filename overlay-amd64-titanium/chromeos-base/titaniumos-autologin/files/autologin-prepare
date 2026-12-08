@@ -286,6 +286,30 @@ seed_user_preferences() {
               )
             }
         )
+      | .default_search_provider = (
+          if .default_search_provider == null then
+            {"enabled": true}
+          else
+            .default_search_provider
+          end
+        )
+      | .default_search_provider_data = (
+          if .default_search_provider_data == null then
+            {
+              "template_url_data": {
+                "short_name": "DuckDuckGo",
+                "keyword": "ddg",
+                "url": "https://duckduckgo.com/?q={searchTerms}",
+                "favicon_url": "https://duckduckgo.com/favicon.ico",
+                "prepopulate_id": 92,
+                "safe_for_autoreplace": true,
+                "is_active": 1
+              }
+            }
+          else
+            .default_search_provider_data
+          end
+        )
       ' > "${tmp_prefs}"; then
     rm -f "${tmp_prefs}"
     log_err "jq merge failed for ${prefs_file}"

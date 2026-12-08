@@ -57,9 +57,51 @@ class PoliciesAndBrandingTests(unittest.TestCase):
             "PromotionsEnabled": False,
             "PromotionalTabsEnabled": False,
             "ShoppingListEnabled": False,
+            "SystemFeaturesDisableMode": "hidden",
+            "SystemFeaturesDisableList": ["camera", "explore", "web_store"],
+            "HideWebStoreIcon": True,
+            "ProjectorEnabled": False,
+            "PinnedLauncherApps": [
+                "mgndgikekgjfcpckkfioiadnlibdjbkf",
+                "fkiggjmkendpmbegkagpmagjepfkpmeb",
+            ],
+            "SearchContentSharingSettings": 2,
+            "LensRegionSearchEnabled": False,
+            "LensDesktopNTPSearchEnabled": False,
+            "LensOnGalleryEnabled": False,
+            "ContextualGoogleIntegrationsEnabled": False,
+            "GoogleLocationServicesEnabled": False,
+            "WallpaperGooglePhotosIntegrationEnabled": False,
+            "EssentialSearchEnabled": False,
+            "UserFeedbackAllowed": False,
+            "GenAIWallpaperSettings": 2,
+            "GenAiChromeOsSmartActionsSettings": 2,
+            "HelpMeReadSettings": 2,
+            "AutofillGenAiSettings": 2,
+            "DevToolsGenAiSettings": 2,
+            "DevToolsGoogleDeveloperProgramProfileAvailability": 2,
         }
         for k, v in expected_degoogle.items():
             self.assertEqual(hardening.get(k), v, f"Unexpected value for {k}")
+
+        disabled_sys_features = hardening.get("SystemFeaturesDisableList", [])
+        for retained in ("print_jobs", "scanning"):
+            self.assertNotIn(
+                retained,
+                disabled_sys_features,
+                f"SystemFeaturesDisableList must retain {retained!r}",
+            )
+
+    def test_chrome_dev_conf_disable_features(self) -> None:
+        chrome_dev = (POLICY_FILES / "chrome_dev.conf").read_text(encoding="utf-8")
+        disable_line = next(
+            (line for line in chrome_dev.splitlines() if line.startswith("--disable-features=")),
+            None,
+        )
+        self.assertIsNotNone(disable_line, "Missing --disable-features= line in chrome_dev.conf")
+        features = disable_line.split("=", 1)[1].split(",")
+        for feature in ("Mall", "Projector", "LensOverlay"):
+            self.assertIn(feature, features, f"Missing {feature!r} in chrome_dev.conf --disable-features=")
 
     def test_hyperv_mouse_conf_invariants(self) -> None:
         text = (HARDENING_FILES / "50-hyperv-mouse.conf").read_text(encoding="utf-8")

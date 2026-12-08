@@ -61,12 +61,58 @@ def check_json_policies(errors: list[str]) -> None:
         "NearbyShareAllowed": False,
         "AllowScreenLock": True,
         "ChromeOsLockOnIdleSuspend": True,
+        "SystemFeaturesDisableMode": "hidden",
+        "SystemFeaturesDisableList": ["camera", "explore", "web_store"],
+        "HideWebStoreIcon": True,
+        "ProjectorEnabled": False,
+        "PinnedLauncherApps": [
+            "mgndgikekgjfcpckkfioiadnlibdjbkf",
+            "fkiggjmkendpmbegkagpmagjepfkpmeb",
+        ],
+        "SearchContentSharingSettings": 2,
+        "LensRegionSearchEnabled": False,
+        "LensDesktopNTPSearchEnabled": False,
+        "LensOnGalleryEnabled": False,
+        "ContextualGoogleIntegrationsEnabled": False,
+        "GoogleLocationServicesEnabled": False,
+        "WallpaperGooglePhotosIntegrationEnabled": False,
+        "EssentialSearchEnabled": False,
+        "UserFeedbackAllowed": False,
+        "GenAIWallpaperSettings": 2,
+        "GenAiChromeOsSmartActionsSettings": 2,
+        "HelpMeReadSettings": 2,
+        "AutofillGenAiSettings": 2,
+        "DevToolsGenAiSettings": 2,
+        "DevToolsGoogleDeveloperProgramProfileAvailability": 2,
     }
     for key, expected_val in expected_policy.items():
         if policy.get(key) != expected_val:
             errors.append(
                 f"Browser policy '{key}' expected {expected_val!r}, got {policy.get(key)!r}"
             )
+
+    disabled_sys_features = policy.get("SystemFeaturesDisableList", [])
+    if isinstance(disabled_sys_features, list):
+        for retained in ("print_jobs", "scanning"):
+            if retained in disabled_sys_features:
+                errors.append(f"SystemFeaturesDisableList must retain '{retained}'")
+
+    chrome_dev_path = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-browser-policy/files/chrome_dev.conf"
+    )
+    chrome_dev_text = chrome_dev_path.read_text(encoding="utf-8")
+    disable_line = next(
+        (line for line in chrome_dev_text.splitlines() if line.startswith("--disable-features=")),
+        None,
+    )
+    if disable_line is None:
+        errors.append("chrome_dev.conf missing --disable-features= line")
+    else:
+        disabled_features = disable_line.split("=", 1)[1].split(",")
+        for feature in ("Mall", "Projector", "LensOverlay"):
+            if feature not in disabled_features:
+                errors.append(f"chrome_dev.conf --disable-features= missing '{feature}'")
 
     vm_policy_path = (
         REPO_ROOT

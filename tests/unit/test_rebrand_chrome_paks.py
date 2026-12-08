@@ -243,7 +243,7 @@ class RebrandCoverageAndCliTests(unittest.TestCase):
                 spec.loader.exec_module(mod)
 
     def test_png_resource_maps_contract(self) -> None:
-        expected_percent_rids = {11280, 37236, 11278, 47220}
+        expected_percent_rids = {11241, 11265, 11278, 11280, 11346, 37236, 47220}
         self.assertEqual(set(MOD.CHROME_100_PNG_MAP.keys()), expected_percent_rids)
         self.assertEqual(set(MOD.CHROME_200_PNG_MAP.keys()), expected_percent_rids)
         self.assertEqual(
@@ -257,6 +257,12 @@ class RebrandCoverageAndCliTests(unittest.TestCase):
                 self.assertEqual(len(size), 2)
                 self.assertGreater(size[0], 0)
                 self.assertGreater(size[1], 0)
+        self.assertEqual(MOD.CHROME_100_PNG_MAP[11241], ("icon_16.png", (16, 16)))
+        self.assertEqual(MOD.CHROME_200_PNG_MAP[11241], ("icon_32.png", (32, 32)))
+        self.assertEqual(MOD.CHROME_100_PNG_MAP[11265], ("icon_80.png", (80, 80)))
+        self.assertEqual(MOD.CHROME_200_PNG_MAP[11265], ("icon_160.png", (160, 160)))
+        self.assertEqual(MOD.CHROME_100_PNG_MAP[11346], ("wordmark_90x34.png", (90, 34)))
+        self.assertEqual(MOD.CHROME_200_PNG_MAP[11346], ("wordmark_180x68.png", (180, 68)))
         self.assertEqual(MOD.CHROME_100_PNG_MAP[47220], ("avatar_384.png", (384, 384)))
         self.assertEqual(MOD.CHROME_200_PNG_MAP[47220], ("avatar_384.png", (384, 384)))
 

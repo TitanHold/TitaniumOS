@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -213,16 +214,52 @@ class ShellBehaviorTests(unittest.TestCase):
         ).stdout
         self.assertIn('"acceleration": false', p_empty)
         self.assertIn('"restore_on_startup": 4', p_empty)
+        empty_obj = json.loads(p_empty)
+        self.assertEqual(empty_obj["default_search_provider"], {"enabled": True})
+        self.assertEqual(
+            empty_obj["default_search_provider_data"]["template_url_data"],
+            {
+                "short_name": "DuckDuckGo",
+                "keyword": "ddg",
+                "url": "https://duckduckgo.com/?q={searchTerms}",
+                "favicon_url": "https://duckduckgo.com/favicon.ico",
+                "prepopulate_id": 92,
+                "safe_for_autoreplace": True,
+                "is_active": 1,
+            },
+        )
 
+        custom_search_data = {
+            "template_url_data": {
+                "short_name": "CustomSearch",
+                "keyword": "cs",
+                "url": "https://example.org/?q={searchTerms}",
+                "favicon_url": "https://example.org/favicon.ico",
+                "prepopulate_id": 0,
+                "safe_for_autoreplace": False,
+                "is_active": 1,
+            }
+        }
+        custom_input = json.dumps(
+            {
+                "homepage": "https://duckduckgo.com",
+                "settings": {"mouse": {"acceleration": True}},
+                "default_search_provider": {"enabled": False},
+                "default_search_provider_data": custom_search_data,
+            }
+        )
         p_existing = subprocess.run(
             ["jq", "--arg", "start_url", "file:///start.html", prefs_jq],
-            input='{"homepage":"https://duckduckgo.com","settings":{"mouse":{"acceleration":true}}}',
+            input=custom_input,
             text=True,
             capture_output=True,
             check=True,
         ).stdout
         self.assertIn('"homepage": "https://duckduckgo.com"', p_existing)
         self.assertIn('"acceleration": true', p_existing)
+        existing_obj = json.loads(p_existing)
+        self.assertEqual(existing_obj["default_search_provider"], {"enabled": False})
+        self.assertEqual(existing_obj["default_search_provider_data"], custom_search_data)
 
         # Invalid JSON guard
         bad = subprocess.run(

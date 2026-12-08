@@ -66,6 +66,33 @@
   "LensOverlaySettings": 1,
   "GenAiDefaultSettings": 2,
   "HelpMeWriteSettings": 2,
+  "SystemFeaturesDisableMode": "hidden",
+  "SystemFeaturesDisableList": [
+    "camera",
+    "explore",
+    "web_store"
+  ],
+  "HideWebStoreIcon": true,
+  "ProjectorEnabled": false,
+  "PinnedLauncherApps": [
+    "mgndgikekgjfcpckkfioiadnlibdjbkf",
+    "fkiggjmkendpmbegkagpmagjepfkpmeb"
+  ],
+  "SearchContentSharingSettings": 2,
+  "LensRegionSearchEnabled": false,
+  "LensDesktopNTPSearchEnabled": false,
+  "LensOnGalleryEnabled": false,
+  "ContextualGoogleIntegrationsEnabled": false,
+  "GoogleLocationServicesEnabled": false,
+  "WallpaperGooglePhotosIntegrationEnabled": false,
+  "EssentialSearchEnabled": false,
+  "UserFeedbackAllowed": false,
+  "GenAIWallpaperSettings": 2,
+  "GenAiChromeOsSmartActionsSettings": 2,
+  "HelpMeReadSettings": 2,
+  "AutofillGenAiSettings": 2,
+  "DevToolsGenAiSettings": 2,
+  "DevToolsGoogleDeveloperProgramProfileAvailability": 2,
   "SSLVersionMin": "tls1.2",
   "PostQuantumKeyAgreementEnabled": true
 }

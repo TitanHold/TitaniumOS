@@ -16,18 +16,26 @@ PAK_VERSION = 5
 UTF8_ENCODING = 1
 
 # Exact resource IDs verified on Ash-Chrome R161 (amd64-titanium)
-# 11278/11280/37236 are Ash shelf / browser icons; 47220 is IDR_LOGIN_DEFAULT_USER.
+# 11278/11280/37236 are Ash shelf / browser icons; 11241 is the Google-colored
+# 3x3 Apps shortcut icon; 11265 is the Google Play logo; 11346 is the Google
+# wordmark; 47220 is IDR_LOGIN_DEFAULT_USER.
 CHROME_100_PNG_MAP = {
-    11280: ("icon_16.png", (16, 16)),
-    37236: ("icon_16.png", (16, 16)),
+    11241: ("icon_16.png", (16, 16)),
+    11265: ("icon_80.png", (80, 80)),
     11278: ("icon_32.png", (32, 32)),
+    11280: ("icon_16.png", (16, 16)),
+    11346: ("wordmark_90x34.png", (90, 34)),
+    37236: ("icon_16.png", (16, 16)),
     47220: ("avatar_384.png", (384, 384)),  # IDR_LOGIN_DEFAULT_USER
 }
 
 CHROME_200_PNG_MAP = {
-    11280: ("icon_32.png", (32, 32)),
-    37236: ("icon_32.png", (32, 32)),
+    11241: ("icon_32.png", (32, 32)),
+    11265: ("icon_160.png", (160, 160)),
     11278: ("icon_64.png", (64, 64)),
+    11280: ("icon_32.png", (32, 32)),
+    11346: ("wordmark_180x68.png", (180, 68)),
+    37236: ("icon_32.png", (32, 32)),
     47220: ("avatar_384.png", (384, 384)),  # IDR_LOGIN_DEFAULT_USER
 }
 

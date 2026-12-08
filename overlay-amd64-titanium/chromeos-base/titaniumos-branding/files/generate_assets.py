@@ -150,10 +150,28 @@ def generate_logos_and_avatar(out_dir: Path, mark_svg: Path, favicon_svg: Path) 
     logo_dir.mkdir(parents=True, exist_ok=True)
 
     # Product logos: use favicon.svg for 16px/24px crispness, titanium-mark.svg for >=32px
-    for size in (16, 24, 32, 48, 64, 96, 128, 192, 256, 512):
+    for size in (16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256, 512):
         src_svg = favicon_svg if size <= 24 else mark_svg
         img = render_svg_rgba(src_svg, size, size)
         img.save(logo_dir / f"icon_{size}.png", format="PNG", optimize=True)
+
+    # TitaniumOS wordmark PNGs (replaces Google wordmark rid=11346 in 100%/200% paks)
+    wordmark_svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 34" width="90" height="34" fill="none">'
+        f'<g transform="translate(1, 6) scale(0.34375)">'
+        f'<polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="{PRIMARY_HEX}" stroke="{ACCENT_HEX}" stroke-width="3"/>'
+        f'<polygon points="32,12 49,22 49,42 32,52 15,42 15,22" fill="{SURFACE_HEX}" stroke="{MUTED_HEX}" stroke-width="2"/>'
+        f'<path d="M21 25h22v4.5h-8.5V43h-5V29.5H21V25z" fill="{INK_HEX}"/>'
+        f'<circle cx="43.5" cy="39.5" r="2.5" fill="{OK_HEX}"/>'
+        f'</g>'
+        f'<text x="24" y="20.5" fill="{ACCENT_HEX}" '
+        f'font-family="DejaVu Sans, Liberation Sans, Noto Sans, sans-serif" '
+        f'font-size="9.8" font-weight="700" letter-spacing="-0.25">TitaniumOS</text>'
+        f'</svg>\n'
+    )
+    for w, h, out_name in [(90, 34, "wordmark_90x34.png"), (180, 68, "wordmark_180x68.png")]:
+        img = render_svg_bytes_rgba(wordmark_svg, w, h)
+        img.save(logo_dir / out_name, format="PNG", optimize=True)
 
     # product_logo_48.png alias
     (logo_dir / "product_logo_48.png").write_bytes((logo_dir / "icon_48.png").read_bytes())
