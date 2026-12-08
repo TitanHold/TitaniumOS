@@ -17,4 +17,6 @@ crash-*
 leak-*
 timeout-*
 oom-*
+.hypothesis/
+.pytest_cache/
 

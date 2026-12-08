@@ -130,6 +130,14 @@ class PoliciesAndBrandingTests(unittest.TestCase):
                 self.assertTrue(svg_path.is_file(), f"Missing {svg_path}")
                 ET.fromstring(svg_path.read_text(encoding="utf-8"))
 
+    def test_start_page_chrome_urls_and_no_broken_links(self) -> None:
+        html = (BRANDING_FILES / "start/index.html").read_text(encoding="utf-8")
+        self.assertNotIn('href="chrome://', html)
+        self.assertNotIn("http://", html)
+        self.assertNotIn("https://", html)
+        for url in ("chrome://os-settings", "chrome://settings", "chrome://version"):
+            self.assertIn(url, html)
+
 
 if __name__ == "__main__":
     unittest.main()

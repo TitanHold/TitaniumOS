@@ -54,9 +54,38 @@ if [[ -z "${VERSION}" ]]; then
   exit 2
 fi
 
+if [[ ! "${VERSION}" =~ ^[A-Za-z0-9._-]+$ || "${VERSION}" == "." || "${VERSION}" == *".."* ]]; then
+  echo "Error: invalid --version '${VERSION}' (allowed: [A-Za-z0-9._-]+ without '..')" >&2
+  exit 2
+fi
+
 if [[ -z "${OUT_DIR}" ]]; then
   OUT_DIR="/tmp/titaniumos-archive-${VERSION}"
 fi
+
+out_norm="${OUT_DIR}"
+while [[ "${out_norm}" == */ && "${out_norm}" != "/" ]]; do
+  out_norm="${out_norm%/}"
+done
+home_norm="${HOME:-}"
+while [[ "${home_norm}" == */ && "${home_norm}" != "/" ]]; do
+  home_norm="${home_norm%/}"
+done
+if [[ "${OUT_DIR}" =~ ^/+$ ]] \
+   || [[ "${out_norm}" == "/" || "${out_norm}" == "." || "${out_norm}" == ".." ]] \
+   || [[ "${OUT_DIR}" =~ (^|/)\.\.(/|$) ]] \
+   || [[ -n "${home_norm}" && "${out_norm}" == "${home_norm}" ]]; then
+  echo "Error: refusing dangerous --out-dir '${OUT_DIR}'" >&2
+  exit 2
+fi
+
+VHDX_TMP=""
+cleanup_tmp() {
+  if [[ -n "${VHDX_TMP:-}" ]]; then
+    rm -f "${VHDX_TMP}"
+  fi
+}
+trap cleanup_tmp EXIT
 
 IMG_DIR="${CROS_ROOT}/src/build/images/amd64-titanium/latest"
 RAW_BIN="${IMG_DIR}/titaniumos-${VERSION}-amd64-titanium.bin"
@@ -133,6 +162,7 @@ if [[ "${WITH_VHDX}" == "true" ]]; then
   qemu-img check "${VHDX_TMP}"
   zstd -T0 -3 -q -f "${VHDX_TMP}" -o "${VHDX_TMP}.zst"
   rm -f "${VHDX_TMP}"
+  VHDX_TMP=""
 fi
 
 GIT_SHA=""

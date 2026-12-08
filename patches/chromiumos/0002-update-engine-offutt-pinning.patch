@@ -26,12 +26,14 @@ index 2dc1f7ab..8e5356c4 100644
  
  // A prefix added to the path, used for testing.
  const char* root_prefix = nullptr;
-@@ -95,21 +96,38 @@ ImageProperties LoadImageProperties() {
+@@ -95,21 +96,40 @@ ImageProperties LoadImageProperties() {
      LoadLsbRelease(LsbReleaseSource::kStateful, &lsb_release);
    }
  
 +  brillo::KeyValueStore titaniumos_conf;
-+  titaniumos_conf.Load(base::FilePath(kTitaniumOsUpdateEngineConf));
++  titaniumos_conf.Load(base::FilePath(
++      root_prefix ? std::string(root_prefix) + kTitaniumOsUpdateEngineConf
++                  : kTitaniumOsUpdateEngineConf));
 +  std::string default_app_id = constants::kTitaniumOsDefaultAppId;
 +  std::string conf_val;
 +  if (titaniumos_conf.GetString("APPID", &conf_val) && !conf_val.empty()) {
@@ -170,7 +172,7 @@ index 07674e89..dce5ded3 100644
    auto* update_attempter = system_state->update_attempter();
    bool interactive = params->interactive() || !update_attempter->IsUpdating();
    http_fetcher_->SetHeader(kXGoogleUpdateInteractivity,
-@@ -490,6 +511,218 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
+@@ -490,6 +511,251 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
    }
  }
  
@@ -191,6 +193,34 @@ index 07674e89..dce5ded3 100644
 +using EvpSignaturePtr =
 +    std::unique_ptr<EVP_SIGNATURE, decltype(&EVP_SIGNATURE_free)>;
 +using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
++
++bool IsAllowedOffuttUrl(const std::string& url) {
++  return url.rfind("https://offutt.ca/", 0) == 0;
++}
++
++bool VerifyOffuttPayloadDownloadUrls(const OmahaResponse& response) {
++  if (response.packages.empty()) {
++    LOG(ERROR) << "Offutt URL verification failed: empty payload package list.";
++    return false;
++  }
++  for (size_t pkg_idx = 0; pkg_idx < response.packages.size(); ++pkg_idx) {
++    const auto& pkg = response.packages[pkg_idx];
++    if (pkg.payload_urls.empty()) {
++      LOG(ERROR)
++          << "Offutt URL verification failed: empty payload download URL list on package "
++          << pkg_idx << ".";
++      return false;
++    }
++    for (const auto& payload_url : pkg.payload_urls) {
++      if (!IsAllowedOffuttUrl(payload_url)) {
++        LOG(ERROR) << "Refusing non-Offutt payload download URL on package "
++                   << pkg_idx << ": " << payload_url;
++        return false;
++      }
++    }
++  }
++  return true;
++}
 +
 +bool ShouldRequireOffuttPqc() {
 +  // Fail closed: require hybrid Ed25519 + ML-DSA-87 verification unless
@@ -291,6 +321,11 @@ index 07674e89..dce5ded3 100644
 +    LOG(ERROR) << "Offutt PQC verification failed: unable to parse pinned public keys.";
 +    return false;
 +  }
++  if (!(EVP_PKEY_is_a(ed_pkey.get(), "ED25519") == 1 &&
++        EVP_PKEY_is_a(ml_pkey.get(), "ML-DSA-87") == 1)) {
++    LOG(ERROR) << "Offutt PQC verification failed: unexpected pinned public key type.";
++    return false;
++  }
 +
 +  for (size_t pkg_idx = 0; pkg_idx < app.packages.size(); ++pkg_idx) {
 +    const auto& pkg = app.packages[pkg_idx];
@@ -389,11 +424,16 @@ index 07674e89..dce5ded3 100644
  bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
    if (parser_data_.apps.empty()) {
      completer->set_code(ErrorCode::kOmahaResponseInvalid);
-@@ -585,6 +818,15 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -585,6 +851,20 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
      }
    }
  
 +  if (response_.update_exists) {
++    if (!VerifyOffuttPayloadDownloadUrls(response_)) {
++      LOG(ERROR) << "Rejecting update response: payload download URL pinning failed.";
++      completer->set_code(ErrorCode::kOmahaResponseInvalid);
++      return false;
++    }
 +    if (platform_app == parser_data_.apps.end() ||
 +        !VerifyOffuttHybridPqcResponse(*platform_app)) {
 +      LOG(ERROR) << "Rejecting update response: Offutt hybrid PQC verification failed.";
@@ -405,7 +445,7 @@ index 07674e89..dce5ded3 100644
    return true;
  }
  
-@@ -807,15 +1049,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
+@@ -807,15 +1087,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
      return;
    }
  

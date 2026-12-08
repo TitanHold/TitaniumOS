@@ -13,19 +13,37 @@ if command -v dbus-send >/dev/null 2>&1; then
     string:"WiFi.ScanMACPolicy" variant:string:"Random" >/dev/null 2>&1 || true
 fi
 
+SYS_CLASS_NET="${SYS_CLASS_NET:-/sys/class/net}"
+
 shopt -s nullglob
-for iface_path in /sys/class/net/*; do
+for iface_path in "${SYS_CLASS_NET}"/*; do
   iface="$(basename "${iface_path}")"
   if [ -d "${iface_path}/wireless" ] || [ -d "${iface_path}/phy80211" ]; then
     operstate="$(cat "${iface_path}/operstate" 2>/dev/null || echo "unknown")"
     if [ "${operstate}" != "up" ]; then
+      flags_raw="$(cat "${iface_path}/flags" 2>/dev/null || echo "0x0")"
+      flags_hex="${flags_raw//[[:space:]]/}"
+      was_up=0
+      if [[ "${flags_hex}" =~ ^0[xX]([0-9a-fA-F]+)$ ]]; then
+        if (( (16#${BASH_REMATCH[1]} & 0x1) != 0 )); then
+          was_up=1
+        fi
+      elif [[ "${flags_hex}" =~ ^[0-9]+$ ]]; then
+        if (( (10#${flags_hex} & 0x1) != 0 )); then
+          was_up=1
+        fi
+      fi
       # Generate random locally-administered unicast MAC: x2:xx:xx:xx:xx:xx
-      b0="$(printf '%02x' $(( (0x$(od -An -N1 -tx1 /dev/urandom | tr -d ' ') & 0xFC) | 0x02 )) )"
+      b0="$(printf '%02x' $(( (0x$(od -An -N1 -tx1 /dev/urandom | tr -d '[:space:]') & 0xFC) | 0x02 )) )"
       rest="$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n' | sed 's/../:&/g')"
       rand_mac="${b0}${rest}"
-      ip link set dev "${iface}" down >/dev/null 2>&1 || true
+      if [ "${was_up}" -eq 1 ]; then
+        ip link set dev "${iface}" down >/dev/null 2>&1 || true
+      fi
       ip link set dev "${iface}" address "${rand_mac}" >/dev/null 2>&1 || true
-      ip link set dev "${iface}" up >/dev/null 2>&1 || true
+      if [ "${was_up}" -eq 1 ]; then
+        ip link set dev "${iface}" up >/dev/null 2>&1 || true
+      fi
     fi
   fi
 done

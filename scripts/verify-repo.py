@@ -519,7 +519,14 @@ def check_pqc_defenses(errors: list[str]) -> None:
     patch_text = (
         REPO_ROOT / "patches/chromiumos/0002-update-engine-offutt-pinning.patch"
     ).read_text(encoding="utf-8")
-    for token in ("kOffuttCatalogMlDsa87KeyPath", "require_pqc_hybrid_sig_"):
+    for token in (
+        "kOffuttCatalogMlDsa87KeyPath",
+        "require_pqc_hybrid_sig_",
+        "VerifyOffuttPayloadDownloadUrls",
+        'EVP_PKEY_is_a(ed_pkey.get(), "ED25519") == 1',
+        'EVP_PKEY_is_a(ml_pkey.get(), "ML-DSA-87") == 1',
+        "std::string(root_prefix) + kTitaniumOsUpdateEngineConf",
+    ):
         if token not in patch_text:
             errors.append(f"0002-update-engine-offutt-pinning.patch missing {token}")
 

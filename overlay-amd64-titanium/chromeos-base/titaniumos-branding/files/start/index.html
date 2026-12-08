@@ -63,19 +63,52 @@
       grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
       gap: 0.75rem;
     }
-    a.card {
-      display: block;
+    .card {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
       padding: 0.9rem 1rem;
       background: var(--surface-alt);
       border: 1px solid var(--border);
       border-radius: 8px;
       color: var(--ink);
-      text-decoration: none;
       transition: border-color 0.15s ease;
     }
-    a.card:hover { border-color: var(--accent); }
+    .card:hover { border-color: var(--accent); }
     .card strong { display: block; font-size: 0.95rem; color: var(--accent); }
-    .card span { display: block; margin-top: 0.25rem; font-size: 0.82rem; color: var(--ink-muted); }
+    .card .desc { display: block; font-size: 0.82rem; color: var(--ink-muted); }
+    .url-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.45rem;
+      margin-top: 0.25rem;
+      padding: 0.3rem 0.45rem;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    .url-row code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      color: var(--ink);
+      user-select: all;
+      -webkit-user-select: all;
+      overflow-wrap: anywhere;
+    }
+    .copy-btn {
+      flex-shrink: 0;
+      padding: 0.2rem 0.5rem;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--accent);
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--accent); }
+    .card .hint { font-size: 0.75rem; color: var(--ink-muted); }
   </style>
 </head>
 <body>
@@ -89,19 +122,68 @@
     </div>
     <div class="pill"><span class="dot"></span>Verified dm-verity rootfs &middot; Zero telemetry</div>
     <div class="grid">
-      <a class="card" href="chrome://os-settings">
+      <div class="card">
         <strong>System Settings</strong>
-        <span>Network, display, security &amp; OS status</span>
-      </a>
-      <a class="card" href="chrome://settings">
+        <span class="desc">Network, display, security &amp; OS status</span>
+        <div class="url-row">
+          <code>chrome://os-settings</code>
+          <button type="button" class="copy-btn" data-copy="chrome://os-settings">Copy</button>
+        </div>
+        <span class="hint">Open in address bar</span>
+      </div>
+      <div class="card">
         <strong>Browser Settings</strong>
-        <span>Privacy, DNS-over-HTTPS &amp; site controls</span>
-      </a>
-      <a class="card" href="chrome://version">
+        <span class="desc">Privacy, DNS-over-HTTPS &amp; site controls</span>
+        <div class="url-row">
+          <code>chrome://settings</code>
+          <button type="button" class="copy-btn" data-copy="chrome://settings">Copy</button>
+        </div>
+        <span class="hint">Open in address bar</span>
+      </div>
+      <div class="card">
         <strong>Build &amp; Version</strong>
-        <span>Inspect runtime build &amp; command line</span>
-      </a>
+        <span class="desc">Inspect runtime build &amp; command line</span>
+        <div class="url-row">
+          <code>chrome://version</code>
+          <button type="button" class="copy-btn" data-copy="chrome://version">Copy</button>
+        </div>
+        <span class="hint">Open in address bar</span>
+      </div>
     </div>
   </main>
+  <script>
+    (function () {
+      function fallbackCopy(text) {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); } catch (e) {}
+        document.body.removeChild(ta);
+      }
+      document.querySelectorAll(".copy-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var val = btn.getAttribute("data-copy") || "";
+          if (!val) return;
+          var markCopied = function () {
+            btn.textContent = "Copied";
+            window.setTimeout(function () { btn.textContent = "Copy"; }, 1500);
+          };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(val).then(markCopied, function () {
+              fallbackCopy(val);
+              markCopied();
+            });
+          } else {
+            fallbackCopy(val);
+            markCopied();
+          }
+        });
+      });
+    })();
+  </script>
 </body>
 </html>

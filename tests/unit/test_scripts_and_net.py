@@ -60,7 +60,7 @@ class ScriptsAndNetTests(unittest.TestCase):
 
         # Exercise MAC format generation expression from randomize-mac.sh
         mac_gen = (
-            "b0=\"$(printf '%02x' $(( (0x$(od -An -N1 -tx1 /dev/urandom | tr -d ' ') & 0xFC) | 0x02 )) )\"; "
+            "b0=\"$(printf '%02x' $(( (0x$(od -An -N1 -tx1 /dev/urandom | tr -d '[:space:]') & 0xFC) | 0x02 )) )\"; "
             "rest=\"$(od -An -N5 -tx1 /dev/urandom | tr -d ' \\n' | sed 's/../:&/g')\"; "
             "echo \"${b0}${rest}\""
         )
@@ -75,13 +75,25 @@ class ScriptsAndNetTests(unittest.TestCase):
         first_octet = int(mac.split(":", 1)[0], 16)
         self.assertEqual(first_octet & 0x03, 0x02)
 
-        # Run randomize-mac.sh safely with stubbed dbus-send in PATH
+        # Run randomize-mac.sh safely with stubbed dbus-send, ip, and mock sysfs net interfaces
         with tempfile.TemporaryDirectory() as td:
-            bin_dir = Path(td) / "bin"
+            root = Path(td)
+            bin_dir = root / "bin"
             bin_dir.mkdir()
+            ip_log = root / "ip_calls.log"
             _make_executable(bin_dir / "dbus-send", "#!/bin/sh\nexit 0\n")
+            _make_executable(bin_dir / "ip", f"#!/bin/sh\necho \"$*\" >> '{ip_log}'\nexit 0\n")
+
+            sys_net = root / "sys_class_net"
+            for iface, flags in (("wlan_up", "0x1003\n"), ("wlan_down", "0x1002\n")):
+                iface_dir = sys_net / iface
+                (iface_dir / "wireless").mkdir(parents=True)
+                (iface_dir / "operstate").write_text("down\n", encoding="utf-8")
+                (iface_dir / "flags").write_text(flags, encoding="utf-8")
+
             env = os.environ.copy()
             env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["SYS_CLASS_NET"] = str(sys_net)
             run_res = subprocess.run(
                 ["bash", str(RANDOMIZE_MAC_SH)],
                 env=env,
@@ -89,6 +101,23 @@ class ScriptsAndNetTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(run_res.returncode, 0, run_res.stderr)
+
+            ip_calls = ip_log.read_text(encoding="utf-8").splitlines()
+            up_calls = [c for c in ip_calls if "dev wlan_up " in c]
+            down_calls = [c for c in ip_calls if "dev wlan_down " in c]
+
+            self.assertEqual(len(up_calls), 3, f"Unexpected wlan_up calls: {up_calls}")
+            self.assertEqual(up_calls[0], "link set dev wlan_up down")
+            m_up = re.fullmatch(r"link set dev wlan_up address ([0-9a-f]{2}(?::[0-9a-f]{2}){5})", up_calls[1])
+            self.assertIsNotNone(m_up, f"Bad wlan_up address call: {up_calls[1]}")
+            self.assertEqual(int(m_up.group(1).split(":", 1)[0], 16) & 0x03, 0x02)
+            self.assertEqual(up_calls[2], "link set dev wlan_up up")
+
+            self.assertEqual(len(down_calls), 1, f"Unexpected wlan_down calls: {down_calls}")
+            m_dn = re.fullmatch(r"link set dev wlan_down address ([0-9a-f]{2}(?::[0-9a-f]{2}){5})", down_calls[0])
+            self.assertIsNotNone(m_dn, f"Bad wlan_down address call: {down_calls[0]}")
+            self.assertEqual(int(m_dn.group(1).split(":", 1)[0], 16) & 0x03, 0x02)
+            self.assertFalse(any(c.endswith(" up") for c in down_calls), f"Must not bring up wlan_down: {down_calls}")
 
     def test_apply_patches_dry_run_and_optional_guards(self) -> None:
         help_res = subprocess.run(
@@ -212,6 +241,27 @@ class ScriptsAndNetTests(unittest.TestCase):
         )
         self.assertEqual(no_ver.returncode, 2)
 
+        for bad_ver in ("../evil", "1.0/2", "1.0 bad", "..", "."):
+            bad_v_res = subprocess.run(
+                ["bash", str(PACKAGE_ARCHIVE_SH), "--version", bad_ver],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_v_res.returncode, 2, f"Expected exit 2 for bad --version {bad_ver!r}")
+
+        with tempfile.TemporaryDirectory() as home_td:
+            fake_home = Path(home_td)
+            (fake_home / "keep.txt").write_text("do-not-delete\n", encoding="utf-8")
+            for bad_out in ("/", ".", "..", "/tmp/../etc", "/tmp/foo/..", str(fake_home)):
+                bad_o_res = subprocess.run(
+                    ["bash", str(PACKAGE_ARCHIVE_SH), "--version", "2026.12.08.0", "--out-dir", bad_out],
+                    env={**os.environ, "HOME": str(fake_home)},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(bad_o_res.returncode, 2, f"Expected exit 2 for dangerous --out-dir {bad_out!r}")
+            self.assertTrue((fake_home / "keep.txt").is_file())
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ver = "2026.12.08.0"
@@ -321,6 +371,39 @@ class ScriptsAndNetTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
+
+            # Verify EXIT trap cleanup_tmp() removes partial VHDX_TMP on early failure during --with-vhdx
+            _make_executable(
+                bin_dir / "qemu-img",
+                "#!/usr/bin/env bash\n"
+                "if [ \"$1\" = \"convert\" ]; then\n"
+                "  touch \"${@: -1}\"\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+            )
+            vhdx_fail = subprocess.run(
+                [
+                    "bash",
+                    str(PACKAGE_ARCHIVE_SH),
+                    "--version",
+                    ver,
+                    "--with-vhdx",
+                    "--cros-root",
+                    str(cros_root),
+                    "--offutt-out",
+                    str(offutt_out),
+                    "--keys-dir",
+                    str(keys_dir),
+                    "--out-dir",
+                    str(out_dir),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(vhdx_fail.returncode, 0)
+            self.assertFalse((out_dir / f"builds/titaniumos-{ver}-amd64-titanium.vhdx").exists())
 
     @unittest.skipUnless(shutil.which("openssl") and shutil.which("ssh-keygen"), "requires openssl and ssh-keygen")
     def test_generate_and_encrypt_keys_roundtrip_and_ssh_verify(self) -> None:

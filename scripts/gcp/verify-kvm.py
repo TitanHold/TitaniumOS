@@ -1225,6 +1225,7 @@ def main() -> int:
         required_hardening = [
             "nft_table_titaniumos_fw=ACTIVE",
             "nft_policy_drop=ACTIVE",
+            "nft_egress_guards=ACTIVE",
             "service=chronyd status=RUNNING",
             "service=usbguard status=RUNNING",
             "usbguard_rules=PRESENT",

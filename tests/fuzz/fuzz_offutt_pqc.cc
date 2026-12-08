@@ -207,7 +207,7 @@ bool VerifyEd25519WithSpkiPem(const std::string &ed_pem,
     if (!bio) return false;
     EvpPkeyPtr pkey(PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr), &EVP_PKEY_free);
     EvpMdCtxPtr ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
-    if (!pkey || !ctx) return false;
+    if (!pkey || !ctx || EVP_PKEY_is_a(pkey.get(), "ED25519") != 1) return false;
     if (EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, pkey.get()) != 1)
         return false;
     return EVP_DigestVerify(
@@ -240,7 +240,7 @@ bool VerifyMlDsa87WithPem(const std::string &ml_pem,
             nullptr, "ML-DSA-87", nullptr,
             reinterpret_cast<const uint8_t *>(raw.data()), raw.size()));
     }
-    if (!ml_pkey) {
+    if (!ml_pkey || EVP_PKEY_is_a(ml_pkey.get(), "ML-DSA-87") != 1) {
         return false;
     }
     EvpPkeyCtxPtr ml_ctx(
@@ -267,12 +267,15 @@ bool VerifyMlDsa87WithPem(const std::string &ml_pem,
 #endif
 
 struct MockPackage {
+    std::string name;
     std::string hash;
     std::string size;
+    std::vector<std::string> payload_urls;
 };
 
 struct MockOmahaAttrs {
     std::string update_url;
+    std::vector<std::string> url_codebases;
     std::vector<MockPackage> packages;
     std::string action_sha256;
     std::string offutt_sha512;
@@ -375,10 +378,16 @@ void ParseOmahaXmlFragment(const std::string &xml, MockOmahaAttrs *out) {
             attrs[key] = std::move(val);
         }
 
-        if (tag == "package") {
+        if (tag == "url") {
+            if (auto c_it = attrs.find("codebase"); c_it != attrs.end()) {
+                out->url_codebases.push_back(c_it->second);
+            }
+        } else if (tag == "package") {
             MockPackage pkg;
+            auto n_it = attrs.find("name");
             auto h_it = attrs.find("hash");
             auto s_it = attrs.find("size");
+            if (n_it != attrs.end()) pkg.name = n_it->second;
             if (h_it != attrs.end()) pkg.hash = h_it->second;
             if (s_it != attrs.end()) pkg.size = s_it->second;
             out->packages.push_back(std::move(pkg));
@@ -406,16 +415,31 @@ void ParseOmahaXmlFragment(const std::string &xml, MockOmahaAttrs *out) {
             i = gt + 1;
         }
     }
+    for (auto &pkg : out->packages) {
+        for (const auto &codebase : out->url_codebases) {
+            if (!codebase.empty()) {
+                pkg.payload_urls.push_back(codebase + pkg.name);
+            }
+        }
+    }
 }
 
 bool VerifyOffuttAttrsSimulated(const MockOmahaAttrs &a) {
-    if (!ShouldRequireOffuttPqcSimulated(a.conf_present, a.conf_text)) {
-        return true;
-    }
     if (!IsAllowedOffuttUpdateUrl(a.update_url))
         return false;
     if (a.packages.empty())
         return false;
+    for (const auto &pkg : a.packages) {
+        if (pkg.payload_urls.empty())
+            return false;
+        for (const auto &url : pkg.payload_urls) {
+            if (!IsAllowedOffuttUpdateUrl(url))
+                return false;
+        }
+    }
+    if (!ShouldRequireOffuttPqcSimulated(a.conf_present, a.conf_text)) {
+        return true;
+    }
     if (a.offutt_sha512.empty() || a.sig_ed25519.empty() || a.sig_mldsa87.empty())
         return false;
 
@@ -523,16 +547,22 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     // Omaha XML attribute boundary parsing (including multi-package & malformed quotes)
     MockOmahaAttrs xml_attrs;
     ParseOmahaXmlFragment(
-        "<response><app><manifest version=\"2026.12.08.0\"><packages>"
-        "<package hash=\"h1\" size=\"1024\"/>"
-        "<package hash='h2' size='2048'/>"
+        "<response><app><updatecheck status=\"ok\"><urls>"
+        "<url codebase=\"https://offutt.ca/payloads/\"/>"
+        "</urls><manifest version=\"2026.12.08.0\"><packages>"
+        "<package name=\"p1.bin\" hash=\"h1\" size=\"1024\"/>"
+        "<package name='p2.bin' hash='h2' size='2048'/>"
         "</packages><actions><action event=\"postinstall\" sha256=\"h1\" "
         "OffuttSha512=\"s512\" OffuttSignatureEd25519=\"sed\" "
-        "OffuttSignatureMlDsa87=\"sml\"/></actions></manifest></app></response>",
+        "OffuttSignatureMlDsa87=\"sml\"/></actions></manifest></updatecheck></app></response>",
         &xml_attrs);
     assert(xml_attrs.packages.size() == 2);
     assert(xml_attrs.packages[0].hash == "h1" && xml_attrs.packages[0].size == "1024");
+    assert(xml_attrs.packages[0].payload_urls.size() == 1 &&
+           xml_attrs.packages[0].payload_urls[0] == "https://offutt.ca/payloads/p1.bin");
     assert(xml_attrs.packages[1].hash == "h2" && xml_attrs.packages[1].size == "2048");
+    assert(xml_attrs.packages[1].payload_urls.size() == 1 &&
+           xml_attrs.packages[1].payload_urls[0] == "https://offutt.ca/payloads/p2.bin");
     assert(xml_attrs.action_sha256 == "h1");
     assert(xml_attrs.offutt_sha512 == "s512");
     assert(xml_attrs.sig_ed25519 == "sed");
@@ -610,7 +640,8 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     // Multi-package fail-closed verification checks
     MockOmahaAttrs base_attrs;
     base_attrs.update_url = "https://offutt.ca/service/update2";
-    base_attrs.packages = {{Base64Encode(sha256_32), "1"}};
+    base_attrs.packages = {{"payload.bin", Base64Encode(sha256_32), "1",
+                            {"https://offutt.ca/payloads/payload.bin"}}};
     base_attrs.action_sha256 = Base64Encode(sha256_32);
     base_attrs.offutt_sha512 = Base64Encode(sha512_64);
     base_attrs.sig_ed25519 = Base64Encode(sig);
@@ -618,6 +649,48 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     base_attrs.ed_pem = pub_pem;
     base_attrs.ml_pem = ml_pem_in_use;
     assert(VerifyOffuttAttrsSimulated(base_attrs));
+
+    // Reject non-Offutt payload download URLs (including secondary mirror URLs)
+    MockOmahaAttrs bad_dl_url = base_attrs;
+    bad_dl_url.packages[0].payload_urls = {"https://evil.example/payload.bin"};
+    assert(!VerifyOffuttAttrsSimulated(bad_dl_url));
+    bad_dl_url.packages[0].payload_urls = {"https://offutt.ca.evil.com/payload.bin"};
+    assert(!VerifyOffuttAttrsSimulated(bad_dl_url));
+    bad_dl_url.packages[0].payload_urls = {"http://offutt.ca/payload.bin"};
+    assert(!VerifyOffuttAttrsSimulated(bad_dl_url));
+    bad_dl_url.packages[0].payload_urls = {
+        "https://offutt.ca/payloads/payload.bin",
+        "https://mirror.evil.example/payload.bin"};
+    assert(!VerifyOffuttAttrsSimulated(bad_dl_url));
+
+    // Reject empty payload download URL list
+    MockOmahaAttrs empty_dl_urls = base_attrs;
+    empty_dl_urls.packages[0].payload_urls.clear();
+    assert(!VerifyOffuttAttrsSimulated(empty_dl_urls));
+
+    // Reject wrong key type via explicit EVP_PKEY_is_a checks
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> ec_kp(
+        EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256"), &EVP_PKEY_free);
+    assert(ec_kp != nullptr);
+    assert(EVP_PKEY_is_a(kp.get(), "ED25519") == 1);
+    assert(EVP_PKEY_is_a(ec_kp.get(), "ED25519") == 0);
+    std::unique_ptr<BIO, decltype(&BIO_free)> ec_bio(BIO_new(BIO_s_mem()), &BIO_free);
+    assert(PEM_write_bio_PUBKEY(ec_bio.get(), ec_kp.get()) == 1);
+    BUF_MEM *ec_bptr = nullptr;
+    BIO_get_mem_ptr(ec_bio.get(), &ec_bptr);
+    std::string ec_pub_pem(ec_bptr->data, ec_bptr->length);
+    assert(!VerifyEd25519WithSpkiPem(ec_pub_pem, sig, msg));
+    MockOmahaAttrs wrong_ed_key = base_attrs;
+    wrong_ed_key.ed_pem = ec_pub_pem;
+    assert(!VerifyOffuttAttrsSimulated(wrong_ed_key));
+#if defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x30500000L)
+    assert(EVP_PKEY_is_a(ml_kp.get(), "ML-DSA-87") == 1);
+    assert(EVP_PKEY_is_a(kp.get(), "ML-DSA-87") == 0);
+    assert(!VerifyMlDsa87WithPem(pub_pem, ml_sig_raw, msg_pqc));
+    MockOmahaAttrs wrong_ml_key = base_attrs;
+    wrong_ml_key.ml_pem = pub_pem;
+    assert(!VerifyOffuttAttrsSimulated(wrong_ml_key));
+#endif
 
     // Reject wrong ML-DSA-87 signature length
     MockOmahaAttrs bad_sig_len = base_attrs;
@@ -631,7 +704,8 @@ extern "C" int titaniumos_fuzz_self_test(void) {
 
     // Reject unverified secondary package (empty or tampered hash)
     MockOmahaAttrs unverified_second = base_attrs;
-    unverified_second.packages.push_back({"", "1"});
+    unverified_second.packages.push_back(
+        {"p2.bin", "", "1", {"https://offutt.ca/payloads/p2.bin"}});
     assert(!VerifyOffuttAttrsSimulated(unverified_second));
     unverified_second.packages[1].hash = Base64Encode(std::string(32, '\x99'));
     assert(!VerifyOffuttAttrsSimulated(unverified_second));
@@ -667,7 +741,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     } else {
         attrs.update_url = fields[0];
         if (!fields[1].empty() || !fields[2].empty()) {
-            attrs.packages.push_back({fields[1], fields[2]});
+            attrs.packages.push_back({"payload.bin", fields[1], fields[2], {}});
         }
         attrs.action_sha256 = fields[3];
         attrs.offutt_sha512 = fields[4];
@@ -676,7 +750,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         attrs.ed_pem = fields[7];
         attrs.ml_pem = fields[8];
         if (!fields[9].empty() || !fields[10].empty()) {
-            attrs.packages.push_back({fields[9], fields[10]});
+            attrs.packages.push_back({"payload2.bin", fields[9], fields[10], {}});
         }
         attrs.conf_present = !fields[11].empty();
         attrs.conf_text = fields[11];
