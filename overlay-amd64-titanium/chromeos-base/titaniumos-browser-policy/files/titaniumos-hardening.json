@@ -70,6 +70,8 @@
   "SystemFeaturesDisableList": [
     "camera",
     "explore",
+    "print_jobs",
+    "scanning",
     "web_store"
   ],
   "HideWebStoreIcon": true,

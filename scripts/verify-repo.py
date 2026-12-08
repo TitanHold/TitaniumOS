@@ -62,7 +62,7 @@ def check_json_policies(errors: list[str]) -> None:
         "AllowScreenLock": True,
         "ChromeOsLockOnIdleSuspend": True,
         "SystemFeaturesDisableMode": "hidden",
-        "SystemFeaturesDisableList": ["camera", "explore", "web_store"],
+        "SystemFeaturesDisableList": ["camera", "explore", "print_jobs", "scanning", "web_store"],
         "HideWebStoreIcon": True,
         "ProjectorEnabled": False,
         "PinnedLauncherApps": [
@@ -93,9 +93,9 @@ def check_json_policies(errors: list[str]) -> None:
 
     disabled_sys_features = policy.get("SystemFeaturesDisableList", [])
     if isinstance(disabled_sys_features, list):
-        for retained in ("print_jobs", "scanning"):
-            if retained in disabled_sys_features:
-                errors.append(f"SystemFeaturesDisableList must retain '{retained}'")
+        for hidden_app in ("camera", "explore", "print_jobs", "scanning", "web_store"):
+            if hidden_app not in disabled_sys_features:
+                errors.append(f"SystemFeaturesDisableList must include '{hidden_app}'")
 
     chrome_dev_path = (
         REPO_ROOT

@@ -58,7 +58,7 @@ class PoliciesAndBrandingTests(unittest.TestCase):
             "PromotionalTabsEnabled": False,
             "ShoppingListEnabled": False,
             "SystemFeaturesDisableMode": "hidden",
-            "SystemFeaturesDisableList": ["camera", "explore", "web_store"],
+            "SystemFeaturesDisableList": ["camera", "explore", "print_jobs", "scanning", "web_store"],
             "HideWebStoreIcon": True,
             "ProjectorEnabled": False,
             "PinnedLauncherApps": [
@@ -85,11 +85,11 @@ class PoliciesAndBrandingTests(unittest.TestCase):
             self.assertEqual(hardening.get(k), v, f"Unexpected value for {k}")
 
         disabled_sys_features = hardening.get("SystemFeaturesDisableList", [])
-        for retained in ("print_jobs", "scanning"):
-            self.assertNotIn(
-                retained,
+        for hidden_app in ("camera", "explore", "print_jobs", "scanning", "web_store"):
+            self.assertIn(
+                hidden_app,
                 disabled_sys_features,
-                f"SystemFeaturesDisableList must retain {retained!r}",
+                f"SystemFeaturesDisableList must hide {hidden_app!r}",
             )
 
     def test_chrome_dev_conf_disable_features(self) -> None:
