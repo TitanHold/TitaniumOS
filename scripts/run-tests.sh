@@ -75,8 +75,8 @@ trap 'rm -rf "${TMP_BUILD}"' EXIT
 
 CC_BIN="${CC:-gcc}"
 CXX_BIN="${CXX:-g++}"
-CFLAGS=(-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror)
-CXXFLAGS=(-std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror)
+CFLAGS=(-O1 -g "-fsanitize=address,undefined" -fno-omit-frame-pointer -Wall -Wextra -Werror)
+CXXFLAGS=(-std=c++17 -O1 -g "-fsanitize=address,undefined" -fno-omit-frame-pointer -Wall -Wextra -Werror)
 
 CRYPTO_LIBS=()
 if "${CXX_BIN}" -x c++ -E - <<<'#include <openssl/evp.h>' >/dev/null 2>&1; then
@@ -123,8 +123,8 @@ run_standalone_target fuzz_offutt_pqc
 if [[ "${FUZZ_SECONDS}" -gt 0 ]] && command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1; then
   echo "=== [4b] Native libFuzzer ASan/UBSan Runs (${FUZZ_SECONDS}s/target) ==="
   CRASH_OUT="${REPO_ROOT}/tests/fuzz"
-  FUZZ_CFLAGS=(-O1 -g -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror)
-  FUZZ_CXXFLAGS=(-std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror)
+  FUZZ_CFLAGS=(-O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer -Wall -Wextra -Werror)
+  FUZZ_CXXFLAGS=(-std=c++17 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer -Wall -Wextra -Werror)
 
   clang "${FUZZ_CFLAGS[@]}" "${REPO_ROOT}/tests/fuzz/fuzz_hyperv_mouse.c" -o "${TMP_BUILD}/lf_hyperv_mouse"
   "${TMP_BUILD}/lf_hyperv_mouse" "${REPO_ROOT}/tests/fuzz/corpus/hyperv_mouse" \

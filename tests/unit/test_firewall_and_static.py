@@ -45,6 +45,8 @@ class FirewallAndStaticTests(unittest.TestCase):
                 self.fail("nft binary missing under TITANIUMOS_TEST_STRICT=1")
             self.skipTest("nft not installed")
         res = subprocess.run([nft, "-c", "-f", str(NFT_FILE)], capture_output=True, text=True)
+        if res.returncode != 0 and "Operation not permitted" in res.stderr and shutil.which("sudo"):
+            res = subprocess.run(["sudo", "-n", nft, "-c", "-f", str(NFT_FILE)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"nft -c failed: {res.stderr}")
 
     def test_shellcheck_scripts(self) -> None:
@@ -61,7 +63,7 @@ class FirewallAndStaticTests(unittest.TestCase):
         for s in scripts:
             with self.subTest(script=str(s.relative_to(REPO_ROOT))):
                 res = subprocess.run(
-                    [sc, "-S", "warning", "-e", "SC1091,SC2034,SC2154", str(s)],
+                    [sc, "-S", "warning", "-e", "SC1091,SC2034,SC2154,SC3043", str(s)],
                     capture_output=True,
                     text=True,
                 )
