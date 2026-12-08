@@ -12,3 +12,4 @@ src/platform2 0008-titaniumos-autologin-session.patch
 src/platform2 0009-cros-disks-optional-smbfs-helper.patch
 src/platform2 0010-vm-tools-concierge-hardening.patch
 src/platform/vboot_reference 0011-vboot-tpm2-uefi-nvread-authread.patch
+src/platform2 0012-libhwsec-tpm2-uefi-current-user-pcr11.patch

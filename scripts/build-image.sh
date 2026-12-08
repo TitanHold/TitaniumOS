@@ -295,6 +295,7 @@ else
     workon_pkgs=(
       chromeos-base/cryptohome
       chromeos-base/chromeos-login
+      chromeos-base/libhwsec
       chromeos-base/update_engine
       chromeos-base/metrics
       chromeos-base/shill
@@ -471,6 +472,7 @@ PY
     fi
 
     platform2_dirty_pkgs=(
+      "libhwsec:chromeos-base/libhwsec:chromeos-base/libhwsec-9999.tbz2:.titaniumos-libhwsec.sha256"
       "login_manager:chromeos-base/chromeos-login:chromeos-base/chromeos-login-9999.tbz2:.titaniumos-chromeos-login.sha256"
       "cros-disks:chromeos-base/cros-disks:chromeos-base/cros-disks-9999.tbz2:.titaniumos-cros-disks.sha256"
       "update_engine:chromeos-base/update_engine:chromeos-base/update_engine-9999.tbz2:.titaniumos-update-engine.sha256"

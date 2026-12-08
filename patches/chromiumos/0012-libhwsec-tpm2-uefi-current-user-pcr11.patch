@@ -1,0 +1,14 @@
+diff --git a/libhwsec/backend/tpm2/config.cc b/libhwsec/backend/tpm2/config.cc
+--- a/libhwsec/backend/tpm2/config.cc
++++ b/libhwsec/backend/tpm2/config.cc
+@@ -35,7 +35,9 @@ namespace {
+ 
+ constexpr int kBootModePcr = 0;
+ constexpr int kDeviceModelPcr = 1;
+-constexpr int kCurrentUserPcr = USE_TPM_DYNAMIC ? 11 : 4;
++// TitaniumOS: UEFI firmware extends PCR 4 before Linux boots, so pure TPM 2.0
++// UEFI builds (-tpm_dynamic) must keep kCurrentUserPcr on PCR 11.
++constexpr int kCurrentUserPcr = 11;
+ constexpr int kBootCmdlinePcr = 13;
+ 
+ constexpr DeviceConfig kSupportConfigs[] = {
