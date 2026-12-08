@@ -8,14 +8,27 @@ on:
 
 jobs:
   verify:
-    name: Repository Policy, Kconfig, and Script Verification
+    name: Policy, Unit, Static & Fuzz Gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python3 scripts/verify-repo.py
+      - name: Install CI verification & fuzz dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            jq \
+            librsvg2-bin \
+            libssl-dev \
+            nftables \
+            shellcheck \
+            zstd
+          python3 -m pip install --no-cache-dir pytest hypothesis pillow
+      - name: Run Tier 1 + Tier 2 test and fuzz suite
+        run: bash scripts/run-tests.sh --strict --fuzz-seconds 20
       - name: Smoke-test air-gapped key generation
         run: |
           tmp_keys="$(mktemp -d)"
@@ -27,3 +40,14 @@ jobs:
           test -f "$tmp_keys/offutt/offutt-ed25519.pub"
           test -f "$tmp_keys/offutt/update-payload-key.pub.pem"
           rm -rf "$tmp_keys"
+      - name: Upload fuzz crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-artifacts
+          path: |
+            tests/fuzz/crash-*
+            tests/fuzz/leak-*
+            tests/fuzz/timeout-*
+            tests/fuzz/oom-*
+          if-no-files-found: ignore

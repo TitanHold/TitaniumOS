@@ -57,8 +57,15 @@ src_install() {
 	doins "${FILESDIR}/boot-complete.override"
 	doins "${FILESDIR}/chronyd.conf"
 	doins "${FILESDIR}/cras.override"
+	doins "${FILESDIR}/heartd.override"
+	doins "${FILESDIR}/sysrq-init.override"
 	doins "${FILESDIR}/titaniumos-hardening.conf"
 	doins "${FILESDIR}/titaniumos-hardening-audit.conf"
+	doins "${FILESDIR}/traced.override"
+	doins "${FILESDIR}/traced_probes.override"
+	doins "${FILESDIR}/u2fd.override"
+	doins "${FILESDIR}/ureadahead.override"
+	doins "${FILESDIR}/ureadahead-corruption-check.override"
 	if use usbguard; then
 		doins "${FILESDIR}/usbguard.override"
 	fi
@@ -73,6 +80,9 @@ src_install() {
 
 	exeinto /usr/share/titaniumos/hardening
 	doexe "${FILESDIR}/harden_rootfs_inits.sh"
+
+	insinto /etc/gesture
+	doins "${FILESDIR}/50-hyperv-mouse.conf"
 }
 
 pkg_postinst() {

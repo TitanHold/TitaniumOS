@@ -30,7 +30,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm.h b/drivers/gpu/drm/hyperv/hyperv_
  	struct drm_connector connector;
  
  	/* mode */
-@@ -35,6 +40,25 @@
+@@ -35,6 +40,28 @@
  	u8 recv_buf[VMBUS_MAX_PACKET_SIZE];
  
  	struct hv_device *hdev;
@@ -53,17 +53,22 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm.h b/drivers/gpu/drm/hyperv/hyperv_
 +	u32 *cursor_argb;
 +	u32 *cursor_under;
 +	u32 *cursor_line;
++	void *shadow_fb;
++	size_t shadow_fb_size;
++	bool cursor_commit_logged;
  };
  
  #define to_hv(_dev) container_of(_dev, struct hyperv_drm_device, dev)
 diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c
 --- a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c	2026-12-07 00:34:17.325103102 -0500
 +++ b/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c	2026-12-07 00:34:17.396052233 -0500
-@@ -4,7 +4,12 @@
+@@ -4,7 +4,14 @@
   */
  
  #include <linux/hyperv.h>
 +#include <linux/minmax.h>
++#include <linux/string.h>
++#include <linux/vmalloc.h>
  
 +#include <drm/drm_atomic.h>
 +#include <drm/drm_atomic_helper.h>
@@ -72,7 +77,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  #include <drm/drm_damage_helper.h>
  #include <drm/drm_drv.h>
  #include <drm/drm_edid.h>
-@@ -14,11 +19,16 @@
+@@ -14,11 +21,16 @@
  #include <drm/drm_gem_atomic_helper.h>
  #include <drm/drm_gem_framebuffer_helper.h>
  #include <drm/drm_gem_shmem_helper.h>
@@ -90,7 +95,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  static int hyperv_blit_to_vram_rect(struct drm_framebuffer *fb,
  				    const struct iosys_map *vmap,
  				    struct drm_rect *rect)
-@@ -50,6 +60,121 @@
+@@ -50,6 +62,182 @@
  	return hyperv_blit_to_vram_rect(fb, map, &fullscreen);
  }
  
@@ -125,6 +130,44 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
 +	}
 +}
 +
++static void hyperv_shadow_fb_free(struct drm_device *dev, void *data)
++{
++	vfree(data);
++}
++
++static void hyperv_shadow_update_rect_locked(struct hyperv_drm_device *hv,
++					     struct drm_framebuffer *fb,
++					     const struct iosys_map *vmap,
++					     const struct drm_rect *rect)
++{
++	u32 cpp = fb->format->cpp[0];
++	u32 src_pitch = fb->pitches[0];
++	u32 dst_pitch = hv->fb_pitch;
++	int x1, y1, x2, y2, y;
++	size_t line_bytes;
++
++	if (!hv->shadow_fb || !hv->shadow_fb_size || !dst_pitch ||
++	    iosys_map_is_null(vmap) || cpp != 4U)
++		return;
++
++	x1 = max(0, rect->x1);
++	y1 = max(0, rect->y1);
++	x2 = min_t(int, hv->fb_width, rect->x2);
++	y2 = min_t(int, hv->fb_height, rect->y2);
++	if (x2 <= x1 || y2 <= y1)
++		return;
++
++	line_bytes = (size_t)(x2 - x1) * 4U;
++	for (y = y1; y < y2; y++) {
++		size_t src_off = fb->offsets[0] + (size_t)y * src_pitch + (size_t)x1 * 4U;
++		size_t dst_off = (size_t)y * dst_pitch + (size_t)x1 * 4U;
++
++		if (dst_off + line_bytes > hv->shadow_fb_size)
++			break;
++		iosys_map_memcpy_from((u8 *)hv->shadow_fb + dst_off, vmap, src_off, line_bytes);
++	}
++}
++
 +static void hyperv_cursor_restore_locked(struct hyperv_drm_device *hv,
 +					 struct drm_rect *dirty)
 +{
@@ -133,18 +176,33 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
 +	u32 y;
 +
 +	if (!hv->cursor_drawn || !hv->cursor_under || hv->screen_depth != 32 ||
-+	    hv->fb_pitch == 0) {
++	    hv->fb_pitch == 0 || hv->fb_width == 0 || hv->fb_height == 0 ||
++	    hv->drawn_w == 0 || hv->drawn_h == 0) {
 +		hv->cursor_drawn = false;
 +		return;
 +	}
 +
 +	for (y = 0; y < hv->drawn_h; y++) {
-+		size_t off = (size_t)(hv->drawn_y + (int)y) * hv->fb_pitch +
-+			     (size_t)hv->drawn_x * 4U;
++		int py = hv->drawn_y + (int)y;
++		size_t row_bytes = (size_t)hv->drawn_w * 4U;
++		size_t off;
 +
-+		iosys_map_memcpy_to(&vram, off,
-+				    hv->cursor_under + (size_t)y * hv->drawn_w,
-+				    (size_t)hv->drawn_w * 4U);
++		if (py < 0 || (u32)py >= hv->fb_height ||
++		    hv->drawn_x < 0 || (u32)hv->drawn_x + hv->drawn_w > hv->fb_width)
++			continue;
++
++		off = (size_t)py * hv->fb_pitch + (size_t)hv->drawn_x * 4U;
++		if (hv->fb_size && off + row_bytes > hv->fb_size)
++			continue;
++
++		if (hv->shadow_fb && off + row_bytes <= hv->shadow_fb_size)
++			iosys_map_memcpy_to(&vram, off,
++					    (const u8 *)hv->shadow_fb + off,
++					    row_bytes);
++		else
++			iosys_map_memcpy_to(&vram, off,
++					    hv->cursor_under + (size_t)y * hv->drawn_w,
++					    row_bytes);
 +	}
 +
 +	r.x1 = hv->drawn_x;
@@ -185,14 +243,22 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
 +
 +	for (row = 0; row < (u32)h; row++) {
 +		size_t off = (size_t)(y0 + (int)row) * hv->fb_pitch + (size_t)x0 * 4U;
++		size_t row_bytes = (size_t)w * 4U;
 +		u32 *under_row = hv->cursor_under + (size_t)row * (u32)w;
 +		const u32 *src_row = hv->cursor_argb +
 +				     (size_t)(src_y0 + row) * hv->cursor_w + src_x0;
 +
-+		iosys_map_memcpy_from(under_row, &vram, off, (size_t)w * 4U);
++		if (hv->fb_size && off + row_bytes > hv->fb_size)
++			break;
++
++		if (hv->shadow_fb && off + row_bytes <= hv->shadow_fb_size)
++			memcpy(under_row, (const u8 *)hv->shadow_fb + off, row_bytes);
++		else
++			memset(under_row, 0, row_bytes);
++
 +		for (col = 0; col < (u32)w; col++)
 +			hv->cursor_line[col] = hyperv_blend_argb8888(under_row[col], src_row[col]);
-+		iosys_map_memcpy_to(&vram, off, hv->cursor_line, (size_t)w * 4U);
++		iosys_map_memcpy_to(&vram, off, hv->cursor_line, row_bytes);
 +	}
 +
 +	hv->drawn_x = x0;
@@ -212,7 +278,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  static int hyperv_connector_get_modes(struct drm_connector *connector)
  {
  	struct hyperv_drm_device *hv = to_hv(connector->dev);
-@@ -98,27 +223,27 @@
+@@ -98,27 +286,27 @@
  	return 0;
  }
  
@@ -258,7 +324,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  
  	if (fb->format->format != DRM_FORMAT_XRGB8888 &&
  	    fb->format->format != DRM_FORMAT_ARGB8888)
-@@ -133,25 +258,269 @@
+@@ -133,25 +321,279 @@
  	return 0;
  }
  
@@ -289,17 +355,19 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
 +		goto out_end_cpu;
 +
 +	mutex_lock(&hv->cursor_lock);
++	hyperv_cursor_restore_locked(hv, &dirty);
 +	hv->fb_width = fb->width;
 +	hv->fb_height = fb->height;
 +	hv->fb_pitch = fb->pitches[0];
-+	hyperv_cursor_restore_locked(hv, &dirty);
 +
 +	if (drm_atomic_helper_damage_merged(old_plane_state, plane_state, &damage)) {
++		hyperv_shadow_update_rect_locked(hv, fb, &shadow_plane_state->data[0], &damage);
 +		hyperv_blit_to_vram_rect(fb, &shadow_plane_state->data[0], &damage);
 +		hyperv_rect_union(&dirty, &damage);
 +	} else if (old_plane_state->fb != fb || (crtc_state && crtc_state->active_changed)) {
 +		struct drm_rect full = { .x1 = 0, .y1 = 0, .x2 = fb->width, .y2 = fb->height };
 +
++		hyperv_shadow_update_rect_locked(hv, fb, &shadow_plane_state->data[0], &full);
 +		hyperv_blit_to_vram_fullscreen(fb, &shadow_plane_state->data[0]);
 +		hyperv_rect_union(&dirty, &full);
 +	}
@@ -420,6 +488,14 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
 +	hv->cursor_h = ch;
 +	hv->cursor_visible = true;
 +	hyperv_cursor_draw_locked(hv, &dirty);
++	if (!hv->cursor_commit_logged) {
++		hv->cursor_commit_logged = true;
++		drm_info(&hv->dev,
++			 "first cursor commit: %ux%u at (%d,%d) fb=%ux%u shadow=%s\n",
++			 cw, ch, hv->cursor_x, hv->cursor_y,
++			 hv->fb_width, hv->fb_height,
++			 hv->shadow_fb ? "ok" : "none");
++	}
 +	if (drm_rect_visible(&dirty))
 +		hyperv_update_dirt(hv->hdev, &dirty);
 +	mutex_unlock(&hv->cursor_lock);
@@ -542,7 +618,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  };
  
  static const uint32_t hyperv_formats[] = {
-@@ -159,6 +528,10 @@
+@@ -159,6 +601,10 @@
  	DRM_FORMAT_ARGB8888,
  };
  
@@ -553,7 +629,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  static const uint64_t hyperv_modifiers[] = {
  	DRM_FORMAT_MOD_LINEAR,
  	DRM_FORMAT_MOD_INVALID
-@@ -166,21 +539,43 @@
+@@ -166,21 +612,43 @@
  
  static inline int hyperv_pipe_init(struct hyperv_drm_device *hv)
  {
@@ -606,7 +682,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  }
  
  static enum drm_mode_status
-@@ -202,6 +597,10 @@
+@@ -202,6 +670,10 @@
  	.atomic_commit = drm_atomic_helper_commit,
  };
  
@@ -617,7 +693,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  int hyperv_mode_config_init(struct hyperv_drm_device *hv)
  {
  	struct drm_device *dev = &hv->dev;
-@@ -219,9 +618,21 @@
+@@ -219,9 +691,31 @@
  	dev->mode_config.max_height = hv->screen_height_max;
  
  	dev->mode_config.preferred_depth = hv->screen_depth;
@@ -636,6 +712,16 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
 +	hv->cursor_line = drmm_kcalloc(dev, HYPERV_CURSOR_MAX_DIM, sizeof(u32), GFP_KERNEL);
 +	if (!hv->cursor_argb || !hv->cursor_under || !hv->cursor_line)
 +		return -ENOMEM;
++
++	if (hv->fb_size) {
++		hv->shadow_fb = vzalloc(hv->fb_size);
++		if (!hv->shadow_fb)
++			return -ENOMEM;
++		ret = drmm_add_action_or_reset(dev, hyperv_shadow_fb_free, hv->shadow_fb);
++		if (ret)
++			return ret;
++		hv->shadow_fb_size = hv->fb_size;
++	}
  
  	ret = hyperv_conn_init(hv);
  	if (ret) {

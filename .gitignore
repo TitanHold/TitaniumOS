@@ -6,7 +6,15 @@
 *.esl
 *.auth
 *.bin
+!tests/fuzz/corpus/**/*.bin
 *.img
 !overlay-amd64-titanium/**/*.conf
 .DS_Store
 __pycache__/
+*.pyc
+tests/fuzz/build/
+crash-*
+leak-*
+timeout-*
+oom-*
+

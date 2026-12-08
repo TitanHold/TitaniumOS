@@ -1,0 +1,50 @@
+name: TitaniumOS Nightly Fuzz
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "libFuzzer duration in seconds per C/C++ target"
+        required: false
+        default: "180"
+
+jobs:
+  fuzz:
+    name: Extended Coverage-Guided & Property Fuzzing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install fuzzing toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            jq \
+            librsvg2-bin \
+            libssl-dev \
+            nftables \
+            shellcheck \
+            zstd
+          python3 -m pip install --no-cache-dir pytest hypothesis pillow
+      - name: Run extended fuzzing
+        env:
+          HYPOTHESIS_MAX_EXAMPLES: "5000"
+        run: |
+          secs="${{ github.event.inputs.fuzz_seconds || '180' }}"
+          bash scripts/run-tests.sh --strict --fuzz-seconds "$secs"
+      - name: Upload fuzz crash reproducers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-fuzz-reproducers
+          path: |
+            tests/fuzz/crash-*
+            tests/fuzz/leak-*
+            tests/fuzz/timeout-*
+            tests/fuzz/oom-*
+          if-no-files-found: ignore

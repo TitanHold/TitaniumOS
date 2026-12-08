@@ -117,13 +117,13 @@ def move_and_verify_cursor(
 ) -> tuple[tuple[int, int, int, int] | None, str, str]:
     reset_pointer(sock)
     for _ in range(3):
-        hmp_move(sock, 65, 110)
+        hmp_move(sock, 110, 95)
         time.sleep(0.05)
     time.sleep(1.0)
     p1, _ = capture(sock, workdir, out_dir, name1)
 
-    for _ in range(5):
-        hmp_move(sock, 110, 15)
+    for _ in range(4):
+        hmp_move(sock, 80, 15)
         time.sleep(0.05)
     time.sleep(1.0)
     p2, _ = capture(sock, workdir, out_dir, name2)
@@ -132,6 +132,25 @@ def move_and_verify_cursor(
         bbox = ImageChops.difference(i1, i2).getbbox()
     print(f"CURSOR_DIFF {name1}->{name2}: {bbox}", flush=True)
     return bbox, p1, p2
+
+
+def verify_pointer_reach(
+    sock: socket.socket, workdir: str, out_dir: str, name_tl: str, name_br: str
+) -> tuple[tuple[int, int, int, int] | None, tuple[int, int]]:
+    """Drive pointer from top-left toward lower-right quadrant to catch scaling cutoffs."""
+    reset_pointer(sock)
+    time.sleep(0.6)
+    p_tl, _ = capture(sock, workdir, out_dir, name_tl)
+    for _ in range(9):
+        hmp_move(sock, 110, 75)
+        time.sleep(0.04)
+    time.sleep(1.0)
+    p_br, _ = capture(sock, workdir, out_dir, name_br)
+    with Image.open(p_tl).convert("RGB") as i1, Image.open(p_br).convert("RGB") as i2:
+        sz = i1.size
+        bbox = ImageChops.difference(i1, i2).getbbox()
+    print(f"CORNER_REACH_DIFF {name_tl}->{name_br}: size={sz} bbox={bbox}", flush=True)
+    return bbox, sz
 
 
 def load_daemons_list(daemons_file: str) -> list[str]:
@@ -415,12 +434,113 @@ fi
 if [ -f "$WORK/r/etc/lsb-release" ]; then
   devsrv="$(sed -n 's/^CHROMEOS_DEVSERVER=//p' "$WORK/r/etc/lsb-release" | head -n 1)"
   keyset="$(sed -n 's/^CHROMEOS_RELEASE_KEYSET=//p' "$WORK/r/etc/lsb-release" | head -n 1)"
+  lsb_name="$(sed -n 's/^CHROMEOS_RELEASE_NAME=//p' "$WORK/r/etc/lsb-release" | head -n 1)"
   echo "lsb_devserver=${devsrv:-EMPTY}"
   echo "lsb_keyset=${keyset:-EMPTY}"
+  if [ "$lsb_name" = "Chromium OS" ]; then
+    echo "lsb_release_name_ok=YES"
+  else
+    echo "lsb_release_name_ok=NO"
+  fi
 else
   echo "lsb_devserver=MISSING"
   echo "lsb_keyset=MISSING"
+  echo "lsb_release_name_ok=MISSING"
 fi
+if [ -f "$WORK/r/etc/os-release" ] && grep -qx 'NAME=TitaniumOS' "$WORK/r/etc/os-release" && grep -qx 'ID=chromiumos' "$WORK/r/etc/os-release"; then
+  echo "os_release_ok=YES"
+else
+  echo "os_release_ok=NO"
+fi
+python3 - "$WORK/r" <<'PYEOF'
+import gzip, json, pathlib, re, struct, subprocess, sys
+
+rootfs = pathlib.Path(sys.argv[1])
+brand_p = rootfs / "etc/chromium/policies/managed/titaniumos-branding.json"
+if not brand_p.is_file():
+    print("branding_policy_ddg=MISSING")
+else:
+    bp = json.loads(brand_p.read_text(encoding="utf-8"))
+    ok = (
+        bp.get("DefaultSearchProviderEnabled") is True
+        and bp.get("DefaultSearchProviderName") == "DuckDuckGo"
+        and bp.get("DefaultSearchProviderKeyword") == "ddg"
+        and bp.get("DefaultSearchProviderSearchURL") == "https://duckduckgo.com/?q={searchTerms}"
+    )
+    print("branding_policy_ddg=" + ("VERIFIED" if ok else "INVALID"))
+
+hard_p = rootfs / "etc/chromium/policies/managed/titaniumos-hardening.json"
+if not hard_p.is_file():
+    print("hardening_policy_degoogle=MISSING")
+else:
+    hp = json.loads(hard_p.read_text(encoding="utf-8"))
+    expected = {
+        "DriveDisabled": True,
+        "ArcEnabled": False,
+        "GoogleSearchSidePanelEnabled": False,
+        "LensOverlaySettings": 1,
+        "GenAiDefaultSettings": 2,
+        "HelpMeWriteSettings": 2,
+    }
+    ok = all(hp.get(k) == v for k, v in expected.items())
+    print("hardening_policy_degoogle=" + ("VERIFIED" if ok else "INVALID"))
+
+def parse_pak(data):
+    _ver, _enc, _pad, rcnt, _acnt = struct.unpack_from("<IB3sHH", data, 0)
+    entries = [struct.unpack_from("<HI", data, 12 + i * 6) for i in range(rcnt + 1)]
+    return [(entries[i][0], data[entries[i][1]:entries[i + 1][1]]) for i in range(rcnt)]
+
+protected_re = re.compile(
+    r"(?:chrome|chrome-extension|chrome-untrusted|chrome-search|https?|file)://[^\s\"'<>]+"
+    r"|\b[a-z0-9.-]+\.google\.com(?:/[^\s\"'<>]*)?"
+    r"|(?:<a[^>]*>)?Chromium(?:</a>)?\s+open\s+source\s+project"
+    r"|\bThe\s+Chromium(?:\s*OS)?\s+Authors\b"
+    r"|\bGoogle\s+(?:LLC|Inc\.?)\b",
+    re.I,
+)
+
+for loc, key in (("en-US.pak", "pak_en_us_chrome_rem"), ("en-GB.pak", "pak_en_gb_chrome_rem")):
+    lp = rootfs / "opt/google/chrome/locales" / loc
+    if not lp.is_file():
+        print(f"{key}=-1")
+        continue
+    raw = lp.read_bytes()
+    data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+    rem = 0
+    for _rid, payload in parse_pak(data):
+        if payload[:4] == b"\x28\xb5\x2f\xfd" or payload[:2] == b"\x1f\x8b":
+            continue
+        try:
+            txt = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if re.search(r"\b(?:Chrome|Chromium|Chromebook)\b", protected_re.sub("", txt)):
+            rem += 1
+    print(f"{key}={rem}")
+
+res_p = rootfs / "opt/google/chrome/resources.pak"
+if not res_p.is_file():
+    print("pak_resources_svgs=MISSING")
+else:
+    res_map = dict(parse_pak(res_p.read_bytes()))
+    ok = True
+    for rid in (18302, 52371, 28698):
+        p = res_map.get(rid)
+        if not p:
+            ok = False
+            break
+        if p[:4] == b"\x28\xb5\x2f\xfd":
+            txt = subprocess.run(["zstd", "-d", "-q", "--stdout"], input=p, capture_output=True, check=True).stdout.decode("utf-8")
+        else:
+            txt = p.decode("utf-8", errors="replace")
+        if rid == 28698:
+            m = re.search(r'<g\b[^>]*\bid="google-g"[^>]*>.*?</g>', txt, re.S)
+            if not m or "#1f4e79" not in m.group(0) or "#6ea8de" not in m.group(0):
+                ok = False
+        elif "#1f4e79" not in txt or "#6ea8de" not in txt:
+            ok = False
+    print("pak_resources_svgs=" + ("VERIFIED" if ok else "INVALID"))
+PYEOF
 dd if="${LOOP}p2" of="$WORK/kern_a.bin" bs=1M status=none
 chmod 644 "$WORK/kern_a.bin"
 CROS_ROOT="/opt/titaniumos-build/chromiumos"
@@ -484,6 +604,69 @@ sync
     subprocess.run(["sudo", "bash", "-s", raw_disk], input=script.encode("utf-8"), check=True)
 
 
+def test_dm_verity_tamper(
+    base_img: str, ovmf_code: str, ovmf_vars: str, workdir: str, out_dir: str
+) -> tuple[bool, str]:
+    """Flip 1 bit inside ROOT-A on a throwaway copy and verify dm-verity rejects boot."""
+    tamper_img = f"{workdir}/verity_tamper.raw"
+    tamper_vars = f"{workdir}/vars_tamper.fd"
+    tamper_qmp = f"{workdir}/qmp_tamper.sock"
+    tamper_ser = f"{out_dir}/serial-verity-tamper.log"
+    shutil.copy2(ovmf_vars, tamper_vars)
+
+    tamper_script = r"""#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/sbin:/usr/sbin:$PATH"
+SRC="$1"
+DST="$2"
+cp --sparse=always "$SRC" "$DST"
+START_SEC="$(partx -g -o START -n 3 "$DST" | tr -d '[:space:]')"
+if [ -z "$START_SEC" ]; then
+  echo "ERR: cannot find partition 3" >&2
+  exit 1
+fi
+OFF=$(( START_SEC * 512 + 4 * 1024 * 1024 ))
+python3 - "$DST" "$OFF" <<'PYEOF'
+import sys
+p, off = sys.argv[1], int(sys.argv[2])
+with open(p, "r+b") as fh:
+    fh.seek(off)
+    b = fh.read(1)
+    fh.seek(off)
+    fh.write(bytes([b[0] ^ 0x01]))
+PYEOF
+sync
+"""
+    subprocess.run(
+        ["sudo", "bash", "-s", base_img, tamper_img],
+        input=tamper_script.encode("utf-8"),
+        check=True,
+    )
+    proc = launch_qemu(ovmf_code, tamper_vars, tamper_img, "raw", tamper_qmp, tamper_ser)
+    try:
+        sock = connect_qmp(tamper_qmp)
+        t0 = time.time()
+        saw_verity_err = False
+        ser_txt = ""
+        while time.time() - t0 < 45:
+            if proc.poll() is not None:
+                saw_verity_err = True
+                break
+            ser_txt = pathlib.Path(tamper_ser).read_text(errors="replace") if os.path.exists(tamper_ser) else ""
+            if re.search(r"verity.*(corrupted|I/O error|eio)|EXT4-fs error|Kernel panic", ser_txt, re.I):
+                saw_verity_err = True
+                break
+            time.sleep(2)
+        shutdown_qemu(proc, sock)
+        return saw_verity_err, ser_txt[-800:] if 'ser_txt' in locals() else ""
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if os.path.exists(tamper_img):
+            os.remove(tamper_img)
+
+
 def collect_serial_checks(serial_text: str) -> dict[str, int]:
     tokens = (
         "Kernel is locked down",
@@ -505,6 +688,8 @@ def main() -> int:
     ap.add_argument("--work-dir", default="")
     ap.add_argument("--daemons-file", default="")
     ap.add_argument("--boot1-only", action="store_true")
+    ap.add_argument("--skip-corners", action="store_true")
+    ap.add_argument("--test-verity-tamper", action="store_true")
     ap.add_argument("--keep-work", action="store_true")
     args = ap.parse_args()
 
@@ -554,6 +739,12 @@ def main() -> int:
                 time.sleep(2)
                 t2 = wait_for_desktop(sock, workdir, out_dir, "boot2", min_wait=22, max_wait=110)
                 b2_diff, _, _ = move_and_verify_cursor(sock, workdir, out_dir, "boot2_cursor_pos1", "boot2_cursor_pos2")
+                if not args.skip_corners:
+                    corner_diff, corner_sz = verify_pointer_reach(
+                        sock, workdir, out_dir, "boot2_corner_tl", "boot2_corner_br"
+                    )
+                else:
+                    corner_diff, corner_sz = (0, 0, 1280, 800), (1280, 800)
             shutdown_qemu(proc, sock)
         finally:
             if proc.poll() is None:
@@ -641,6 +832,9 @@ def main() -> int:
         failures: list[str] = []
         if not b1_diff or not b2_diff or not b3_diff:
             failures.append(f"Missing cursor diff: b1={b1_diff}, b2={b2_diff}, b3={b3_diff}")
+        if not args.skip_corners:
+            if not corner_diff or corner_diff[2] <= int(corner_sz[0] * 0.55) or corner_diff[3] <= int(corner_sz[1] * 0.55):
+                failures.append(f"Lower-right pointer reach check failed: diff={corner_diff} screen={corner_sz}")
         for tok, counts in sec_checks.items():
             if counts["boot1_2"] < 2 or counts["boot3"] < 1:
                 failures.append(f"Missing serial check '{tok}': {counts}")
@@ -680,6 +874,7 @@ def main() -> int:
             "sysctl_kptr_restrict=2",
             "sysctl_ptrace_scope=2",
             "sysctl_perf_event_paranoid=3",
+            "vkms_loaded=NO",
         )
         for token in required_hardening:
             if token not in h_text:
@@ -712,6 +907,26 @@ def main() -> int:
             failures.append(f"Expected vboot_kern_a=VERIFIED, got {disk_boot.get('vboot_kern_a')}")
         if disk_boot.get("kern_a_verity_behavior") != "eio":
             failures.append(f"Expected kern_a_verity_behavior=eio, got {disk_boot.get('kern_a_verity_behavior')}")
+        if disk_boot.get("lsb_release_name_ok") != "YES":
+            failures.append(f"Expected lsb_release_name_ok=YES, got {disk_boot.get('lsb_release_name_ok')}")
+        if disk_boot.get("os_release_ok") != "YES":
+            failures.append(f"Expected os_release_ok=YES, got {disk_boot.get('os_release_ok')}")
+        if disk_boot.get("branding_policy_ddg") != "VERIFIED":
+            failures.append(f"Expected branding_policy_ddg=VERIFIED, got {disk_boot.get('branding_policy_ddg')}")
+        if disk_boot.get("hardening_policy_degoogle") != "VERIFIED":
+            failures.append(f"Expected hardening_policy_degoogle=VERIFIED, got {disk_boot.get('hardening_policy_degoogle')}")
+        if disk_boot.get("pak_en_us_chrome_rem") != "0":
+            failures.append(f"Expected pak_en_us_chrome_rem=0, got {disk_boot.get('pak_en_us_chrome_rem')}")
+        if disk_boot.get("pak_en_gb_chrome_rem") not in ("0", "-1"):
+            failures.append(f"Expected pak_en_gb_chrome_rem=0, got {disk_boot.get('pak_en_gb_chrome_rem')}")
+        if disk_boot.get("pak_resources_svgs") != "VERIFIED":
+            failures.append(f"Expected pak_resources_svgs=VERIFIED, got {disk_boot.get('pak_resources_svgs')}")
+
+        if args.test_verity_tamper:
+            verity_ok, verity_tail = test_dm_verity_tamper(base_img, ovmf_code, ovmf_vars, workdir, out_dir)
+            print(f"verity_tamper_rejected={'YES' if verity_ok else 'NO'}")
+            if not verity_ok:
+                failures.append(f"Adversarial dm-verity tamper was NOT rejected in serial log: {verity_tail}")
 
         print(f"known_upstream_avc_count_boot2={audit2['known_upstream_avc_count']}")
         print(f"known_upstream_avc_count_boot3={audit3['known_upstream_avc_count']}")

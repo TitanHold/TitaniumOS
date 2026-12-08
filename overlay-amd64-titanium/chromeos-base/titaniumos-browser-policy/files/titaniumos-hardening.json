@@ -45,6 +45,8 @@
   "TranslateEnabled": false,
   "PromotionalTabsEnabled": false,
   "ShoppingListEnabled": false,
+  "HighEfficiencyModeEnabled": false,
+  "PromotionsEnabled": false,
   "ExtensionInstallBlocklist": [
     "*"
   ],
@@ -59,6 +61,12 @@
   "ChromeOsLockOnIdleSuspend": true,
   "InstantTetheringAllowed": false,
   "ExternalStorageDisabled": true,
+  "DriveDisabled": true,
+  "ArcEnabled": false,
+  "GoogleSearchSidePanelEnabled": false,
+  "LensOverlaySettings": 1,
+  "GenAiDefaultSettings": 2,
+  "HelpMeWriteSettings": 2,
   "SSLVersionMin": "tls1.2",
   "PostQuantumKeyAgreementEnabled": true
 }

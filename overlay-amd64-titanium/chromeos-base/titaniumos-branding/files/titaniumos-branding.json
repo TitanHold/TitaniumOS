@@ -6,5 +6,9 @@
   "RestoreOnStartup": 4,
   "RestoreOnStartupURLs": [
     "file:///usr/share/chromeos-assets/titaniumos/start/index.html"
-  ]
+  ],
+  "DefaultSearchProviderEnabled": true,
+  "DefaultSearchProviderName": "DuckDuckGo",
+  "DefaultSearchProviderKeyword": "ddg",
+  "DefaultSearchProviderSearchURL": "https://duckduckgo.com/?q={searchTerms}"
 }

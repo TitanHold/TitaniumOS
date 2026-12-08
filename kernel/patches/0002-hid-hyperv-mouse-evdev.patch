@@ -2,33 +2,46 @@ From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
 Subject: [PATCH] hid-hyperv: expose EV_REL pointer evdev for ChromiumOS cursor visibility
 
 Convert Hyper-V SynthHid absolute X/Y pointer reports into scaled
-relative EV_REL motion (REL_X/REL_Y/REL_WHEEL + mouse buttons) using
-HID_CONNECT_DRIVER so ChromiumOS Ozone/evdev treats the Vmbus mouse
-as a relative mouse instead of hiding the cursor on hyperv_drm.
+relative EV_REL motion (REL_X/REL_Y/REL_WHEEL + mouse buttons) at 1024x768
+using HID_CONNECT_DRIVER, perform an atomic corner-reset origin sync on
+the first pointer report, and log explicit registration diagnostics so
+ChromiumOS Ozone/evdev keeps cursor visibility and alignment accurate on
+hyperv_drm.
 
 ---
 --- a/drivers/hid/hid-hyperv.c	2026-12-06 22:24:19.108293468 -0500
-+++ b/drivers/hid/hid-hyperv.c	2026-12-06 22:24:19.134107074 -0500
-@@ -12,6 +12,12 @@
++++ b/drivers/hid/hid-hyperv.c	2026-12-07 16:25:00.000000000 -0500
+@@ -12,6 +12,13 @@
  #include <linux/hid.h>
  #include <linux/hiddev.h>
  #include <linux/hyperv.h>
++#include <linux/ktime.h>
 +#include <linux/math64.h>
 +
-+#define MOUSEVSC_REL_WIDTH	1280
-+#define MOUSEVSC_REL_HEIGHT	960
++#define MOUSEVSC_REL_WIDTH	2048
++#define MOUSEVSC_REL_HEIGHT	1536
 +#define MOUSEVSC_FP_SHIFT	8
 +#define MOUSEVSC_FP_SCALE	(1 << MOUSEVSC_FP_SHIFT)
  
  
  struct hv_input_dev_info {
-@@ -141,6 +147,13 @@
+@@ -141,6 +148,23 @@
  	u32			report_desc_size;
  	struct hv_input_dev_info hid_dev_info;
  	struct hid_device       *hid_device;
 +	struct input_dev	*rel_input;
 +	bool			have_abs_x;
 +	bool			have_abs_y;
++	bool			synced_origin;
++	bool			first_report_logged;
++	bool			have_pending_abs;
++	s32			pending_dx;
++	s32			pending_dy;
++	s32			abs_x_min;
++	s32			abs_x_max;
++	s32			abs_y_min;
++	s32			abs_y_max;
++	ktime_t			last_report_time;
 +	s64			prev_fp_x;
 +	s64			prev_fp_y;
 +	s32			rem_fp_x;
@@ -36,13 +49,18 @@ as a relative mouse instead of hiding the cursor on hyperv_drm.
  	u8			input_buf[HID_MAX_BUFFER_SIZE];
  };
  
-@@ -443,8 +456,109 @@
+@@ -443,8 +467,186 @@
  	return 0;
  }
  
 +static struct mousevsc_dev *mousevsc_get_dev(struct hid_device *hid_dev)
 +{
-+	struct hv_device *hv_dev = hid_get_drvdata(hid_dev);
++	struct hv_device *hv_dev = hid_dev->driver_data;
++
++	if (!hv_dev)
++		hv_dev = hid_get_drvdata(hid_dev);
++	if (!hv_dev && hid_dev->dev.parent)
++		hv_dev = device_to_hv_device(hid_dev->dev.parent);
 +
 +	return hv_dev ? hv_get_drvdata(hv_dev) : NULL;
 +}
@@ -98,28 +116,40 @@ as a relative mouse instead of hiding the cursor on hyperv_drm.
 +
 +	switch (usage->hid) {
 +	case HID_GD_X:
-+		if (field->flags & HID_MAIN_ITEM_RELATIVE)
-+			delta = value;
-+		else
++		if (field->flags & HID_MAIN_ITEM_RELATIVE) {
++			if (value)
++				input_report_rel(rel_input, REL_X, value);
++		} else {
++			if (!input_dev->have_abs_x) {
++				input_dev->abs_x_min = field->logical_minimum;
++				input_dev->abs_x_max = field->logical_maximum;
++			}
 +			delta = mousevsc_abs_to_rel(value, field,
 +						    MOUSEVSC_REL_WIDTH,
 +						    &input_dev->have_abs_x,
 +						    &input_dev->prev_fp_x,
 +						    &input_dev->rem_fp_x);
-+		if (delta)
-+			input_report_rel(rel_input, REL_X, delta);
++			input_dev->pending_dx += delta;
++			input_dev->have_pending_abs = true;
++		}
 +		return 1;
 +	case HID_GD_Y:
-+		if (field->flags & HID_MAIN_ITEM_RELATIVE)
-+			delta = value;
-+		else
++		if (field->flags & HID_MAIN_ITEM_RELATIVE) {
++			if (value)
++				input_report_rel(rel_input, REL_Y, value);
++		} else {
++			if (!input_dev->have_abs_y) {
++				input_dev->abs_y_min = field->logical_minimum;
++				input_dev->abs_y_max = field->logical_maximum;
++			}
 +			delta = mousevsc_abs_to_rel(value, field,
 +						    MOUSEVSC_REL_HEIGHT,
 +						    &input_dev->have_abs_y,
 +						    &input_dev->prev_fp_y,
 +						    &input_dev->rem_fp_y);
-+		if (delta)
-+			input_report_rel(rel_input, REL_Y, delta);
++			input_dev->pending_dy += delta;
++			input_dev->have_pending_abs = true;
++		}
 +		return 1;
 +	case HID_GD_WHEEL:
 +		if (value)
@@ -134,9 +164,69 @@ as a relative mouse instead of hiding the cursor on hyperv_drm.
 +				struct hid_report *report)
 +{
 +	struct mousevsc_dev *input_dev = mousevsc_get_dev(hid_dev);
++	struct input_dev *rel;
++	s32 dx, dy;
++	bool pending_abs;
 +
-+	if (input_dev && input_dev->rel_input)
-+		input_sync(input_dev->rel_input);
++	if (!input_dev || !input_dev->rel_input)
++		return;
++
++	rel = input_dev->rel_input;
++	dx = input_dev->pending_dx;
++	dy = input_dev->pending_dy;
++	pending_abs = input_dev->have_pending_abs;
++	input_dev->pending_dx = 0;
++	input_dev->pending_dy = 0;
++	input_dev->have_pending_abs = false;
++
++	if (pending_abs && input_dev->have_abs_x && input_dev->have_abs_y) {
++		ktime_t now = ktime_get();
++		s32 rem_x_tmp, rem_y_tmp;
++		s32 target_x = (s32)div_s64_rem(input_dev->prev_fp_x,
++						MOUSEVSC_FP_SCALE,
++						&rem_x_tmp);
++		s32 target_y = (s32)div_s64_rem(input_dev->prev_fp_y,
++						MOUSEVSC_FP_SCALE,
++						&rem_y_tmp);
++		bool near_edge = target_x < 96 ||
++				 target_x > (MOUSEVSC_REL_WIDTH - 96) ||
++				 target_y < 96 ||
++				 target_y > (MOUSEVSC_REL_HEIGHT - 96);
++		bool need_resync = !input_dev->synced_origin ||
++				   abs(dx) > 128 || abs(dy) > 128 ||
++				   ((dx || dy) && near_edge &&
++				    ktime_ms_delta(now, input_dev->last_report_time) > 200);
++
++		if (need_resync) {
++			input_dev->rem_fp_x = rem_x_tmp;
++			input_dev->rem_fp_y = rem_y_tmp;
++			input_report_rel(rel, REL_X, -MOUSEVSC_REL_WIDTH);
++			input_report_rel(rel, REL_Y, -MOUSEVSC_REL_HEIGHT);
++			input_sync(rel);
++			if (target_x)
++				input_report_rel(rel, REL_X, target_x);
++			if (target_y)
++				input_report_rel(rel, REL_Y, target_y);
++			input_dev->synced_origin = true;
++		} else {
++			if (dx)
++				input_report_rel(rel, REL_X, dx);
++			if (dy)
++				input_report_rel(rel, REL_Y, dy);
++		}
++		input_dev->last_report_time = now;
++	}
++
++	input_sync(rel);
++
++	if (!input_dev->first_report_logged) {
++		input_dev->first_report_logged = true;
++		hid_info(hid_dev,
++			 "first SynthHid report processed (synced_origin=%d x=[%d..%d] y=[%d..%d])\n",
++			 input_dev->synced_origin ? 1 : 0,
++			 input_dev->abs_x_min, input_dev->abs_x_max,
++			 input_dev->abs_y_min, input_dev->abs_y_max);
++	}
 +}
 +
  static int mousevsc_hid_probe(struct hid_device *hid_dev, const struct hid_device_id *id)
@@ -146,7 +236,7 @@ as a relative mouse instead of hiding the cursor on hyperv_drm.
  	int ret;
  
  	ret = hid_parse(hid_dev);
-@@ -453,15 +567,69 @@
+@@ -453,15 +655,80 @@
  		return ret;
  	}
  
@@ -162,11 +252,18 @@ as a relative mouse instead of hiding the cursor on hyperv_drm.
  		return ret;
  	}
  
-+	if (!input_dev)
-+		return 0;
++	if (!input_dev) {
++		hid_err(hid_dev,
++			"mousevsc_get_dev returned NULL; aborting rel_input registration\n");
++		hid_hw_stop(hid_dev);
++		return -ENODEV;
++	}
++
++	hid_set_drvdata(hid_dev, input_dev->device);
 +
 +	rel_input = input_allocate_device();
 +	if (!rel_input) {
++		hid_err(hid_dev, "failed to allocate relative mouse input device\n");
 +		hid_hw_stop(hid_dev);
 +		return -ENOMEM;
 +	}
@@ -193,12 +290,16 @@ as a relative mouse instead of hiding the cursor on hyperv_drm.
 +
 +	ret = input_register_device(rel_input);
 +	if (ret) {
++		hid_err(hid_dev, "failed to register %s: %d\n",
++			rel_input->name, ret);
 +		input_free_device(rel_input);
 +		hid_hw_stop(hid_dev);
 +		return ret;
 +	}
 +
 +	input_dev->rel_input = rel_input;
++	hid_info(hid_dev, "registered %s (%dx%d EV_REL 1:1 calibrated)\n",
++		 rel_input->name, MOUSEVSC_REL_WIDTH, MOUSEVSC_REL_HEIGHT);
  	return 0;
  }
  
@@ -217,7 +318,7 @@ as a relative mouse instead of hiding the cursor on hyperv_drm.
  static const struct hid_ll_driver mousevsc_ll_driver = {
  	.parse = mousevsc_hid_parse,
  	.open = mousevsc_hid_open,
-@@ -480,6 +648,9 @@
+@@ -480,6 +747,9 @@
  	.name = "hid-hyperv",
  	.id_table = mousevsc_devices,
  	.probe = mousevsc_hid_probe,
@@ -227,7 +328,16 @@ as a relative mouse instead of hiding the cursor on hyperv_drm.
  };
  
  static int mousevsc_probe(struct hv_device *device,
-@@ -564,6 +735,10 @@
+@@ -530,6 +800,8 @@
+ 
+ 	sprintf(hid_dev->name, "%s", "Microsoft Vmbus HID-compliant Mouse");
+ 
++	hid_dev->dev.parent = &device->device;
++	hid_dev->driver_data = device;
+ 	hid_set_drvdata(hid_dev, device);
+ 
+ 	ret = hid_add_device(hid_dev);
+@@ -564,6 +836,10 @@
  	vmbus_close(dev->channel);
  	hid_hw_stop(input_dev->hid_device);
  	hid_destroy_device(input_dev->hid_device);
@@ -238,7 +348,7 @@ as a relative mouse instead of hiding the cursor on hyperv_drm.
  	mousevsc_free_device(input_dev);
  }
  
-@@ -576,8 +751,16 @@
+@@ -576,8 +852,21 @@
  
  static int mousevsc_resume(struct hv_device *dev)
  {
@@ -248,6 +358,11 @@ as a relative mouse instead of hiding the cursor on hyperv_drm.
 +	if (input_dev) {
 +		input_dev->have_abs_x = false;
 +		input_dev->have_abs_y = false;
++		input_dev->synced_origin = false;
++		input_dev->have_pending_abs = false;
++		input_dev->pending_dx = 0;
++		input_dev->pending_dy = 0;
++		input_dev->last_report_time = 0;
 +		input_dev->rem_fp_x = 0;
 +		input_dev->rem_fp_y = 0;
 +	}

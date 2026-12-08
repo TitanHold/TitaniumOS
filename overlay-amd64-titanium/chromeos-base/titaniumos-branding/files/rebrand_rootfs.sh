@@ -36,14 +36,33 @@ python3 "${BRAND_DIR}/rebrand_chrome_paks.py" \
 # 3. GRUB EFI template menuentry titles (keep slot ordering, vmlinuz.{A,B}, dm=, root=, cros_efi intact)
 GRUB_CFG="${ROOTFS_DIR}/boot/efi/boot/grub.cfg"
 if [[ -f "${GRUB_CFG}" ]]; then
-  sed -i \
-    -e 's/^menuentry "local image A" {/menuentry "TitaniumOS (Slot A)" {/' \
-    -e 's/^menuentry "local image B" {/menuentry "TitaniumOS (Slot B)" {/' \
-    -e 's/^menuentry "verified image A" {/menuentry "TitaniumOS Verified (Slot A)" {/' \
-    -e 's/^menuentry "verified image B" {/menuentry "TitaniumOS Verified (Slot B)" {/' \
-    -e 's/^menuentry "Alternate USB Boot" {/menuentry "TitaniumOS USB Boot" {/' \
+  sed -i -E \
+    -e 's/^menuentry "local image A" \{/menuentry "TitaniumOS (Slot A)" \{/' \
+    -e 's/^menuentry "local image B" \{/menuentry "TitaniumOS (Slot B)" \{/' \
+    -e 's/^menuentry "verified image A" \{/menuentry "TitaniumOS Verified (Slot A)" \{/' \
+    -e 's/^menuentry "verified image B" \{/menuentry "TitaniumOS Verified (Slot B)" \{/' \
+    -e 's/^menuentry "Alternate USB Boot" \{/menuentry "TitaniumOS USB Boot" \{/' \
     -e 's/dm_verity\.error_behavior=3/dm_verity.error_behavior=eio/g' \
     "${GRUB_CFG}"
+  python3 - "${GRUB_CFG}" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+out = []
+for ln in p.read_text(encoding="utf-8").splitlines(keepends=True):
+    if "dm_verity.error_behavior=eio" in ln:
+        toks = ln.rstrip("\n").split(" ")
+        seen = False
+        dedup = []
+        for t in toks:
+            if t == "dm_verity.error_behavior=eio":
+                if seen:
+                    continue
+                seen = True
+            dedup.append(t)
+        ln = " ".join(dedup) + "\n"
+    out.append(ln)
+p.write_text("".join(out), encoding="utf-8")
+PYEOF
   if grep -q 'dm_verity\.error_behavior=3' "${GRUB_CFG}"; then
     echo "ERROR: ${GRUB_CFG} still contains dm_verity.error_behavior=3" >&2
     exit 1
@@ -70,6 +89,25 @@ if [[ -d "${SYSLINUX_DIR}" ]]; then
       -e 's/menu label chromeos-vhd\.B/menu label TitaniumOS Verified (Slot B)/g' \
       -e 's/dm_verity\.error_behavior=3/dm_verity.error_behavior=eio/g' \
       "${cfg}"
+    python3 - "${cfg}" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+out = []
+for ln in p.read_text(encoding="utf-8").splitlines(keepends=True):
+    if "dm_verity.error_behavior=eio" in ln:
+        toks = ln.rstrip("\n").split(" ")
+        seen = False
+        dedup = []
+        for t in toks:
+            if t == "dm_verity.error_behavior=eio":
+                if seen:
+                    continue
+                seen = True
+            dedup.append(t)
+        ln = " ".join(dedup) + "\n"
+    out.append(ln)
+p.write_text("".join(out), encoding="utf-8")
+PYEOF
   done
   if [[ -f "${SYSLINUX_DIR}/README" ]]; then
     sed -i 's/non-Chrome OS BIOS/non-ChromiumOS\/TitaniumOS legacy BIOS/g' "${SYSLINUX_DIR}/README"

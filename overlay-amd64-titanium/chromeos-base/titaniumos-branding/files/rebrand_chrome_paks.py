@@ -45,16 +45,30 @@ RESOURCES_SVG_MAP = {
     11154: ("product_logo_256.svg", b"<svg"),
     11155: ("product_logo_160.svg", b"<svg"),
     11206: ("product_logo_528.svg", b"<svg"),
+    18302: ("google_g_32.svg", b"<svg"),
     29561: ("card_chrome_product.svg", b"card_chrome_product"),
     51897: ("chrome_logo_dark.svg", b"<svg"),
+    52371: ("cloud_drive_16.svg", b"<svg"),
     52431: ("ntp_logo_272x92.svg", b"<svg"),
 }
 
+MULTIDEVICE_GOOGLE_G_RID = 28698
+TITANIUM_ICONSET_GOOGLE_G = (
+    '<g id="google-g" fill="none">'
+    '<g transform="scale(0.5)">'
+    '<polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="#1f4e79" stroke="#6ea8de" stroke-width="3"/>'
+    '<polygon points="32,12 49,22 49,42 32,52 15,42 15,22" fill="#141922" stroke="#9aa7b8" stroke-width="2"/>'
+    '<path d="M21 25h22v4.5h-8.5V43h-5V29.5H21V25z" fill="#eef2f7"/>'
+    '<circle cx="43.5" cy="39.5" r="2.5" fill="#4cc38a"/>'
+    '</g></g>'
+)
+
 # Patterns masked BEFORE string replacement so URLs, tags, ICU syntax,
-# and technical identifiers are never corrupted.
+# legal notices, and technical identifiers are never corrupted.
 PROTECTED_SPAN_RE = re.compile(
     r"(?:"
     r"(?:chrome|chrome-extension|chrome-untrusted|chrome-search|https?|file)://[^\s\"'<>]+"
+    r"|\b[a-z0-9.-]+\.google\.com(?:/[^\s\"'<>]*)?"
     r"|(?:<a[^>]*>)?Chromium(?:</a>)?\s+open\s+source\s+project"
     r"|<[^>]+>"
     r"|\$i18n\{[^}]+\}"
@@ -63,22 +77,70 @@ PROTECTED_SPAN_RE = re.compile(
     r"|\{[0-9]+,[^}]+\}"
     r"|\b(?:chromedriver|chromoting|chromevox|chromeos-[a-z0-9_-]+|chrome-[a-z0-9_-]+|chrome_[a-z0-9_]+|chromium_[a-z0-9_]+)\b"
     r"|\bThe\s+Chromium(?:\s*OS)?\s+Authors\b"
+    r"|\bGoogle\s+(?:LLC|Inc\.?)\b"
     r")",
     re.IGNORECASE,
 )
 
 # Longest-first word-boundary substitutions applied only to unmasked prose spans.
 BRAND_RULES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bGoogle\s+Chrome\s*OS\s+Flex\b"), "TitaniumOS"),
+    (re.compile(r"\bChrome\s*OS\s+Flex\b"), "TitaniumOS"),
     (re.compile(r"\bGoogle\s+Chrome\s*OS\b"), "TitaniumOS"),
     (re.compile(r"\bChromium\s*OS\b"), "TitaniumOS"),
     (re.compile(r"\bChrome\s*OS\b"), "TitaniumOS"),
     (re.compile(r"\bChromebook\s+Plus\b"), "TitaniumOS Device"),
+    (re.compile(r"\bChromebooks\b"), "TitaniumOS devices"),
     (re.compile(r"\bChromebook\b"), "TitaniumOS device"),
     (re.compile(r"\bYou\s+and\s+Google\b"), "User & Account"),
-    (re.compile(r"\bSearch\s+Google\b(?!\s+(?:Drive|Docs|Sheets|Slides|Photos|Play|Lens))"), "Search"),
+    (re.compile(r"\bGoogle\s+Account\s+password\b"), "local account password"),
+    (re.compile(r"\bGoogle\s+Accounts\b"), "Local Accounts"),
+    (re.compile(r"\bGoogle\s+Account\b"), "Local Account"),
+    (re.compile(r"\bGoogle\s+accounts\b"), "local accounts"),
+    (re.compile(r"\bGoogle\s+account\b"), "local account"),
+    (re.compile(r"\bGoogle\s+Password\s+Manager\b"), "Password Manager"),
+    (re.compile(r"\bGoogle\s+Safe\s+Browsing\b"), "Safe Browsing"),
+    (re.compile(r"\bGoogle\s+Wallet\b"), "Digital Wallet"),
+    (re.compile(r"\bGoogle\s+Pay\b"), "Payment Service"),
+    (re.compile(r"\bGoogle\s+Play\s+Store\b"), "App Store"),
+    (re.compile(r"\bGoogle\s+Play\b"), "App Store"),
+    (re.compile(r"\bGoogle\s+Drive\b"), "Cloud Drive"),
+    (re.compile(r"\bGoogle\s+Search\b"), "Web Search"),
+    (re.compile(r"\bGoogle\s+Lens\b"), "Visual Search"),
+    (re.compile(r"\bGoogle\s+Assistant\b"), "Voice Assistant"),
+    (re.compile(r"\bGoogle\s+AI\b"), "Cloud AI"),
+    (re.compile(r"\bGoogle\s+Translate\b"), "Translation Service"),
+    (re.compile(r"\bGoogle\s+Photos\b"), "Cloud Photos"),
+    (re.compile(r"\bGoogle\s+Docs\b"), "Cloud Docs"),
+    (re.compile(r"\bGoogle\s+Sheets\b"), "Cloud Sheets"),
+    (re.compile(r"\bGoogle\s+Slides\b"), "Cloud Slides"),
+    (re.compile(r"\bGoogle\s+Calendar\b"), "Cloud Calendar"),
+    (re.compile(r"\bGoogle\s+Contacts\b"), "Cloud Contacts"),
+    (re.compile(r"\bGoogle\s+Cloud\b(?!\s+(?:Drive|Photos|Docs|Sheets|Slides|Calendar|Contacts|AI)\b)"), "Cloud"),
+    (re.compile(r"\bGoogle\s+Workspace\b"), "Enterprise Workspace"),
+    (re.compile(r"\bGoogle\s+Admin\b"), "System Admin"),
+    (re.compile(r"\bGoogle\s+API\s+keys\b"), "Upstream API keys"),
+    (re.compile(r"\bGoogle\s+services\b"), "cloud services"),
+    (re.compile(r"\bGoogle\s+products\b"), "external services"),
+    (re.compile(r"\bGoogle\s+apps\b"), "external apps"),
+    (re.compile(r"\bGoogle\s+servers\b"), "remote servers"),
+    (re.compile(r"\bGoogle\s+Privacy\s+Policy\b"), "Privacy Policy"),
+    (re.compile(r"\bGoogle\s+Terms\s+of\s+Service\b"), "Terms of Service"),
+    (re.compile(r"\bGoogle\s+Help\b"), "Help"),
+    (re.compile(r"\bGoogle\s+Support\b"), "Support"),
+    (re.compile(r"\bChrome\s+Web\s+Store\b"), "Extension Store"),
+    (re.compile(r"\bChrome\s+Sync\b"), "Sync"),
+    (re.compile(r"\bSigned\s+in\s+to\s+Google\b"), "Signed in"),
+    (re.compile(r"\bSign\s+in\s+to\s+Google\b"), "Sign in"),
+    (re.compile(r"\bSearch\s+Google\b"), "Search the web"),
     (re.compile(r"\bGoogle\s+Chrome\b"), "Titanium Browser"),
     (re.compile(r"\bChromium\b"), "Titanium Browser"),
     (re.compile(r"\bChrome\b"), "Titanium Browser"),
+    (re.compile(r"\bGoogle['\u2019]s\b"), "external"),
+    (re.compile(r"\bto\s+Google\b"), "to external servers"),
+    (re.compile(r"\bfrom\s+Google\b"), "from external servers"),
+    (re.compile(r"\bby\s+Google\b"), "externally"),
+    (re.compile(r"\bwith\s+Google\b"), "with external services"),
 ]
 
 TAG_RE = re.compile(r"<[^>]+>")
@@ -93,6 +155,9 @@ def parse_datapack_v5(data: bytes) -> tuple[int, list[tuple[int, bytes]], list[t
     version, encoding, _pad, resource_count, alias_count = struct.unpack_from("<IB3sHH", data, 0)
     if version != PAK_VERSION:
         raise ValueError(f"Unsupported DataPack version {version}; expected {PAK_VERSION}")
+    min_size = 12 + (resource_count + 1) * 6 + alias_count * 4
+    if len(data) < min_size:
+        raise ValueError(f"DataPack truncated: {len(data)} < {min_size} bytes")
 
     index_off = 12
     entries: list[tuple[int, int]] = []
@@ -312,6 +377,34 @@ def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
         item_dict[rid] = zstd_compress_chrome_frame(new_svg)
         svg_replaced += 1
 
+    # Surgically replace only the <g id="google-g"> group inside multidevice-setup-icons-32
+    if MULTIDEVICE_GOOGLE_G_RID not in item_dict:
+        raise KeyError(f"Expected resource id {MULTIDEVICE_GOOGLE_G_RID} missing from {pak_path}")
+    iconset_payload = item_dict[MULTIDEVICE_GOOGLE_G_RID]
+    iconset_is_zstd = iconset_payload[:4] == b"\x28\xb5\x2f\xfd"
+    if iconset_is_zstd:
+        iconset_text = subprocess.run(
+            ["zstd", "-d", "-q", "--stdout"], input=iconset_payload, capture_output=True, check=True
+        ).stdout.decode("utf-8")
+    else:
+        iconset_text = iconset_payload.decode("utf-8")
+    updated_iconset, g_matches = re.subn(
+        r'<g\b[^>]*\bid="google-g"[^>]*>.*?</g>',
+        TITANIUM_ICONSET_GOOGLE_G,
+        iconset_text,
+        count=0,
+        flags=re.DOTALL,
+    )
+    if g_matches != 1:
+        raise ValueError(
+            f"Expected exactly 1 <g id=\"google-g\"> match in rid={MULTIDEVICE_GOOGLE_G_RID}, got {g_matches}"
+        )
+    updated_iconset_bytes = updated_iconset.encode("utf-8")
+    item_dict[MULTIDEVICE_GOOGLE_G_RID] = (
+        zstd_compress_chrome_frame(updated_iconset_bytes) if iconset_is_zstd else updated_iconset_bytes
+    )
+    svg_replaced += 1
+
     repacked = build_datapack_v5(encoding, list(item_dict.items()), aliases)
     pak_path.write_bytes(repacked)
     return png_replaced, svg_replaced
@@ -324,17 +417,19 @@ def main() -> int:
     args = parser.parse_args()
 
     en_pak = args.chrome_dir / "locales" / "en-US.pak"
+    en_gb_pak = args.chrome_dir / "locales" / "en-GB.pak"
     p100 = args.chrome_dir / "chrome_100_percent.pak"
     p200 = args.chrome_dir / "chrome_200_percent.pak"
     res_pak = args.chrome_dir / "resources.pak"
 
     en_changes = rebrand_en_us_pak(en_pak)
+    en_gb_changes = rebrand_en_us_pak(en_gb_pak) if en_gb_pak.is_file() else 0
     c100_changes = rebrand_percent_pak(p100, CHROME_100_PNG_MAP, args.assets_dir)
     c200_changes = rebrand_percent_pak(p200, CHROME_200_PNG_MAP, args.assets_dir)
     res_pngs, res_svgs = rebrand_resources_pak(res_pak, args.assets_dir)
 
     print(
-        f"rebrand_chrome_paks: en-US={en_changes} strings, "
+        f"rebrand_chrome_paks: en-US={en_changes} strings, en-GB={en_gb_changes} strings, "
         f"100%={c100_changes} PNGs, 200%={c200_changes} PNGs, "
         f"resources={res_pngs} PNGs + {res_svgs} SVGs"
     )

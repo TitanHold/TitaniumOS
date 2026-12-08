@@ -217,6 +217,26 @@ def generate_logos_and_avatar(out_dir: Path, mark_svg: Path, favicon_svg: Path) 
         encoding="utf-8",
     )
 
+    # 32x32 TitaniumOS hexagonal mark SVG replacement (resources.pak rid=18302)
+    (logo_dir / "google_g_32.svg").write_text(
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 64 64" fill="none">'
+        f'<polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="{PRIMARY_HEX}" stroke="{ACCENT_HEX}" stroke-width="3"/>'
+        f'<polygon points="32,12 49,22 49,42 32,52 15,42 15,22" fill="{SURFACE_HEX}" stroke="{MUTED_HEX}" stroke-width="2"/>'
+        f'<path d="M21 25h22v4.5h-8.5V43h-5V29.5H21V25z" fill="{INK_HEX}"/>'
+        f'<circle cx="43.5" cy="39.5" r="2.5" fill="{OK_HEX}"/>'
+        f'</svg>\n',
+        encoding="utf-8",
+    )
+
+    # 16x16 neutral cloud-drive SVG replacement (resources.pak rid=52371)
+    (logo_dir / "cloud_drive_16.svg").write_text(
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">'
+        f'<path d="M4.5 13h7.25a2.75 2.75 0 0 0 .48-5.46A4 4 0 0 0 4.5 6.2a2.5 2.5 0 0 0 0 6.8z" '
+        f'fill="{PRIMARY_HEX}" stroke="{ACCENT_HEX}" stroke-width="1.25" stroke-linejoin="round"/>'
+        f'</svg>\n',
+        encoding="utf-8",
+    )
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)

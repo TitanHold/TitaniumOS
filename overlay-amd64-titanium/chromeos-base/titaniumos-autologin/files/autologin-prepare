@@ -277,6 +277,15 @@ seed_user_preferences() {
           (.session // {})
           + (if ((.session // {}).restore_on_startup == null) then {"restore_on_startup": 4, "startup_urls": [$start_url]} else {} end)
         )
+      | .settings = (
+          (.settings // {})
+          + {
+              "mouse": (
+                ((.settings // {}).mouse // {})
+                + (if ((((.settings // {}).mouse // {}).acceleration) == null) then {"acceleration": false} else {} end)
+              )
+            }
+        )
       ' > "${tmp_prefs}"; then
     rm -f "${tmp_prefs}"
     log_err "jq merge failed for ${prefs_file}"
