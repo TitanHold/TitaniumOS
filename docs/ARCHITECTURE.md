@@ -1,6 +1,6 @@
 # TitaniumOS Architecture
 
-TitaniumOS (`amd64-titanium`) builds directly on upstream ChromiumOS (`amd64-generic`, R161) through a self-contained Portage board overlay (`overlay-amd64-titanium/`), kernel hardening and bare-metal hardware fragments, a hardened Chromium GN profile, and an ordered 11-patch upstream series (`patches/chromiumos/SERIES`, `0001`–`0011`).
+TitaniumOS (`amd64-titanium`) builds directly on upstream ChromiumOS (`amd64-generic`, R161) through a self-contained Portage board overlay (`overlay-amd64-titanium/`), kernel hardening and bare-metal hardware fragments, a hardened Chromium GN profile, and an ordered 12-patch upstream series (`patches/chromiumos/SERIES`, `0001`–`0012`).
 
 ## Boot & Integrity Chain
 
@@ -35,9 +35,9 @@ Chromium's renderer and browser processes already use **PartitionAlloc** with **
 
 ## Upstream Patch Queue (`patches/chromiumos/SERIES`)
 
-TitaniumOS keeps upstream source diffs confined to 11 ordered patches (`0001`–`0011`):
+TitaniumOS keeps upstream source diffs confined to 12 ordered patches (`0001`–`0012`):
 
-- `src/platform2`: `0001-oobe-local-offline-accounts.patch`, `0002-update-engine-offutt-pinning.patch`, `0003-disable-telemetry-metrics-rlz.patch`, `0005-degoogle-captive-portal-and-time.patch`, `0008-titaniumos-autologin-session.patch`, `0009-cros-disks-optional-smbfs-helper.patch`, `0010-vm-tools-concierge-hardening.patch`
+- `src/platform2`: `0001-oobe-local-offline-accounts.patch`, `0002-update-engine-offutt-pinning.patch`, `0003-disable-telemetry-metrics-rlz.patch`, `0005-degoogle-captive-portal-and-time.patch`, `0008-titaniumos-autologin-session.patch`, `0009-cros-disks-optional-smbfs-helper.patch`, `0010-vm-tools-concierge-hardening.patch`, `0012-libhwsec-tpm2-uefi-current-user-pcr11.patch`
 - `src/third_party/chromium/src`: `0004-chromium-vanadium-hardening.patch`
 - `src/platform/minigbm`: `0006-minigbm-hyperv-simpledrm.patch`
 - `src/third_party/mesa-reven`: `0007-mesa-reven-dmabuf-mmap.patch`
