@@ -11,4 +11,4 @@ TitaniumOS prioritizes preventative memory-safety mitigations, verified immutabi
 
 ## Vulnerability Reporting
 
-Please disclose security vulnerabilities privately via GitHub Security Advisories on `adpaolucci/TitaniumOS` (or `adpaolucci/Offutt` for update protocol/server issues). Include reproduction steps, affected board/version, and impact on the [Threat Model](docs/THREAT_MODEL.md).
+Please disclose security vulnerabilities privately via GitHub Security Advisories on `TitanHold/TitaniumOS` (or `TitanHold/Offutt` for update protocol/server issues). Include reproduction steps, affected board/version, and impact on the [Threat Model](docs/THREAT_MODEL.md).

@@ -21,8 +21,8 @@
 
 ## Related Repositories
 
-- **Update Server & Release CLI**: [`adpaolucci/Offutt`](https://github.com/TitanHold/Offutt)
-- **Website & Documentation**: [`adpaolucci/TitaniumOS.org`](https://github.com/adpaolucci/TitaniumOS.org)
+- **Update Server & Release CLI**: [`TitanHold/Offutt`](https://github.com/TitanHold/Offutt)
+- **Website & Documentation**: [`TitanHold/TitaniumOS.org`](https://github.com/TitanHold/TitaniumOS.org)
 
 ## License
 

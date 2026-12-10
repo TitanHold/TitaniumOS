@@ -4,7 +4,7 @@
 
 - Build host running Ubuntu 22.04/24.04 x86_64 with >= 32 GB RAM and >= 200 GB free NVMe space
 - ChromiumOS `depot_tools` (`repo`, `cros_sdk`) installed on `PATH`
-- OpenSSL 3.x, OpenSSH (`ssh-keygen`), `sbsign`/`sbverify` (`sbsigntool`), `efitools` (`cert-to-efi-sig-list`, `sign-efi-sig-list` for `.esl`/`.auth` UEFI Secure Boot payloads), and `offutt-ctl` (from `adpaolucci/Offutt`) for release key generation and catalog publishing
+- OpenSSL 3.x, OpenSSH (`ssh-keygen`), `sbsign`/`sbverify` (`sbsigntool`), `efitools` (`cert-to-efi-sig-list`, `sign-efi-sig-list` for `.esl`/`.auth` UEFI Secure Boot payloads), and `offutt-ctl` (from `TitanHold/Offutt`) for release key generation and catalog publishing
 - For remote GCP builds and local Hyper-V testing on Windows: PowerShell 5.1+, Google Cloud CLI (`gcloud.cmd`), Git for Windows (`libzstd.dll`), and Hyper-V Generation 2 support
 
 ## 1. Sync ChromiumOS + TitaniumOS Manifest
