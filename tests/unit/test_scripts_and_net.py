@@ -191,6 +191,63 @@ class ScriptsAndNetTests(unittest.TestCase):
                 self.assertNotEqual(strict_res.returncode, 0, f"{var_name}=true should fail")
                 self.assertIn("target checkout directory missing", strict_res.stderr)
 
+    def test_apply_patches_refuses_stale_patch_revision(self) -> None:
+        """A newer revision of an already-applied patch must stop with the file
+        list, not 3-way merge on top and leave conflict markers."""
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tool = root / "tool"
+            (tool / "scripts").mkdir(parents=True)
+            (tool / "patches/chromiumos").mkdir(parents=True)
+            shutil.copy(APPLY_PATCHES_SH, tool / "scripts/apply-patches.sh")
+            (tool / "patches/chromiumos/SERIES").write_text(
+                "src/platform2 0002-test.patch\n", encoding="utf-8"
+            )
+            p2 = root / "cros/src/platform2"
+            p2.mkdir(parents=True)
+            git = ["git", "-C", str(p2), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            subprocess.run(["git", "init", "-q", str(p2)], check=True)
+            (p2 / "f.txt").write_text("a\nb\nc\n", encoding="utf-8")
+            subprocess.run(git + ["add", "f.txt"], check=True)
+            subprocess.run(git + ["commit", "-qm", "base"], check=True)
+
+            def make_patch(new_text: str) -> str:
+                (p2 / "f.txt").write_text(new_text, encoding="utf-8")
+                diff = subprocess.run(
+                    git + ["diff"], check=True, capture_output=True, text=True
+                ).stdout
+                subprocess.run(git + ["checkout", "-q", "--", "f.txt"], check=True)
+                return diff
+
+            v1 = make_patch("a\nb-v1\nc\n")
+            v2 = make_patch("a\nb-v2\nc\n")
+            patch_file = tool / "patches/chromiumos/0002-test.patch"
+            run = lambda: subprocess.run(  # noqa: E731
+                ["bash", str(tool / "scripts/apply-patches.sh"), str(root / "cros")],
+                env={**os.environ, "DRY_RUN": "false"},
+                capture_output=True,
+                text=True,
+            )
+
+            # Fresh tree: v1 applies cleanly; rerun skips it.
+            patch_file.write_text(v1, encoding="utf-8")
+            first = run()
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual((p2 / "f.txt").read_text(encoding="utf-8"), "a\nb-v1\nc\n")
+            self.assertIn("already applied", run().stdout)
+
+            # v2 over an applied v1: refuse, name the file, leave it untouched.
+            patch_file.write_text(v2, encoding="utf-8")
+            stale = run()
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn("already have local changes", stale.stderr)
+            self.assertIn("f.txt", stale.stderr)
+            text = (p2 / "f.txt").read_text(encoding="utf-8")
+            self.assertEqual(text, "a\nb-v1\nc\n")
+            self.assertNotIn("<<<<<<<", text)
+
     def test_build_image_help_and_rootfs_verification_rejection(self) -> None:
         help_res = subprocess.run(
             ["bash", str(BUILD_IMAGE_SH), "--help"],

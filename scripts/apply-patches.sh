@@ -77,8 +77,37 @@ while IFS= read -r line || [[ -n "${line}" ]]; do
   else
     if git -C "${target_dir}" apply --reverse --check "${patch_path}" >/dev/null 2>&1; then
       echo "  (already applied; skipping)"
+    elif git -C "${target_dir}" apply --check "${patch_path}" >/dev/null 2>&1; then
+      git -C "${target_dir}" apply "${patch_path}"
     else
-      git -C "${target_dir}" apply --3way "${patch_path}"
+      # Neither fully applied nor cleanly applicable. If the files this patch
+      # touches already carry local changes (typically an older revision of
+      # the same patch), a 3-way merge would layer the new revision on top
+      # and leave conflict markers. Refuse and name the files instead.
+      mapfile -t patch_files < <(git -C "${target_dir}" apply --numstat "${patch_path}" 2>/dev/null | cut -f3-)
+      dirty_files=""
+      if [[ "${#patch_files[@]}" -gt 0 ]]; then
+        dirty_files="$(git -C "${target_dir}" status --porcelain -- "${patch_files[@]}")"
+      fi
+      if [[ -n "${dirty_files}" ]]; then
+        echo "Error: ${patch_name} is not applied and does not apply cleanly, and files it" >&2
+        echo "       touches in ${target_rel} already have local changes (likely an older" >&2
+        echo "       revision of this patch). Back them up, restore them to HEAD, and rerun:" >&2
+        printf '         %s\n' "${dirty_files}" >&2
+        exit 1
+      fi
+      # Clean tree, upstream drift only: try a 3-way merge, but never leave
+      # conflict markers behind silently.
+      if ! git -C "${target_dir}" apply --3way "${patch_path}"; then
+        echo "Error: ${patch_name} failed to apply (3-way) to ${target_rel}." >&2
+        exit 1
+      fi
+      unmerged="$(git -C "${target_dir}" diff --name-only --diff-filter=U)"
+      if [[ -n "${unmerged}" ]]; then
+        echo "Error: ${patch_name} left merge conflicts in ${target_rel}:" >&2
+        printf '         %s\n' "${unmerged}" >&2
+        exit 1
+      fi
     fi
   fi
 done < "${SERIES_FILE}"
