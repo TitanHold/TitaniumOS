@@ -1,6 +1,6 @@
 # TitaniumOS
 
-**TitaniumOS** (`amd64-titanium`) is a security-hardened, de-Googled fork of the ChromiumOS project targeting `amd64-generic` x86_64 hardware, built to serve as the ChromiumOS equivalent of **GrapheneOS** to Android. Updates are signed offline and distributed through **[Offutt](https://github.com/adpaolucci/Offutt)**, and project documentation lives at **[titaniumos.org](https://titaniumos.org)**.
+**TitaniumOS** (`amd64-titanium`) is a security-hardened, de-Googled fork of the ChromiumOS project targeting `amd64-generic` x86_64 hardware, built to serve as the ChromiumOS equivalent of **GrapheneOS** to Android. Updates are signed offline and distributed through **[Offutt](https://github.com/TitanHold/Offutt)**, and project documentation lives at **[titaniumos.org](https://titaniumos.org)**.
 
 ## Core Security Pillars
 
@@ -21,7 +21,7 @@
 
 ## Related Repositories
 
-- **Update Server & Release CLI**: [`adpaolucci/Offutt`](https://github.com/adpaolucci/Offutt)
+- **Update Server & Release CLI**: [`adpaolucci/Offutt`](https://github.com/TitanHold/Offutt)
 - **Website & Documentation**: [`adpaolucci/TitaniumOS.org`](https://github.com/adpaolucci/TitaniumOS.org)
 
 ## License

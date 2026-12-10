@@ -13,7 +13,7 @@
 mkdir -p chromiumos && cd chromiumos
 repo init -u https://chromium.googlesource.com/chromiumos/manifest -b stable
 mkdir -p .repo/local_manifests
-curl -fsSL https://raw.githubusercontent.com/adpaolucci/TitaniumOS/main/manifests/local_manifest.xml \
+curl -fsSL https://raw.githubusercontent.com/TitanHold/TitaniumOS/main/manifests/local_manifest.xml \
   -o .repo/local_manifests/titaniumos.xml
 repo sync -j"$(nproc)"
 ```

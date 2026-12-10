@@ -66,7 +66,7 @@ src_install() {
 	do_osrelease_field "ID" "chromiumos"
 	do_osrelease_field "PRETTY_NAME" "TitaniumOS"
 	do_osrelease_field "HOME_URL" "https://titaniumos.org"
-	do_osrelease_field "BUG_REPORT_URL" "https://github.com/adpaolucci/TitaniumOS/issues"
+	do_osrelease_field "BUG_REPORT_URL" "https://github.com/TitanHold/TitaniumOS/issues"
 
 	# Separate drop-in Chrome managed policy (Ash-Chrome R161 reads /etc/chromium/policies/managed)
 	insinto /etc/chromium/policies/managed
