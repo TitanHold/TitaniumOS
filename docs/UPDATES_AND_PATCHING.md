@@ -29,7 +29,7 @@ GrapheneOS treats upstream divergence as security debt. Its patching and release
 Updates promote sequentially through **`testing` -> `Alpha` -> `Beta` -> `Stable`**:
 1. Developers validate new builds on internal `testing` devices.
 2. **Future-Upgrade Verification Gate**: Before promoting a candidate to public Beta/Stable, maintainers build and flash a synthetic next release (`N+1`) onto `testing` over the candidate build (`N`) to guarantee OTA client, A/B slot, key pinning, or partition changes never strand devices on an un-upgradable image.
-3. Both **full** and **delta** OTA packages ship alongside `update_engine` signature verification and strict **anti-rollback** protection (downgrades are refused unless explicitly signed with a special downgrade path).
+3. Both **full** and **delta** OTA packages ship alongside `update_engine` signature verification and strict **anti-rollback** protection: `update_engine` refuses any target version that is not strictly newer than the running version, and payload signatures are bound to the target version, channel and board. Moving to a channel whose latest build is older than the running one therefore waits until that channel catches up.
 
 ---
 
@@ -122,7 +122,7 @@ Promote images across TitaniumOS's four canonical Offutt channels (`canary` -> `
    - Publish full + delta updates (`offutt-ctl publish --delta-from <PREV_VER>`) with staged rollouts (`--rollout-pct 25` -> `--rollout-pct 100`).
    - After any P0/P1 vulnerability fix (especially OTA, kernel LPE, or renderer escape CVEs), advance **`--min-version <FIXED_VERSION>`** so compromised mirrors cannot downgrade devices to vulnerable builds.
 5. **Catalog Anti-Freeze Heartbeat (`expires_at`)**:
-   - Because `offutt-server` fails closed with HTTP `503` whenever `catalog.json` `expires_at` passes (default `--ttl-hours 168`), **re-sign on the air-gapped signing host every `72–96 hours`** even if no new OS build is cut, upload the refreshed `catalog.json`, and run `sudo systemctl reload offutt-server` (`SIGHUP`). Verify `/healthz` returns `200` and verify signatures offline with `offutt-ctl verify-catalog`.
+   - Because `offutt-server` fails closed with HTTP `503` whenever `catalog.json` `expires_at` passes (default `--ttl-hours 168`), and devices refuse any response whose offline-signed freshness statement has expired, **run `offutt-ctl refresh-catalog` on the air-gapped signing host every `72–96 hours`** even if no new OS build is cut (it bumps the epoch and sets a new expiry), upload the refreshed `catalog.json`, and run `sudo systemctl reload offutt-server` (`SIGHUP`). Verify `/healthz` returns `200` and verify signatures offline with `offutt-ctl verify-catalog`.
 
 ### 3.5 Severity & Response SLA Matrix
 
