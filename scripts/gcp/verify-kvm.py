@@ -449,13 +449,64 @@ grep -a -i "Unknown kernel command line parameters" "$WORK/e/var/log/messages" 2
 echo "--- DAEMON_ERRORS ---"
 grep -a -iE "hardened_malloc|ld\.so|cannot open shared object|symbol lookup|abort|segfault|sig=31|SIGSYS|killed|respawning|pre-start|post-start|main process|cryptohomed|trunksd|chapsd|attestationd|shill|update_engine|update-engine|minijail|titaniumos-autologin|ui-pre-start|mount-encrypted|cros-disks|cras|vm_concierge|vhost_user_starter|chrony|tmpfiles\.d|usbguard|u2fd|traced_probes|traced|heartd|tlsdated|titaniumos-net-hardening" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 160 || true
 echo "--- CHROME_CMDLINE ---"
-grep -a -E "EncryptedClientHello|chromiumos_command_builder|chromeos-chrome|Browser command" "$WORK/e/var/log/ui/ui.LATEST" "$WORK/e/var/log/messages" 2>/dev/null | tail -n 20 || true
+grep -a -E "EncryptedClientHello|chromiumos_command_builder|chromeos-chrome|Browser command|--disable-default-apps|Mall,Projector,LensOverlay" "$WORK/e/var/log/ui/ui.LATEST" "$WORK/e/var/log/messages" "$WORK/e/var/log/chrome/chrome" 2>/dev/null | tail -n 40 || true
 echo "--- UPSTART_LOG ---"
 tail -n 120 "$WORK/e/var/log/upstart.log" 2>/dev/null || true
 echo "--- UI_LATEST ---"
 tail -n 60 "$WORK/e/var/log/ui/ui.LATEST" 2>/dev/null || true
-echo "--- UI_FLAGS ---"
-cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || true
+echo "--- LOCAL_STATE_AUDIT ---"
+python3 - "$WORK/e/chronos/Local State" "$WORK/e/var/log/ui/ui.LATEST" "$WORK/e/var/log/chrome/chrome" <<'PYLS'
+import glob, json, pathlib, sys
+
+ls_path = pathlib.Path(sys.argv[1])
+if not ls_path.is_file():
+    print("local_state_present=NO")
+    sys.exit(0)
+print("local_state_present=YES")
+try:
+    data = json.loads(ls_path.read_text(encoding="utf-8", errors="replace"))
+except Exception as exc:
+    print(f"local_state_json_error={exc}")
+    sys.exit(0)
+
+pol = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+disable_list = pol.get("system_features_disable_list")
+disable_mode = pol.get("system_features_disable_mode")
+disable_list_ok = isinstance(disable_list, list) and all(x in disable_list for x in (1, 4, 5, 8, 12))
+disable_mode_ok = disable_mode == "hidden"
+print(f"local_state_disable_list={json.dumps(disable_list)}")
+print(f"local_state_disable_list_ok={'YES' if disable_list_ok else 'NO'}")
+print(f"local_state_disable_mode={disable_mode!r}")
+print(f"local_state_disable_mode_ok={'YES' if disable_mode_ok else 'NO'}")
+
+def has_local_test_policy(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if "local_test_polic" in str(k).lower() and bool(v):
+                return True
+            if has_local_test_policy(v):
+                return True
+    elif isinstance(obj, list):
+        return any(has_local_test_policy(x) for x in obj)
+    return False
+
+ltp_active = has_local_test_policy(data)
+for pref_file in ls_path.parent.glob("u-*/Preferences"):
+    if pref_file.is_file():
+        try:
+            pref_data = json.loads(pref_file.read_text(encoding="utf-8", errors="replace"))
+            if has_local_test_policy(pref_data):
+                ltp_active = True
+        except Exception:
+            pass
+for log_arg in sys.argv[2:]:
+    lp = pathlib.Path(log_arg)
+    if lp.is_file():
+        txt = lp.read_text(encoding="utf-8", errors="replace")
+        if "Local test policies" in txt:
+            ltp_active = True
+print(f"local_test_policies_active={'YES' if ltp_active else 'NO'}")
+PYLS
 """
     proc = subprocess.run(
         ["sudo", "bash", "-s", raw_disk, tpm_dir],
@@ -504,6 +555,11 @@ cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || tr
     unknown_cmdline = sections.get("UNKNOWN_CMDLINE", [])
     daemon_errs = sections.get("DAEMON_ERRORS", [])
     chrome_lines = sections.get("CHROME_CMDLINE", [])
+    local_state_audit: dict[str, str] = {}
+    for ln in sections.get("LOCAL_STATE_AUDIT", []):
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            local_state_audit[k.strip()] = v.strip()
     return {
         "label": label,
         "raw_report": txt,
@@ -520,6 +576,7 @@ cat "$WORK/e/chronos/Local State" >/dev/null 2>&1 && echo "LOCAL_STATE_OK" || tr
         "unknown_cmdline_lines": unknown_cmdline,
         "daemon_error_lines": daemon_errs,
         "chrome_lines": chrome_lines,
+        "local_state_audit": local_state_audit,
     }
 
 
@@ -623,6 +680,16 @@ for pk in update-payload-key.pub.pem offutt-ed25519.pub offutt-mldsa87.pub; do
   fi
 done
 echo "rootfs_offutt_pubkeys=${offutt_pubkeys_ok}"
+# Patch 0002 verifies ML-DSA-87 through OpenSSL's EVP provider (OpenSSL >= 3.5).
+ossl_ver="MISSING"
+for lib in "$WORK/r/usr/lib64/libcrypto.so.3" "$WORK/r/usr/lib/libcrypto.so.3"; do
+  if [ -e "$lib" ]; then
+    ossl_ver="$(LC_ALL=C grep -a -o -m1 -E 'OpenSSL [0-9]+\.[0-9]+\.[0-9]+' "$(readlink -f "$lib")" | head -n1 | awk '{print $2}')"
+    [ -n "$ossl_ver" ] || ossl_ver="UNKNOWN"
+    break
+  fi
+done
+echo "rootfs_openssl_version=${ossl_ver}"
 if [ -f "$WORK/r/etc/chrony/chrony.conf" ] && [ -f "$WORK/r/etc/titaniumos/chrony-nts.conf" ] && cmp -s "$WORK/r/etc/chrony/chrony.conf" "$WORK/r/etc/titaniumos/chrony-nts.conf"; then
   echo "rootfs_chrony_nts=VERIFIED"
 elif [ -f "$WORK/r/etc/chrony/chrony.conf" ] && grep -qE '^server[[:space:]].*[[:space:]]nts([[:space:]]|$)' "$WORK/r/etc/chrony/chrony.conf"; then
@@ -686,9 +753,45 @@ else:
         "LensOverlaySettings": 1,
         "GenAiDefaultSettings": 2,
         "HelpMeWriteSettings": 2,
+        "SystemFeaturesDisableMode": "hidden",
+        "SystemFeaturesDisableList": ["camera", "explore", "print_jobs", "scanning", "web_store"],
+        "HideWebStoreIcon": True,
+        "ProjectorEnabled": False,
+        "PinnedLauncherApps": [
+            "mgndgikekgjfcpckkfioiadnlibdjbkf",
+            "fkiggjmkendpmbegkagpmagjepfkpmeb",
+        ],
     }
     ok = all(hp.get(k) == v for k, v in expected.items())
     print("hardening_policy_degoogle=" + ("VERIFIED" if ok else "INVALID"))
+
+chrome_dev_p = rootfs / "etc/chrome_dev.conf"
+if not chrome_dev_p.is_file():
+    print("chrome_dev_flags_ok=MISSING")
+else:
+    cd_txt = chrome_dev_p.read_text(encoding="utf-8", errors="replace")
+    cd_ok = "--disable-default-apps" in cd_txt and "Mall,Projector,LensOverlay" in cd_txt
+    print("chrome_dev_flags_ok=" + ("YES" if cd_ok else "NO"))
+
+chrome_bin_p = rootfs / "opt/google/chrome/chrome"
+if not chrome_bin_p.is_file():
+    print("chrome_config_dir_policy_loader=MISSING")
+else:
+    found_loader = False
+    needles = (b"ConfigDirPolicyLoader", b"config_dir_policy_loader")
+    overlap = max(len(n) for n in needles) - 1
+    tail = b""
+    with chrome_bin_p.open("rb") as fh:
+        while True:
+            chunk = fh.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            buf = tail + chunk
+            if any(n in buf for n in needles):
+                found_loader = True
+                break
+            tail = buf[-overlap:]
+    print("chrome_config_dir_policy_loader=" + ("VERIFIED" if found_loader else "MISSING"))
 
 def parse_pak(data):
     _ver, _enc, _pad, rcnt, _acnt = struct.unpack_from("<IB3sHH", data, 0)
@@ -696,22 +799,37 @@ def parse_pak(data):
     return [(entries[i][0], data[entries[i][1]:entries[i + 1][1]]) for i in range(rcnt)]
 
 protected_re = re.compile(
+    r"(?:"
     r"(?:chrome|chrome-extension|chrome-untrusted|chrome-search|https?|file)://[^\s\"'<>]+"
     r"|\b[a-z0-9.-]+\.google\.com(?:/[^\s\"'<>]*)?"
+    r"|\bg\.co/[^\s\"'<>.,;:!?)]+"
     r"|(?:<a[^>]*>)?Chromium(?:</a>)?\s+open\s+source\s+project"
+    r"|<[^>]+>"
+    r"|\$i18n\{[^}]+\}"
+    r"|\$[0-9]+"
+    r"|\{[A-Z0-9_]+\s*,\s*(?:plural|select|selectordinal)\s*,"
+    r"|\{[0-9]+,[^}]+\}"
+    r"|\b(?:chromedriver|chromoting|chromevox_[a-z0-9_]+|chromevox-[a-z0-9_-]+|chromeosflex_[a-z0-9_]*|chromeos-[a-z0-9_-]+|chrome-[a-z0-9_-]+|chrome_[a-z0-9_]+|chromium_[a-z0-9_]+)\b"
+    r"|\bchrome\s+(?:spheres?|architectural|finish|plated|metallic)\b"
     r"|\bThe\s+Chromium(?:\s*OS)?\s+Authors\b"
-    r"|\bGoogle\s+(?:LLC|Inc\.?)\b",
-    re.I,
+    r"|\bGoogle\s+(?:LLC|Inc\.?)\b"
+    r")",
+    re.IGNORECASE,
 )
 
 for loc, key in (("en-US.pak", "pak_en_us_chrome_rem"), ("en-GB.pak", "pak_en_gb_chrome_rem")):
     lp = rootfs / "opt/google/chrome/locales" / loc
     if not lp.is_file():
         print(f"{key}=-1")
+        if loc == "en-US.pak":
+            print("pak_en_us_titanium_browser_rem=-1")
+            print("pak_en_us_browser_ok=MISSING")
         continue
     raw = lp.read_bytes()
     data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
     rem = 0
+    tb_rem = 0
+    browser_hits = 0
     for _rid, payload in parse_pak(data):
         if payload[:4] == b"\x28\xb5\x2f\xfd" or payload[:2] == b"\x1f\x8b":
             continue
@@ -719,9 +837,18 @@ for loc, key in (("en-US.pak", "pak_en_us_chrome_rem"), ("en-GB.pak", "pak_en_gb
             txt = payload.decode("utf-8")
         except UnicodeDecodeError:
             continue
-        if re.search(r"\b(?:Chrome|Chromium|Chromebook)\b", protected_re.sub("", txt)):
+        cleaned = protected_re.sub("", txt)
+        if re.search(r"\b(?:chrome|chromium|chromeos|chromebooks?|chromevox|chromecasts?)\b", cleaned, re.IGNORECASE):
             rem += 1
+        if loc == "en-US.pak":
+            if "Titanium Browser" in txt:
+                tb_rem += 1
+            if re.search(r"\bBrowser\b", txt):
+                browser_hits += 1
     print(f"{key}={rem}")
+    if loc == "en-US.pak":
+        print(f"pak_en_us_titanium_browser_rem={tb_rem}")
+        print(f"pak_en_us_browser_ok={'YES' if browser_hits > 0 else 'NO'}")
 
 res_p = rootfs / "opt/google/chrome/resources.pak"
 if not res_p.is_file():
@@ -1140,6 +1267,9 @@ def main() -> int:
             sock3 = connect_qmp(qmp3)
             t3 = wait_for_desktop(sock3, workdir, out_dir, "boot3", min_wait=28, max_wait=110)
             b3_diff, _, _ = move_and_verify_cursor(sock3, workdir, out_dir, "boot3_orphan_recovery", "boot3_cursor_pos2")
+            qmp(sock3, "send-key", {"keys": [{"type": "qcode", "data": "meta_l"}]})
+            time.sleep(2.0)
+            launcher_png, _ = capture(sock3, workdir, out_dir, "boot3-launcher")
             shutdown_qemu(proc3, sock3)
         finally:
             if proc3.poll() is None:
@@ -1262,6 +1392,29 @@ def main() -> int:
 
         chrome_flag_ech = "PRESENT" if "chrome_flag_ech=PRESENT" in h_text else "MISSING"
         print(f"chrome_flag_ech={chrome_flag_ech}")
+        chrome_cmdline_text = "\n".join(audit2["chrome_lines"])
+        if "--disable-default-apps" not in chrome_cmdline_text:
+            failures.append("Boot 2 Chrome cmdline missing '--disable-default-apps'")
+        if "Mall,Projector,LensOverlay" not in chrome_cmdline_text:
+            failures.append("Boot 2 Chrome cmdline missing 'Mall,Projector,LensOverlay'")
+        ls_audit = audit2.get("local_state_audit", {})
+        if ls_audit.get("local_state_present") != "YES":
+            failures.append("Boot 2 /home/chronos/Local State missing or unreadable")
+        else:
+            if ls_audit.get("local_state_disable_list_ok") != "YES":
+                failures.append(
+                    f"Boot 2 Local State policy.system_features_disable_list invalid: "
+                    f"{ls_audit.get('local_state_disable_list')}"
+                )
+            if ls_audit.get("local_state_disable_mode_ok") != "YES":
+                failures.append(
+                    f"Boot 2 Local State policy.system_features_disable_mode != 'hidden': "
+                    f"{ls_audit.get('local_state_disable_mode')}"
+                )
+            if ls_audit.get("local_test_policies_active") != "NO":
+                failures.append("Boot 2 Local State or Chrome logs show active 'Local test policies' pref")
+        if not os.path.isfile(launcher_png):
+            failures.append(f"Missing Boot 3 launcher screenshot: {launcher_png}")
         print(f"unknown_kernel_cmdline_count={len(unknown_cmdline)}")
         for ln in unknown_cmdline:
             print(f"UNKNOWN_CMDLINE: {ln}")
@@ -1300,8 +1453,20 @@ def main() -> int:
             failures.append(f"Expected branding_policy_ddg=VERIFIED, got {disk_boot.get('branding_policy_ddg')}")
         if disk_boot.get("hardening_policy_degoogle") != "VERIFIED":
             failures.append(f"Expected hardening_policy_degoogle=VERIFIED, got {disk_boot.get('hardening_policy_degoogle')}")
+        if disk_boot.get("chrome_dev_flags_ok") != "YES":
+            failures.append(f"Expected chrome_dev_flags_ok=YES, got {disk_boot.get('chrome_dev_flags_ok')}")
+        if disk_boot.get("chrome_config_dir_policy_loader") != "VERIFIED":
+            failures.append(
+                f"Expected chrome_config_dir_policy_loader=VERIFIED, got {disk_boot.get('chrome_config_dir_policy_loader')}"
+            )
         if disk_boot.get("pak_en_us_chrome_rem") != "0":
             failures.append(f"Expected pak_en_us_chrome_rem=0, got {disk_boot.get('pak_en_us_chrome_rem')}")
+        if disk_boot.get("pak_en_us_titanium_browser_rem") != "0":
+            failures.append(
+                f"Expected pak_en_us_titanium_browser_rem=0, got {disk_boot.get('pak_en_us_titanium_browser_rem')}"
+            )
+        if disk_boot.get("pak_en_us_browser_ok") != "YES":
+            failures.append(f"Expected pak_en_us_browser_ok=YES, got {disk_boot.get('pak_en_us_browser_ok')}")
         if disk_boot.get("pak_en_gb_chrome_rem") not in ("0", "-1"):
             failures.append(f"Expected pak_en_gb_chrome_rem=0, got {disk_boot.get('pak_en_gb_chrome_rem')}")
         if disk_boot.get("pak_resources_svgs") != "VERIFIED":
@@ -1310,6 +1475,15 @@ def main() -> int:
             failures.append(f"Expected rootfs_update_engine_conf=VERIFIED, got {disk_boot.get('rootfs_update_engine_conf')}")
         if disk_boot.get("rootfs_offutt_pubkeys") != "YES":
             failures.append(f"Expected rootfs_offutt_pubkeys=YES, got {disk_boot.get('rootfs_offutt_pubkeys')}")
+        ossl_ver = disk_boot.get("rootfs_openssl_version", "MISSING")
+        try:
+            ossl_tuple = tuple(int(x) for x in ossl_ver.split(".")[:2])
+        except ValueError:
+            ossl_tuple = (0, 0)
+        if ossl_tuple < (3, 5):
+            failures.append(
+                f"Expected rootfs OpenSSL >= 3.5 for Offutt ML-DSA-87 verification, got rootfs_openssl_version={ossl_ver}"
+            )
         if disk_boot.get("rootfs_chrony_nts") not in ("VERIFIED", "ACTIVE"):
             failures.append(f"Expected rootfs_chrony_nts=VERIFIED|ACTIVE, got {disk_boot.get('rootfs_chrony_nts')}")
         if disk_boot.get("rootfs_tlsdated_absent") != "YES":

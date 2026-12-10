@@ -6,6 +6,7 @@ set -euo pipefail
 
 BOARD="amd64-titanium"
 CROS_ROOT=""
+CHROME_ROOT="${CHROME_ROOT:-}"
 KEYS_DIR=""
 VERSION="$(date -u +%Y.%m.%d).0"
 CHANNEL="stable"
@@ -25,6 +26,7 @@ Usage: build-image.sh --cros-root <dir> --keys-dir <dir> [options]
 
 Options:
   --cros-root <dir>         Path to synced ChromiumOS workspace (required)
+  --chrome-root <dir>       Optional local Chromium source root (must contain src/)
   --keys-dir <dir>          Path to keys created by generate-keys.sh (required)
   --version <YYYY.MM.DD.RR> TitaniumOS release version (default: UTC date + .0)
   --channel <name>          Release channel: stable|beta|alpha|canary (default: stable)
@@ -48,6 +50,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --cros-root) CROS_ROOT="${2:?}"; shift 2 ;;
+    --chrome-root) CHROME_ROOT="${2:?}"; shift 2 ;;
     --keys-dir) KEYS_DIR="${2:?}"; shift 2 ;;
     --version) VERSION="${2:?}"; shift 2 ;;
     --channel) CHANNEL="${2:?}"; shift 2 ;;
@@ -94,6 +97,17 @@ if [[ ! -d "${KEYS_DIR}" ]]; then
 fi
 
 CROS_ROOT="$(cd "${CROS_ROOT}" && pwd)"
+if [[ -n "${CHROME_ROOT}" ]]; then
+  if [[ ! -d "${CHROME_ROOT}/src" ]]; then
+    echo "Error: --chrome-root directory does not contain src/: ${CHROME_ROOT}" >&2
+    exit 1
+  fi
+  CHROME_ROOT="$(cd "${CHROME_ROOT}" && pwd)"
+elif [[ -d "/opt/titaniumos-build/chrome_root/src" ]]; then
+  CHROME_ROOT="/opt/titaniumos-build/chrome_root"
+elif [[ -d "${CROS_ROOT}/../chrome_root/src" ]]; then
+  CHROME_ROOT="$(cd "${CROS_ROOT}/../chrome_root" && pwd)"
+fi
 KEYS_DIR="$(cd "${KEYS_DIR}" && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -202,6 +216,25 @@ EOF
 
 init_key_passphrase
 
+# Resolve the Offutt Ed25519 signing key for offutt-ctl. encrypt-keys.sh wraps
+# OpenSSL-generated PKCS#8 Ed25519 keys as "BEGIN ENCRYPTED PRIVATE KEY", which
+# offutt-ctl cannot parse, so decrypt it transiently into PASS_TMPDIR (tmpfs,
+# 0600, wiped on EXIT) exactly like update-payload-key.pem.
+resolve_offutt_ed25519_key() {
+  OFFUTT_ED_KEY="${KEYS_DIR}/offutt/offutt-ed25519.key"
+  if [[ -f "${OFFUTT_ED_KEY}" ]] && grep -q "BEGIN ENCRYPTED PRIVATE KEY" "${OFFUTT_ED_KEY}"; then
+    if [[ "${HAS_KEY_PASSPHRASE}" != "true" ]]; then
+      echo "Error: ${OFFUTT_ED_KEY} is encrypted; set TITANIUMOS_KEY_PASSPHRASE_FD or TITANIUMOS_KEY_PASSPHRASE_FILE." >&2
+      exit 1
+    fi
+    local dec="${PASS_TMPDIR}/offutt-ed25519.key"
+    if [[ ! -f "${dec}" ]]; then
+      (umask 077 && openssl pkey -in "${KEYS_DIR}/offutt/offutt-ed25519.key" "${OPENSSL_PASSIN_ARGS[@]}" -out "${dec}")
+    fi
+    OFFUTT_ED_KEY="${dec}"
+  fi
+}
+
 echo "[1/6] Linking TitaniumOS overlay (relative symlink for cros_sdk)..."
 OVERLAY_SRC="${REPO_ROOT}/overlay-amd64-titanium"
 if [[ ! -d "${OVERLAY_SRC}/profiles/${PROFILE}" ]]; then
@@ -218,6 +251,21 @@ ln -sfn "${OVERLAY_REL}" "${OVERLAY_LINK}"
 
 echo "[2/6] Applying TitaniumOS patch series..."
 "${SCRIPT_DIR}/apply-patches.sh" "${CROS_ROOT}"
+CHROME_PATCH="${REPO_ROOT}/patches/chromiumos/0004-chromium-vanadium-hardening.patch"
+if [[ -n "${CHROME_ROOT}" && -d "${CHROME_ROOT}/src" && -f "${CHROME_PATCH}" ]]; then
+  echo "Applying Chromium local-source hardening patch (${CHROME_ROOT}/src)..."
+  if git -C "${CHROME_ROOT}/src" apply --reverse --check "${CHROME_PATCH}" >/dev/null 2>&1; then
+    echo "  (0004-chromium-vanadium-hardening.patch already applied; skipping)"
+  else
+    if ! git -C "${CHROME_ROOT}/src" diff --quiet HEAD >/dev/null 2>&1 || \
+       ! git -C "${CHROME_ROOT}/src" apply --check "${CHROME_PATCH}" >/dev/null 2>&1; then
+      echo "  (resetting dirty Chromium tracked files before applying 0004)"
+      git -C "${CHROME_ROOT}/src" reset --hard HEAD
+      git -C "${CHROME_ROOT}/src" apply --check "${CHROME_PATCH}"
+    fi
+    git -C "${CHROME_ROOT}/src" apply "${CHROME_PATCH}"
+  fi
+fi
 
 echo "[3/6] Staging Offutt public verification keys & board hardening configs..."
 OFFUTT_STAGE_DIR="${CROS_ROOT}/.cache/titaniumos-offutt-keys"
@@ -322,6 +370,20 @@ else
     cros_sdk -- sudo mkdir -p \
       "/build/${BOARD}/etc/portage/env" \
       "/build/${BOARD}/etc/portage/package.env"
+    if [[ "${WITH_DEBUG}" == "true" ]]; then
+      cros_sdk -- sudo rm -f "/build/${BOARD}/etc/portage/package.use/titaniumos-debug.conf"
+    else
+      cros_sdk -- sudo mkdir -p "/build/${BOARD}/etc/portage/package.use"
+      printf '*/* -cros-debug\n' | \
+        cros_sdk -- sudo tee "/build/${BOARD}/etc/portage/package.use/titaniumos-debug.conf" >/dev/null
+    fi
+    if [[ -n "${CHROME_ROOT}" && -d "${CHROME_ROOT}/src" ]]; then
+      cros_sdk -- sudo mkdir -p "/build/${BOARD}/etc/portage/package.use"
+      printf 'chromeos-base/chromeos-chrome -build_tests\n' | \
+        cros_sdk -- sudo tee "/build/${BOARD}/etc/portage/package.use/titaniumos-chrome.conf" >/dev/null
+    else
+      cros_sdk -- sudo rm -f "/build/${BOARD}/etc/portage/package.use/titaniumos-chrome.conf"
+    fi
 
     printf 'TITANIUMOS_OFFUTT_KEYS_DIR="/mnt/host/source/.cache/titaniumos-offutt-keys"\n' | \
       cros_sdk -- sudo tee "/build/${BOARD}/etc/portage/env/titaniumos-offutt-config.conf" >/dev/null
@@ -494,7 +556,9 @@ PY
 
     OFFUTT_PKG_DIR="${OVERLAY_SRC}/chromeos-base/titaniumos-offutt-config"
     if [[ -d "${OFFUTT_PKG_DIR}" ]]; then
-      OFFUTT_HASH="$(find "${OFFUTT_PKG_DIR}" -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}')"
+      # Include the staged public keys so a key rotation (new --keys-dir) rebuilds
+      # the binpkg instead of reusing one that embeds stale verification keys.
+      OFFUTT_HASH="$(find "${OFFUTT_PKG_DIR}" "${OFFUTT_STAGE_DIR}" -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}')"
       OFFUTT_STAMP="/build/${BOARD}/etc/portage/.titaniumos-offutt-config.sha256"
       PREV_OFFUTT_HASH="$(cros_sdk -- bash -c "cat '${OFFUTT_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
       if [[ "${OFFUTT_HASH}" != "${PREV_OFFUTT_HASH}" ]]; then
@@ -520,6 +584,32 @@ PY
         cros_sdk -- env "${build_pkg_env[@]}" \
           "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot sys-kernel/chromeos-kernel-6_6
         printf '%s\n' "${KCONFIG_HASH}" | cros_sdk -- sudo tee "${STAMP_FILE}" >/dev/null
+      fi
+    fi
+
+    if [[ -n "${CHROME_ROOT}" && -d "${CHROME_ROOT}/src" ]]; then
+      chrome_hash_inputs=()
+      if [[ -f "${CHROME_PATCH}" ]]; then
+        chrome_hash_inputs+=("${CHROME_PATCH}")
+      fi
+      if [[ -f "${GN_ARGS_FILE}" ]]; then
+        chrome_hash_inputs+=("${GN_ARGS_FILE}")
+      fi
+      if [[ "${#chrome_hash_inputs[@]}" -gt 0 ]]; then
+        CHROME_HASH="$(sha256sum "${chrome_hash_inputs[@]}" | sha256sum | awk '{print $1}')"
+      else
+        CHROME_HASH="local-source"
+      fi
+      CHROME_STAMP="/build/${BOARD}/etc/portage/.titaniumos-chrome.sha256"
+      PREV_CHROME_HASH="$(cros_sdk -- bash -c "cat '${CHROME_STAMP}' 2>/dev/null || true" | tr -d '[:space:]')"
+      HAS_CHROME_TBZ2="$(cros_sdk -- bash -c "compgen -G '/build/${BOARD}/packages/chromeos-base/chromeos-chrome-*.tbz2' >/dev/null && echo yes || echo no" | tr -d '[:space:]')"
+      if [[ "${CHROME_HASH}" != "${PREV_CHROME_HASH}" || "${HAS_CHROME_TBZ2}" != "yes" ]]; then
+        echo "Building hardened chromeos-base/chromeos-chrome from local source (${CHROME_ROOT})..."
+        cros_sdk --chrome_root="${CHROME_ROOT}" -- env "${build_pkg_env[@]}" CHROME_ORIGIN=LOCAL_SOURCE \
+          "emerge-${BOARD}" --buildpkg --usepkg=n --oneshot --nodeps chromeos-base/chromeos-chrome
+        printf '%s\n' "${CHROME_HASH}" | cros_sdk -- sudo tee "${CHROME_STAMP}" >/dev/null
+      else
+        echo "Reusing cached local chromeos-base/chromeos-chrome binpkg (stamp ${CHROME_HASH:0:12})."
       fi
     fi
 
@@ -838,13 +928,14 @@ if [[ -f "${RAW_IMAGE}" ]]; then
   fi
 
   if [[ -n "${OFFUTT_CTL}" ]]; then
+    resolve_offutt_ed25519_key
     if ! command -v "${OFFUTT_CTL}" >/dev/null 2>&1 && [[ ! -x "${OFFUTT_CTL}" ]]; then
       echo "Error: offutt-ctl binary not found or not executable: ${OFFUTT_CTL}" >&2
       exit 1
     fi
     for sp_kf in \
       "${OFFUTT_RSA_KEY}" \
-      "${KEYS_DIR}/offutt/offutt-ed25519.key" \
+      "${OFFUTT_ED_KEY}" \
       "${KEYS_DIR}/offutt/offutt-mldsa87.key"; do
       if [[ ! -f "${sp_kf}" ]]; then
         echo "Error: missing Offutt sign-payload private key: ${sp_kf}" >&2
@@ -854,7 +945,7 @@ if [[ -f "${RAW_IMAGE}" ]]; then
     "${OFFUTT_CTL}" sign-payload \
       --file "${OUT_IMAGE}" \
       --rsa-key "${OFFUTT_RSA_KEY}" \
-      --ed25519-key "${KEYS_DIR}/offutt/offutt-ed25519.key" \
+      --ed25519-key "${OFFUTT_ED_KEY}" \
       --mldsa87-key "${KEYS_DIR}/offutt/offutt-mldsa87.key" \
       > "${OUT_IMAGE}.offutt.sig.json"
   else
@@ -881,10 +972,11 @@ elif [[ -n "${PUBLISH_CATALOG}" ]]; then
       (umask 077 && openssl pkey -in "${KEYS_DIR}/offutt/update-payload-key.pem" "${OPENSSL_PASSIN_ARGS[@]}" -out "${OFFUTT_RSA_KEY}")
     fi
   fi
+  resolve_offutt_ed25519_key
   for cat_kf in \
     "${OFFUTT_RSA_KEY}" \
     "${KEYS_DIR}/offutt/update-payload-key.pub.pem" \
-    "${KEYS_DIR}/offutt/offutt-ed25519.key" \
+    "${OFFUTT_ED_KEY}" \
     "${KEYS_DIR}/offutt/offutt-mldsa87.key" \
     "${KEYS_DIR}/offutt/offutt-mldsa87.pub"; do
     if [[ ! -f "${cat_kf}" ]]; then
@@ -896,7 +988,7 @@ elif [[ -n "${PUBLISH_CATALOG}" ]]; then
     mkdir -p "$(dirname "${PUBLISH_CATALOG}")"
     "${OFFUTT_CTL}" init-catalog \
       --board "${BOARD}" \
-      --ed25519-key "${KEYS_DIR}/offutt/offutt-ed25519.key" \
+      --ed25519-key "${OFFUTT_ED_KEY}" \
       --mldsa87-key "${KEYS_DIR}/offutt/offutt-mldsa87.key" \
       --mldsa87-pubkey "${KEYS_DIR}/offutt/offutt-mldsa87.pub" \
       --rsa-pubkey "${KEYS_DIR}/offutt/update-payload-key.pub.pem" \
@@ -909,7 +1001,7 @@ elif [[ -n "${PUBLISH_CATALOG}" ]]; then
     --version "${VERSION}"
     --file "${PAYLOAD_OUT}"
     --rsa-key "${OFFUTT_RSA_KEY}"
-    --ed25519-key "${KEYS_DIR}/offutt/offutt-ed25519.key"
+    --ed25519-key "${OFFUTT_ED_KEY}"
     --mldsa87-key "${KEYS_DIR}/offutt/offutt-mldsa87.key"
     --mldsa87-pubkey "${KEYS_DIR}/offutt/offutt-mldsa87.pub"
   )

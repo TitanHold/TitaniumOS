@@ -220,6 +220,10 @@ seed_local_state() {
                 }
             ]
         )
+      | .policy = ((.policy // {}) + {
+          "system_features_disable_list": [1, 4, 5, 8, 12],
+          "system_features_disable_mode": "hidden"
+        })
       ' > "${tmp_state}"; then
     rm -f "${tmp_state}"
     log_err "jq merge failed for ${LOCAL_STATE}"
@@ -310,6 +314,18 @@ seed_user_preferences() {
             .default_search_provider_data
           end
         )
+      | .hide_web_store_icon = true
+      | .ash = (
+          (.ash // {})
+          + {
+              "shelf": (((.ash // {}).shelf // {}) + {"mall_app_pin_rolls": ["v1"]}),
+              "projector": (((.ash // {}).projector // {}) + {"allow_by_policy": false})
+            }
+        )
+      | .policy_pinned_launcher_apps = [
+          {"id": "mgndgikekgjfcpckkfioiadnlibdjbkf"},
+          {"id": "fkiggjmkendpmbegkagpmagjepfkpmeb"}
+        ]
       ' > "${tmp_prefs}"; then
     rm -f "${tmp_prefs}"
     log_err "jq merge failed for ${prefs_file}"

@@ -102,17 +102,117 @@ def check_json_policies(errors: list[str]) -> None:
         / "overlay-amd64-titanium/chromeos-base/titaniumos-browser-policy/files/chrome_dev.conf"
     )
     chrome_dev_text = chrome_dev_path.read_text(encoding="utf-8")
+    chrome_dev_lines = [
+        ln.strip()
+        for ln in chrome_dev_text.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    chrome_dev_args = [
+        ln
+        for ln in chrome_dev_lines
+        if not ln.startswith("--enable-features=") and not ln.startswith("--disable-features=")
+    ]
+    for required_arg in ("--disable-default-apps", "--disable-sync", "--disable-gaia-services"):
+        if required_arg not in chrome_dev_args:
+            errors.append(f"chrome_dev.conf missing '{required_arg}'")
+
     disable_line = next(
-        (line for line in chrome_dev_text.splitlines() if line.startswith("--disable-features=")),
+        (line for line in chrome_dev_lines if line.startswith("--disable-features=")),
         None,
     )
+    disabled_features: list[str] = []
     if disable_line is None:
         errors.append("chrome_dev.conf missing --disable-features= line")
     else:
         disabled_features = disable_line.split("=", 1)[1].split(",")
-        for feature in ("Mall", "Projector", "LensOverlay"):
+        for feature in (
+            "Mall",
+            "Projector",
+            "ProjectorV2",
+            "ProjectorRedirectToPwa",
+            "LensOverlay",
+            "HelpAppAppsGamesBannerV2",
+            "HelpAppAppMall",
+        ):
             if feature not in disabled_features:
                 errors.append(f"chrome_dev.conf --disable-features= missing '{feature}'")
+
+    patch0008_path = REPO_ROOT / "patches/chromiumos/0008-titaniumos-autologin-session.patch"
+    patch0008_text = patch0008_path.read_text(encoding="utf-8")
+    args_m = re.search(
+        r"kTitaniumOsArgs\[\]\s*=\s*\{(.*?)\};", patch0008_text, re.DOTALL
+    )
+    feats_m = re.search(
+        r"kTitaniumOsDisabledFeatures\[\]\s*=\s*\{(.*?)\};", patch0008_text, re.DOTALL
+    )
+    if args_m is None:
+        errors.append("0008-titaniumos-autologin-session.patch missing kTitaniumOsArgs[]")
+    else:
+        patch_args = re.findall(r'^\+\s*"([^"]+)",', args_m.group(1), re.MULTILINE)
+        for required_arg in ("--disable-default-apps", "--disable-sync", "--disable-gaia-services"):
+            if required_arg not in patch_args:
+                errors.append(
+                    f"0008-titaniumos-autologin-session.patch kTitaniumOsArgs[] missing '{required_arg}'"
+                )
+        if set(chrome_dev_args) != set(patch_args):
+            errors.append(
+                f"chrome_dev.conf and 0008 kTitaniumOsArgs[] drift: "
+                f"only_conf={sorted(set(chrome_dev_args) - set(patch_args))}, "
+                f"only_patch={sorted(set(patch_args) - set(chrome_dev_args))}"
+            )
+    if feats_m is None:
+        errors.append("0008-titaniumos-autologin-session.patch missing kTitaniumOsDisabledFeatures[]")
+    else:
+        patch_features = re.findall(r'^\+\s*"([^"]+)",', feats_m.group(1), re.MULTILINE)
+        for feature in (
+            "Mall",
+            "Projector",
+            "ProjectorV2",
+            "ProjectorRedirectToPwa",
+            "LensOverlay",
+            "HelpAppAppsGamesBannerV2",
+            "HelpAppAppMall",
+        ):
+            if feature not in patch_features:
+                errors.append(
+                    f"0008-titaniumos-autologin-session.patch kTitaniumOsDisabledFeatures[] missing '{feature}'"
+                )
+        if disabled_features and set(disabled_features) != set(patch_features):
+            errors.append(
+                f"chrome_dev.conf --disable-features= and 0008 kTitaniumOsDisabledFeatures[] drift: "
+                f"only_conf={sorted(set(disabled_features) - set(patch_features))}, "
+                f"only_patch={sorted(set(patch_features) - set(disabled_features))}"
+            )
+
+    autologin_path = (
+        REPO_ROOT / "overlay-amd64-titanium/chromeos-base/titaniumos-autologin/files/autologin-prepare"
+    )
+    autologin_text = autologin_path.read_text(encoding="utf-8")
+    for token in (
+        '"system_features_disable_list": [1, 4, 5, 8, 12]',
+        '"system_features_disable_mode": "hidden"',
+        ".hide_web_store_icon = true",
+        '"mall_app_pin_rolls": ["v1"]',
+        '"allow_by_policy": false',
+        ".policy_pinned_launcher_apps",
+        "mgndgikekgjfcpckkfioiadnlibdjbkf",
+        "fkiggjmkendpmbegkagpmagjepfkpmeb",
+    ):
+        if token not in autologin_text:
+            errors.append(f"autologin-prepare missing required policy/pref seed token: {token}")
+
+    patch0004_path = REPO_ROOT / "patches/chromiumos/0004-chromium-vanadium-hardening.patch"
+    patch0004_text = patch0004_path.read_text(encoding="utf-8")
+    for token in (
+        "diff --git a/chrome/browser/policy/chrome_browser_policy_connector.cc",
+        "chrome::DIR_POLICY_FILES",
+        "diff --git a/chrome/browser/ash/system_web_apps/apps/mall_system_web_app_info.cc",
+        "MallSystemAppDelegate::IsAppEnabled",
+        "diff --git a/chrome/browser/ui/ash/projector/projector_utils.cc",
+        "IsProjectorAppEnabled",
+    ):
+        if token not in patch0004_text:
+            errors.append(f"0004-chromium-vanadium-hardening.patch missing required hunk/token: {token}")
 
     vm_policy_path = (
         REPO_ROOT
@@ -150,14 +250,14 @@ def check_gn_args(errors: list[str]) -> None:
         "use_partition_alloc_as_malloc": "true",
         "enable_backup_ref_ptr_support": "true",
         "use_official_google_api_keys": "false",
-        "safe_browsing_mode": "0",
+        "enable_reporting": "false",
+        "enable_rlz": "false",
+        "enable_widevine": "false",
+        "proprietary_codecs": "false",
         "pdf_enable_v8": "false",
         "pdf_enable_xfa": "false",
-        "enable_nacl": "false",
-        "enable_printing": "false",
-        "enable_captive_portal_detection": "false",
-        "enable_nearby_sharing": "false",
         "use_kerberos": "false",
+        "use_seccomp_bpf": "true",
     }
     for key, val in expected_gn.items():
         if gn_values.get(key) != val:
@@ -636,6 +736,67 @@ def check_signing_key_strength(errors: list[str]) -> None:
             errors.append(f"Kernel config missing module signing hardening: {line}")
 
 
+def check_patch_series_docs(errors: list[str]) -> None:
+    """Keep patches/chromiumos/SERIES, the patch files, and the docs in sync."""
+    import re
+
+    patch_dir = REPO_ROOT / "patches" / "chromiumos"
+    series_path = patch_dir / "SERIES"
+    if not series_path.is_file():
+        errors.append("Missing patches/chromiumos/SERIES")
+        return
+    series: list[str] = []
+    for lineno, raw in enumerate(series_path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 2 or not parts[1].endswith(".patch"):
+            errors.append(f"SERIES line {lineno} must be '<repo-path> <patch-file>': {raw!r}")
+            continue
+        series.append(parts[1])
+    on_disk = sorted(p.name for p in patch_dir.glob("*.patch"))
+    for name in series:
+        if not (patch_dir / name).is_file():
+            errors.append(f"SERIES lists missing patch file: {name}")
+    for name in on_disk:
+        if name not in series:
+            errors.append(f"Patch file not listed in SERIES: {name}")
+    numbers = sorted(int(n[:4]) for n in series if n[:4].isdigit())
+    if numbers != list(range(1, len(numbers) + 1)):
+        errors.append(f"SERIES patch numbers must be contiguous from 0001 (got {numbers})")
+    if not numbers:
+        return
+    count = len(series)
+    last = f"{numbers[-1]:04d}"
+
+    docs = [REPO_ROOT / "README.md", *sorted((REPO_ROOT / "docs").glob("*.md"))]
+    range_re = re.compile(r"`?0001`?\s*[\u2013-]\s*`?(\d{4})`?")
+    count_re = re.compile(r"\b(\d+)(?:-patch| ordered patches)\b")
+    name_re = re.compile(r"\b(\d{4}-[A-Za-z0-9._-]+\.patch)\b")
+    for doc in docs:
+        if not doc.is_file():
+            continue
+        rel = doc.relative_to(REPO_ROOT)
+        text = doc.read_text(encoding="utf-8")
+        for m in range_re.finditer(text):
+            if m.group(1) != last:
+                errors.append(f"{rel}: patch range 0001-{m.group(1)} does not match SERIES (0001-{last})")
+        for m in count_re.finditer(text):
+            if int(m.group(1)) != count:
+                errors.append(f"{rel}: '{m.group(0)}' does not match SERIES ({count} patches)")
+        for m in name_re.finditer(text):
+            if m.group(1) not in series:
+                errors.append(f"{rel}: references unknown patch {m.group(1)}")
+
+    arch = REPO_ROOT / "docs" / "ARCHITECTURE.md"
+    if arch.is_file():
+        arch_text = arch.read_text(encoding="utf-8")
+        for name in series:
+            if name not in arch_text:
+                errors.append(f"docs/ARCHITECTURE.md does not document {name}")
+
+
 def main() -> int:
     errors: list[str] = []
     check_required_files(errors)
@@ -650,6 +811,7 @@ def main() -> int:
     check_firewall(errors)
     check_pqc_defenses(errors)
     check_signing_key_strength(errors)
+    check_patch_series_docs(errors)
 
     if errors:
         for err in errors:
@@ -657,7 +819,7 @@ def main() -> int:
         print(f"Verification failed with {len(errors)} error(s).", file=sys.stderr)
         return 1
 
-    print("[OK] TitaniumOS repository verification passed (JSON policies, GN args, XML manifest, Kconfig, masks/profiles, scripts, Offutt pinning, firewall, PQC, signing key strength).")
+    print("[OK] TitaniumOS repository verification passed (JSON policies, GN args, XML manifest, Kconfig, masks/profiles, scripts, Offutt pinning, firewall, PQC, signing key strength, patch SERIES/docs parity).")
     return 0
 
 

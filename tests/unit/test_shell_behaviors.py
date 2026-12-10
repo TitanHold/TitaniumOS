@@ -201,8 +201,30 @@ class ShellBehaviorTests(unittest.TestCase):
             capture_output=True,
             check=True,
         )
-        assert '"account_type": "google"' in res1.stdout
-        assert '"DeviceRegistered": 1' in res1.stdout
+        local_obj = json.loads(res1.stdout)
+        self.assertEqual(local_obj["DeviceRegistered"], 1)
+        self.assertEqual(local_obj["KnownUsers"][0]["account_type"], "google")
+        self.assertEqual(local_obj["policy"]["system_features_disable_list"], [1, 4, 5, 8, 12])
+        self.assertEqual(local_obj["policy"]["system_features_disable_mode"], "hidden")
+
+        res1_existing = subprocess.run(
+            [
+                "jq",
+                "--arg", "user", "titaniumuser@titaniumos.local",
+                "--arg", "display", "TitaniumUser",
+                "--arg", "gaia", "100000000000000000001",
+                "--arg", "avatar", "/usr/share/titaniumos/branding/assets/logos/avatar_384.png",
+                local_jq,
+            ],
+            input=json.dumps({"policy": {"custom_existing": True}}),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        local_existing = json.loads(res1_existing.stdout)
+        self.assertIs(local_existing["policy"]["custom_existing"], True)
+        self.assertEqual(local_existing["policy"]["system_features_disable_list"], [1, 4, 5, 8, 12])
+        self.assertEqual(local_existing["policy"]["system_features_disable_mode"], "hidden")
 
         # Empty prefs get defaults; existing custom prefs must not be overwritten
         p_empty = subprocess.run(
@@ -228,6 +250,16 @@ class ShellBehaviorTests(unittest.TestCase):
                 "is_active": 1,
             },
         )
+        self.assertIs(empty_obj["hide_web_store_icon"], True)
+        self.assertEqual(empty_obj["ash"]["shelf"]["mall_app_pin_rolls"], ["v1"])
+        self.assertIs(empty_obj["ash"]["projector"]["allow_by_policy"], False)
+        self.assertEqual(
+            empty_obj["policy_pinned_launcher_apps"],
+            [
+                {"id": "mgndgikekgjfcpckkfioiadnlibdjbkf"},
+                {"id": "fkiggjmkendpmbegkagpmagjepfkpmeb"},
+            ],
+        )
 
         custom_search_data = {
             "template_url_data": {
@@ -246,6 +278,7 @@ class ShellBehaviorTests(unittest.TestCase):
                 "settings": {"mouse": {"acceleration": True}},
                 "default_search_provider": {"enabled": False},
                 "default_search_provider_data": custom_search_data,
+                "ash": {"shelf": {"existing_key": 1}, "other": "keep"},
             }
         )
         p_existing = subprocess.run(
@@ -260,6 +293,18 @@ class ShellBehaviorTests(unittest.TestCase):
         existing_obj = json.loads(p_existing)
         self.assertEqual(existing_obj["default_search_provider"], {"enabled": False})
         self.assertEqual(existing_obj["default_search_provider_data"], custom_search_data)
+        self.assertIs(existing_obj["hide_web_store_icon"], True)
+        self.assertEqual(existing_obj["ash"]["shelf"]["existing_key"], 1)
+        self.assertEqual(existing_obj["ash"]["shelf"]["mall_app_pin_rolls"], ["v1"])
+        self.assertEqual(existing_obj["ash"]["other"], "keep")
+        self.assertIs(existing_obj["ash"]["projector"]["allow_by_policy"], False)
+        self.assertEqual(
+            existing_obj["policy_pinned_launcher_apps"],
+            [
+                {"id": "mgndgikekgjfcpckkfioiadnlibdjbkf"},
+                {"id": "fkiggjmkendpmbegkagpmagjepfkpmeb"},
+            ],
+        )
 
         # Invalid JSON guard
         bad = subprocess.run(

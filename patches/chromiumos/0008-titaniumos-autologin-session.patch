@@ -2,7 +2,7 @@ diff --git a/login_manager/chrome_setup.cc b/login_manager/chrome_setup.cc
 index 20cc9b44..4990e1c8 100644
 --- a/login_manager/chrome_setup.cc
 +++ b/login_manager/chrome_setup.cc
-@@ -390,6 +390,63 @@ void AddUiFlags(ChromiumCommandBuilder* builder,
+@@ -390,6 +390,73 @@ void AddUiFlags(ChromiumCommandBuilder* builder,
      builder->AddArg("--disable-logging-redirect");
    }
  
@@ -20,6 +20,9 @@ index 20cc9b44..4990e1c8 100644
 +      "--disable-domain-reliability",
 +      "--disable-client-side-phishing-detection",
 +      "--disable-field-trial-config",
++      "--disable-sync",
++      "--disable-gaia-services",
++      "--disable-default-apps",
 +      "--oobe-skip-postlogin",
 +      "--disable-webgl",
 +      "--disable-webgl2",
@@ -58,6 +61,13 @@ index 20cc9b44..4990e1c8 100644
 +      "PdfXfaForms",
 +      "CastMediaRouteProvider",
 +      "DialMediaRouteProvider",
++      "Mall",
++      "Projector",
++      "LensOverlay",
++      "ProjectorV2",
++      "ProjectorRedirectToPwa",
++      "HelpAppAppsGamesBannerV2",
++      "HelpAppAppMall",
 +  };
 +  for (const char* feature : kTitaniumOsDisabledFeatures) {
 +    builder->AddFeatureDisableOverride(feature);
@@ -66,7 +76,7 @@ index 20cc9b44..4990e1c8 100644
    if (builder->UseFlagIsSet("cfm_enabled_device") &&
        builder->UseFlagIsSet("screenshare_sw_codec")) {
      builder->AddFeatureEnableOverride("WebRtcScreenshareSwEncoding");
-@@ -703,6 +760,12 @@ void ChromeSetup::CreateDirectories(ChromiumCommandBuilder* builder) {
+@@ -703,6 +770,12 @@ void ChromeSetup::CreateDirectories(ChromiumCommandBuilder* builder) {
    // allow threads (Mesa uses threads for this feature).
    builder->AddEnvVar("MESA_GLSL_CACHE_DISABLE", "true");    // Mesa classic
    builder->AddEnvVar("MESA_SHADER_CACHE_DISABLE", "true");  // Mesa iris
