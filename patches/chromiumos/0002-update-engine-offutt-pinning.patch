@@ -130,7 +130,7 @@ diff --git a/update_engine/cros/omaha_request_action.cc b/update_engine/cros/oma
 index 07674e89..dce5ded3 100644
 --- a/update_engine/cros/omaha_request_action.cc
 +++ b/update_engine/cros/omaha_request_action.cc
-@@ -6,13 +6,21 @@
+@@ -6,13 +6,25 @@
  
  #include <inttypes.h>
  
@@ -142,6 +142,7 @@ index 07674e89..dce5ded3 100644
  #include <sstream>
  #include <string>
  #include <utility>
++#include <vector>
  
 +#include <base/base64.h>
  #include <base/files/file_util.h>
@@ -149,10 +150,13 @@ index 07674e89..dce5ded3 100644
 +#include <openssl/core_names.h>
 +#include <openssl/evp.h>
 +#include <openssl/pem.h>
++#if !defined(OPENSSL_VERSION_NUMBER) || (OPENSSL_VERSION_NUMBER < 0x30500000L)
++#error "TitaniumOS Offutt ML-DSA-87 verification requires OpenSSL >= 3.5"
++#endif
  #include <base/functional/bind.h>
  #include <base/logging.h>
  #include <base/notreached.h>
-@@ -252,6 +260,19 @@ void OmahaRequestAction::PerformAction() {
+@@ -252,6 +264,19 @@ void OmahaRequestAction::PerformAction() {
    // Set X-Goog-Update headers.
    auto* system_state = SystemState::Get();
    const auto* params = system_state->request_params();
@@ -172,7 +176,7 @@ index 07674e89..dce5ded3 100644
    auto* update_attempter = system_state->update_attempter();
    bool interactive = params->interactive() || !update_attempter->IsUpdating();
    http_fetcher_->SetHeader(kXGoogleUpdateInteractivity,
-@@ -490,6 +511,251 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
+@@ -490,6 +515,258 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
    }
  }
  
@@ -334,24 +338,31 @@ index 07674e89..dce5ded3 100644
 +                 << pkg_idx << ".";
 +      return false;
 +    }
-+    if (!action.sha256.empty() && action.sha256 != pkg.hash) {
-+      LOG(ERROR) << "Offutt PQC verification failed: action/package SHA-256 mismatch on package "
-+                 << pkg_idx << ".";
-+      return false;
-+    }
-+
 +    uint64_t payload_size = 0;
 +    if (!base::StringToUint64(pkg.size, &payload_size)) {
 +      LOG(ERROR) << "Offutt PQC verification failed: invalid package size on package "
 +                 << pkg_idx << ".";
 +      return false;
 +    }
-+    std::string sha256_bytes;
-+    if (!base::Base64Decode(pkg.hash, &sha256_bytes) ||
-+        sha256_bytes.size() != 32) {
++    // OmahaResponseHandlerAction decodes <package hash_sha256> with
++    // base::HexStringToBytes, so Offutt emits it as hex. <action sha256> and
++    // the Offutt* attributes are Base64.
++    std::vector<uint8_t> sha256_raw;
++    if (!base::HexStringToBytes(pkg.hash, &sha256_raw) ||
++        sha256_raw.size() != 32) {
 +      LOG(ERROR) << "Offutt PQC verification failed: malformed package SHA-256 on package "
 +                 << pkg_idx << ".";
 +      return false;
++    }
++    const std::string sha256_bytes(sha256_raw.begin(), sha256_raw.end());
++    if (!action.sha256.empty()) {
++      std::string action_sha256_bytes;
++      if (!base::Base64Decode(action.sha256, &action_sha256_bytes) ||
++          action_sha256_bytes != sha256_bytes) {
++        LOG(ERROR) << "Offutt PQC verification failed: action/package SHA-256 mismatch on package "
++                   << pkg_idx << ".";
++        return false;
++      }
 +    }
 +
 +    uint8_t le_size[8];
@@ -424,7 +435,7 @@ index 07674e89..dce5ded3 100644
  bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
    if (parser_data_.apps.empty()) {
      completer->set_code(ErrorCode::kOmahaResponseInvalid);
-@@ -585,6 +851,20 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -585,6 +862,20 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
      }
    }
  
@@ -445,7 +456,7 @@ index 07674e89..dce5ded3 100644
    return true;
  }
  
-@@ -807,15 +1087,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
+@@ -807,15 +1098,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
      return;
    }
  

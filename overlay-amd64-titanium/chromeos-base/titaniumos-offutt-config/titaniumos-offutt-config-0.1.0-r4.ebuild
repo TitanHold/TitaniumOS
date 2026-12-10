@@ -11,7 +11,13 @@ LICENSE="MIT"
 SLOT="0"
 KEYWORDS="amd64"
 
-RDEPEND="chromeos-base/update_engine"
+# Patch 0002 verifies FIPS 204 ML-DSA-87 through OpenSSL's EVP "ML-DSA-87"
+# provider, which first shipped in OpenSSL 3.5. Refuse to build against older
+# OpenSSL rather than produce an image whose updates always fail closed.
+RDEPEND="
+	chromeos-base/update_engine
+	>=dev-libs/openssl-3.5.0
+"
 
 S="${WORKDIR}"
 

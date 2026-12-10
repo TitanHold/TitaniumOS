@@ -7,6 +7,7 @@
  */
 #include <cassert>
 #include <cstdint>
+#include <cctype>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -103,6 +104,28 @@ bool ParseStrictUint64(const std::string &s, uint64_t *out) {
     return true;
 }
 
+// Mirrors base::HexStringToBytes: even length, [0-9a-fA-F] only.
+bool HexDecodeStrict(const std::string &input, std::string *out) {
+    if (input.empty() || input.size() % 2 != 0)
+        return false;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    out->clear();
+    out->reserve(input.size() / 2);
+    for (size_t i = 0; i < input.size(); i += 2) {
+        int hi = nibble(input[i]);
+        int lo = nibble(input[i + 1]);
+        if (hi < 0 || lo < 0)
+            return false;
+        out->push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return true;
+}
+
 bool Base64DecodeStrict(const std::string &input, std::string *out) {
     static const int kDec[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -149,6 +172,17 @@ bool Base64DecodeStrict(const std::string &input, std::string *out) {
     if (pad == 1 && input[input.size() - 2] == '=') return false;
     *out = std::move(decoded);
     return true;
+}
+
+std::string HexEncodeLower(const std::string &raw) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (unsigned char c : raw) {
+        out.push_back(kHex[c >> 4]);
+        out.push_back(kHex[c & 0x0f]);
+    }
+    return out;
 }
 
 std::string Base64Encode(const std::string &raw) {
@@ -385,7 +419,8 @@ void ParseOmahaXmlFragment(const std::string &xml, MockOmahaAttrs *out) {
         } else if (tag == "package") {
             MockPackage pkg;
             auto n_it = attrs.find("name");
-            auto h_it = attrs.find("hash");
+            // Upstream omaha_parser_data.cc: kAttrHashSha256 = "hash_sha256".
+            auto h_it = attrs.find("hash_sha256");
             auto s_it = attrs.find("size");
             if (n_it != attrs.end()) pkg.name = n_it->second;
             if (h_it != attrs.end()) pkg.hash = h_it->second;
@@ -455,16 +490,20 @@ bool VerifyOffuttAttrsSimulated(const MockOmahaAttrs &a) {
     for (const auto &pkg : a.packages) {
         if (pkg.hash.empty() || pkg.size.empty())
             return false;
-        if (!a.action_sha256.empty() && a.action_sha256 != pkg.hash)
-            return false;
-
         uint64_t payload_size = 0;
         if (!ParseStrictUint64(pkg.size, &payload_size))
             return false;
 
+        // update_engine decodes <package hash_sha256> with base::HexStringToBytes.
         std::string sha256_bytes;
-        if (!Base64DecodeStrict(pkg.hash, &sha256_bytes) || sha256_bytes.size() != 32)
+        if (!HexDecodeStrict(pkg.hash, &sha256_bytes) || sha256_bytes.size() != 32)
             return false;
+        if (!a.action_sha256.empty()) {
+            std::string action_sha256_bytes;
+            if (!Base64DecodeStrict(a.action_sha256, &action_sha256_bytes) ||
+                action_sha256_bytes != sha256_bytes)
+                return false;
+        }
 
         uint8_t le_size[8];
         for (int i = 0; i < 8; i++)
@@ -550,8 +589,8 @@ extern "C" int titaniumos_fuzz_self_test(void) {
         "<response><app><updatecheck status=\"ok\"><urls>"
         "<url codebase=\"https://offutt.ca/payloads/\"/>"
         "</urls><manifest version=\"2026.12.08.0\"><packages>"
-        "<package name=\"p1.bin\" hash=\"h1\" size=\"1024\"/>"
-        "<package name='p2.bin' hash='h2' size='2048'/>"
+        "<package name=\"p1.bin\" hash_sha256=\"h1\" size=\"1024\"/>"
+        "<package name='p2.bin' hash_sha256='h2' size='2048'/>"
         "</packages><actions><action event=\"postinstall\" sha256=\"h1\" "
         "OffuttSha512=\"s512\" OffuttSignatureEd25519=\"sed\" "
         "OffuttSignatureMlDsa87=\"sml\"/></actions></manifest></updatecheck></app></response>",
@@ -569,7 +608,7 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     assert(xml_attrs.sig_mldsa87 == "sml");
 
     MockOmahaAttrs broken_xml;
-    ParseOmahaXmlFragment("<package hash=\"unterminated/><action event=postinstall sha256=", &broken_xml);
+    ParseOmahaXmlFragment("<package hash_sha256=\"unterminated/><action event=postinstall sha256=", &broken_xml);
     assert(broken_xml.packages.size() == 1);
 
 #if HAVE_OPENSSL_HEADERS
@@ -640,7 +679,7 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     // Multi-package fail-closed verification checks
     MockOmahaAttrs base_attrs;
     base_attrs.update_url = "https://offutt.ca/service/update2";
-    base_attrs.packages = {{"payload.bin", Base64Encode(sha256_32), "1",
+    base_attrs.packages = {{"payload.bin", HexEncodeLower(sha256_32), "1",
                             {"https://offutt.ca/payloads/payload.bin"}}};
     base_attrs.action_sha256 = Base64Encode(sha256_32);
     base_attrs.offutt_sha512 = Base64Encode(sha512_64);
@@ -707,8 +746,21 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     unverified_second.packages.push_back(
         {"p2.bin", "", "1", {"https://offutt.ca/payloads/p2.bin"}});
     assert(!VerifyOffuttAttrsSimulated(unverified_second));
-    unverified_second.packages[1].hash = Base64Encode(std::string(32, '\x99'));
+    unverified_second.packages[1].hash = HexEncodeLower(std::string(32, '\x99'));
     assert(!VerifyOffuttAttrsSimulated(unverified_second));
+
+    // <package hash_sha256> must be hex (update_engine HexStringToBytes):
+    // a Base64 package hash is rejected, as is a hex hash that disagrees with
+    // the Base64 <action sha256>.
+    MockOmahaAttrs b64_pkg_hash = base_attrs;
+    b64_pkg_hash.packages[0].hash = Base64Encode(sha256_32);
+    assert(!VerifyOffuttAttrsSimulated(b64_pkg_hash));
+    MockOmahaAttrs action_mismatch = base_attrs;
+    action_mismatch.action_sha256 = Base64Encode(std::string(32, '\x77'));
+    assert(!VerifyOffuttAttrsSimulated(action_mismatch));
+    MockOmahaAttrs upper_hex = base_attrs;
+    for (auto &ch : upper_hex.packages[0].hash) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    assert(VerifyOffuttAttrsSimulated(upper_hex));
 #endif
     return 0;
 }

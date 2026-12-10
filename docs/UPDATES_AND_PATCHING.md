@@ -85,8 +85,8 @@ flowchart LR
 
 ### 3.2 Overlay-First Architecture & Minimal Atomic Patch Queue
 - **Never patch upstream code where Portage, sysctl, Kconfig, or policy JSON suffices.** All exclusions (`package.mask`, `make.defaults`, `profiles/appliance`), hardware/hardening Kconfigs, `nftables` rules, `usbguard`, `chrony`, and Chromium policies live inside `overlay-amd64-titanium/`, `kernel/`, and `gn/`.
-- Keep [patches/chromiumos/SERIES](../patches/chromiumos/SERIES) strictly limited to minimal behavioral diffs (`0001`–`0011`, 11 ordered patches across `platform2`, `chromium/src`, `minigbm`, `mesa-reven`, and `vboot_reference`):
-  - `src/platform2`: `0001-oobe-local-offline-accounts.patch`, `0002-update-engine-offutt-pinning.patch`, `0003-disable-telemetry-metrics-rlz.patch`, `0005-degoogle-captive-portal-and-time.patch`, `0008-titaniumos-autologin-session.patch`, `0009-cros-disks-optional-smbfs-helper.patch`, `0010-vm-tools-concierge-hardening.patch`
+- Keep [patches/chromiumos/SERIES](../patches/chromiumos/SERIES) strictly limited to minimal behavioral diffs (`0001`–`0012`, 12 ordered patches across `platform2`, `chromium/src`, `minigbm`, `mesa-reven`, and `vboot_reference`):
+  - `src/platform2`: `0001-oobe-local-offline-accounts.patch`, `0002-update-engine-offutt-pinning.patch`, `0003-disable-telemetry-metrics-rlz.patch`, `0005-degoogle-captive-portal-and-time.patch`, `0008-titaniumos-autologin-session.patch`, `0009-cros-disks-optional-smbfs-helper.patch`, `0010-vm-tools-concierge-hardening.patch`, `0012-libhwsec-tpm2-uefi-current-user-pcr11.patch`
   - `src/third_party/chromium/src`: `0004-chromium-vanadium-hardening.patch`
   - `src/platform/minigbm`: `0006-minigbm-hyperv-simpledrm.patch`
   - `src/third_party/mesa-reven`: `0007-mesa-reven-dmabuf-mmap.patch`
@@ -227,7 +227,7 @@ equery-amd64-titanium list '*' > titaniumos-sbom.txt
 ## Summary Checklist for Release Operators
 
 - [ ] New ChromiumOS Stable `stabilize-*` tag, Chrome security release, or `[HW-BASELINE]` kernel/firmware/microcode advisory triaged within SLA.
-- [ ] `patches/chromiumos/SERIES` (`0001`–`0011`) cleanly rebased via `git rebase --onto` (no dirty merge commits); no external GPL-3.0 blobs or `dm-verity`/`kCFI` relaxations introduced.
+- [ ] `patches/chromiumos/SERIES` (`0001`–`0012`) cleanly rebased via `git rebase --onto` (no dirty merge commits); no external GPL-3.0 blobs or `dm-verity`/`kCFI` relaxations introduced.
 - [ ] `DRY_RUN=true ./scripts/apply-patches.sh` + `python3 ./scripts/verify-repo.py` + `bash ./scripts/run-tests.sh --strict --fuzz-seconds 0` passed cleanly.
 - [ ] Build executed via `build-image.sh` with mandatory `--enable-rootfs-verification` (`dm_verity.error_behavior=eio`), and verified via `verify-kvm.py --swtpm --test-verity-tamper` (0 unsigned `*.ko.gz` modules, 10/10 `hardened_malloc` daemons active).
 - [ ] Release manifest snapshotted (`repo manifest -r`) and signed alongside `v<VERSION>` tag.

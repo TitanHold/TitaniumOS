@@ -15,7 +15,7 @@
 - `overlay-amd64-titanium/` — Portage board overlay inheriting `amd64-generic` (`profiles/base`, `profiles/appliance`, `profiles/dev-autologin`, `titaniumos-hardening`, `titaniumos-offutt-config`, `titaniumos-browser-policy`, `titaniumos-net-vm-isolation`, `hardened_malloc`).
 - `kernel/` — Linux 6.6 LTS Kconfig hardening fragment and kernel command-line parameters.
 - `gn/chromium-titanium.args` — Vanadium-aligned hardened Chromium GN build args.
-- `patches/chromiumos/` — Ordered patch series (`SERIES`, `0001`–`0010`) for local OOBE accounts, Offutt OpenSSL 3.5.9 PQC pinning, telemetry removal, Chromium hardening, captive-portal/time de-Googling, Hyper-V/mesa fixes, `cros-disks` / `login_manager` hardening, and `vm_tools/concierge` VM policy enforcement.
+- `patches/chromiumos/` — Ordered patch series (`SERIES`, `0001`–`0012`) for local OOBE accounts, Offutt OpenSSL 3.5.9 PQC pinning, telemetry removal, Chromium hardening, captive-portal/time de-Googling, Hyper-V/mesa fixes, `cros-disks` / `login_manager` hardening, `vm_tools/concierge` VM policy enforcement, and UEFI TPM 2.0 fixes for `vboot` NV reads (`0011`) and the `libhwsec` current-user PCR (`0012`).
 - `scripts/` — Air-gapped key generator (`generate-keys.sh`), patch applicator (`apply-patches.sh`), verified build pipeline (`build-image.sh`), and automated compliance verifier (`verify-repo.py`).
 - `docs/` — [Architecture](docs/ARCHITECTURE.md), [Threat Model](docs/THREAT_MODEL.md), [Hardening Matrix](docs/HARDENING.md), [Post-Quantum Cryptography](docs/PQC.md), [Dropped Features & Profiles](docs/EXCLUSIONS.md), [Updates, Patching, & CVE Monitoring](docs/UPDATES_AND_PATCHING.md), and [Building Guide](docs/BUILDING.md).
 
