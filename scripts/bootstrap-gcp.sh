@@ -8,11 +8,11 @@ set -euo pipefail
 
 WORK_DIR="/opt/titaniumos-build"
 CROS_BRANCH="stable"
-TITANIUMOS_URL="https://github.com/adpaolucci/TitaniumOS.git"
+TITANIUMOS_URL="https://github.com/TitanHold/TitaniumOS.git"
 TITANIUMOS_BRANCH="main"
 HARDENED_MALLOC_URL="https://github.com/GrapheneOS/hardened_malloc.git"
 HARDENED_MALLOC_REF="refs/tags/13"
-OFFUTT_URL="https://github.com/adpaolucci/Offutt.git"
+OFFUTT_URL="https://github.com/TitanHold/Offutt.git"
 JOBS="$(nproc)"
 
 usage() {
@@ -22,7 +22,7 @@ Usage: bootstrap-gcp.sh [options]
 Options:
   --work-dir <dir>         Root build directory (default: /opt/titaniumos-build)
   --branch <cros-branch>   Upstream ChromiumOS manifest branch (default: stable)
-  --titaniumos-url <url>   TitaniumOS Git URL (default: https://github.com/adpaolucci/TitaniumOS.git)
+  --titaniumos-url <url>   TitaniumOS Git URL (default: https://github.com/TitanHold/TitaniumOS.git)
   --titaniumos-branch <r>  TitaniumOS branch/ref (default: main)
   --jobs <N>               Parallel repo sync jobs (default: nproc)
 EOF
