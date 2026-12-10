@@ -117,13 +117,32 @@ class RebrandTextRulesTests(unittest.TestCase):
             ("Visit https://google.com/chrome or support.google.com/chrome for Chrome Web Store",
              "Visit https://google.com/chrome or support.google.com/chrome for Extension Store"),
             ("Open $1 in $i18n{ChromeLink} for {COUNT, plural, =1 {1 Chrome tab} other {# Chrome tabs}}",
-             "Open $1 in $i18n{ChromeLink} for {COUNT, plural, =1 {1 Titanium Browser tab} other {# Titanium Browser tabs}}"),
+             "Open $1 in $i18n{ChromeLink} for {COUNT, plural, =1 {1 Browser tab} other {# Browser tabs}}"),
             ("Keep lowercase chrome spheres intact", "Keep lowercase chrome spheres intact"),
+            # Generic Browser / lowercase / ChromeVox / Chromecast / double-word prevention
+            ("Chrome Browser and Google Chrome browser", "Browser and Browser"),
+            ("google chrome browser and chrome browser", "browser and browser"),
+            ("Chrome Browsers and chrome browsers", "Browsers and browsers"),
+            ("Chrome settings, chrome tabs, and chrome passwords",
+             "Browser settings, browser tabs, and browser passwords"),
+            ("ChromeVox screen reader and chromevox", "Screen Reader and screen reader"),
+            ("Preserve chromevox_next and chromevox-panel IDs",
+             "Preserve chromevox_next and chromevox-panel IDs"),
+            ("Chromecast device and chromecast devices", "Cast device and cast devices"),
+            ("Chromecast and chromecasts", "Cast device and cast devices"),
+            ("chromebook plus and lowercase chromebook on chromeos",
+             "TitaniumOS device and lowercase TitaniumOS device on TitaniumOS"),
+            ("Visit chrome://settings and chrome://os-settings in chrome",
+             "Visit chrome://settings and chrome://os-settings in browser"),
+            ("The Chromium OS Authors and chrome finish material",
+             "The Chromium OS Authors and chrome finish material"),
         ]
         for src, expected in cases:
             with self.subTest(src=src):
                 got = MOD.rebrand_text_entry(src)
                 self.assertEqual(got, expected)
+                self.assertNotIn("Titanium Browser", got)
+                self.assertNotRegex(got, re.compile(r"\bbrowser\s+browser\b", re.IGNORECASE))
                 # Strict idempotency
                 self.assertEqual(MOD.rebrand_text_entry(got), got)
 
@@ -149,7 +168,7 @@ class RebrandTextRulesTests(unittest.TestCase):
             self.assertEqual(enc, MOD.UTF8_ENCODING)
             self.assertEqual(out_aliases, [(90, 1)])
             item_map = dict(out_items)
-            self.assertEqual(item_map[1], b"Welcome to Titanium Browser")
+            self.assertEqual(item_map[1], b"Welcome to Browser")
             self.assertEqual(item_map[2], zstd_blob)
             self.assertEqual(item_map[3], invalid_utf8)
             self.assertEqual(item_map[4], b"Manage Password Manager")
@@ -284,7 +303,7 @@ class RebrandCoverageAndCliTests(unittest.TestCase):
             _, out_items, _ = MOD.parse_datapack_v5(gzip.decompress(gb_pak.read_bytes()))
             out_map = dict(out_items)
             self.assertEqual(out_map[10], b"About TitaniumOS")
-            self.assertEqual(out_map[11], b"Powered by Titanium Browser and Google LLC")
+            self.assertEqual(out_map[11], b"Powered by Browser and Google LLC")
             self.assertEqual(out_map[12], zstd_blob)
             self.assertEqual(MOD.rebrand_en_us_pak(gb_pak), 0)
 

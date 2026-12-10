@@ -72,18 +72,20 @@ TITANIUM_ICONSET_GOOGLE_G = (
 )
 
 # Patterns masked BEFORE string replacement so URLs, tags, ICU syntax,
-# legal notices, and technical identifiers are never corrupted.
+# legal notices, technical identifiers, and material/color prose are preserved.
 PROTECTED_SPAN_RE = re.compile(
     r"(?:"
     r"(?:chrome|chrome-extension|chrome-untrusted|chrome-search|https?|file)://[^\s\"'<>]+"
     r"|\b[a-z0-9.-]+\.google\.com(?:/[^\s\"'<>]*)?"
+    r"|\bg\.co/[^\s\"'<>.,;:!?)]+"
     r"|(?:<a[^>]*>)?Chromium(?:</a>)?\s+open\s+source\s+project"
     r"|<[^>]+>"
     r"|\$i18n\{[^}]+\}"
     r"|\$[0-9]+"
     r"|\{[A-Z0-9_]+\s*,\s*(?:plural|select|selectordinal)\s*,"
     r"|\{[0-9]+,[^}]+\}"
-    r"|\b(?:chromedriver|chromoting|chromevox|chromeos-[a-z0-9_-]+|chrome-[a-z0-9_-]+|chrome_[a-z0-9_]+|chromium_[a-z0-9_]+)\b"
+    r"|\b(?:chromedriver|chromoting|chromevox_[a-z0-9_]+|chromevox-[a-z0-9_-]+|chromeosflex_[a-z0-9_]*|chromeos-[a-z0-9_-]+|chrome-[a-z0-9_-]+|chrome_[a-z0-9_]+|chromium_[a-z0-9_]+)\b"
+    r"|\bchrome\s+(?:spheres?|architectural|finish|plated|metallic)\b"
     r"|\bThe\s+Chromium(?:\s*OS)?\s+Authors\b"
     r"|\bGoogle\s+(?:LLC|Inc\.?)\b"
     r")",
@@ -92,14 +94,27 @@ PROTECTED_SPAN_RE = re.compile(
 
 # Longest-first word-boundary substitutions applied only to unmasked prose spans.
 BRAND_RULES: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\bGoogle\s+Chrome\s*OS\s+Flex\b"), "TitaniumOS"),
-    (re.compile(r"\bChrome\s*OS\s+Flex\b"), "TitaniumOS"),
-    (re.compile(r"\bGoogle\s+Chrome\s*OS\b"), "TitaniumOS"),
-    (re.compile(r"\bChromium\s*OS\b"), "TitaniumOS"),
-    (re.compile(r"\bChrome\s*OS\b"), "TitaniumOS"),
+    (re.compile(r"\bGoogle\s+Chrome\s*OS\s+Flex\b", re.IGNORECASE), "TitaniumOS"),
+    (re.compile(r"\bChrome\s*OS\s+Flex\b", re.IGNORECASE), "TitaniumOS"),
+    (re.compile(r"\bGoogle\s+Chrome\s*OS\b", re.IGNORECASE), "TitaniumOS"),
+    (re.compile(r"\bChromium\s*OS\b", re.IGNORECASE), "TitaniumOS"),
+    (re.compile(r"\bChrome\s*OS\b", re.IGNORECASE), "TitaniumOS"),
     (re.compile(r"\bChromebook\s+Plus\b"), "TitaniumOS Device"),
-    (re.compile(r"\bChromebooks\b"), "TitaniumOS devices"),
-    (re.compile(r"\bChromebook\b"), "TitaniumOS device"),
+    (re.compile(r"\bchromebook\s+plus\b", re.IGNORECASE), "TitaniumOS device"),
+    (re.compile(r"\bChromebooks\b", re.IGNORECASE), "TitaniumOS devices"),
+    (re.compile(r"\bChromebook\b", re.IGNORECASE), "TitaniumOS device"),
+    (re.compile(r"\bChromeVox\s+screen\s+reader\b"), "Screen Reader"),
+    (re.compile(r"\bchromevox\s+screen\s+reader\b", re.IGNORECASE), "screen reader"),
+    (re.compile(r"\bChromeVox\b"), "Screen Reader"),
+    (re.compile(r"\bchromevox\b", re.IGNORECASE), "screen reader"),
+    (re.compile(r"\bChromecast\s+devices\b"), "Cast devices"),
+    (re.compile(r"\bchromecast\s+devices\b", re.IGNORECASE), "cast devices"),
+    (re.compile(r"\bChromecast\s+device\b"), "Cast device"),
+    (re.compile(r"\bchromecast\s+device\b", re.IGNORECASE), "cast device"),
+    (re.compile(r"\bChromecasts\b"), "Cast devices"),
+    (re.compile(r"\bchromecasts\b", re.IGNORECASE), "cast devices"),
+    (re.compile(r"\bChromecast\b"), "Cast device"),
+    (re.compile(r"\bchromecast\b", re.IGNORECASE), "cast device"),
     (re.compile(r"\bYou\s+and\s+Google\b"), "User & Account"),
     (re.compile(r"\bGoogle\s+Account\s+password\b"), "local account password"),
     (re.compile(r"\bGoogle\s+Accounts\b"), "Local Accounts"),
@@ -141,9 +156,30 @@ BRAND_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bSigned\s+in\s+to\s+Google\b"), "Signed in"),
     (re.compile(r"\bSign\s+in\s+to\s+Google\b"), "Sign in"),
     (re.compile(r"\bSearch\s+Google\b"), "Search the web"),
-    (re.compile(r"\bGoogle\s+Chrome\b"), "Titanium Browser"),
-    (re.compile(r"\bChromium\b"), "Titanium Browser"),
-    (re.compile(r"\bChrome\b"), "Titanium Browser"),
+    (re.compile(r"\b(?:Google\s+)?Chrome\s+Browsers\b"), "Browsers"),
+    (re.compile(r"\b(?:Google\s+)?Chrome\s+browsers\b"), "browsers"),
+    (re.compile(r"\b(?:google\s+)?chrome\s+browsers\b"), "browsers"),
+    (re.compile(r"\b(?:Google\s+)?Chrome\s+Browser\b"), "Browser"),
+    (re.compile(r"\b(?:Google\s+)?Chrome\s+browser\b"), "Browser"),
+    (re.compile(r"\b(?:google\s+)?chrome\s+browser\b"), "browser"),
+    (
+        re.compile(
+            r"\b(?:Google\s+)?Chrome\s+((?i:tabs?|windows?|profiles?|extensions?|settings|passwords?|cookies?|data|stuff|info|safety\s+check))\b"
+        ),
+        r"Browser \1",
+    ),
+    (
+        re.compile(
+            r"\b(?:google\s+)?chrome\s+((?i:tabs?|windows?|profiles?|extensions?|settings|passwords?|cookies?|data|stuff|info|safety\s+check))\b"
+        ),
+        r"browser \1",
+    ),
+    (re.compile(r"\bGoogle\s+Chrome\b"), "Browser"),
+    (re.compile(r"\bgoogle\s+chrome\b"), "browser"),
+    (re.compile(r"\bChromium\b"), "Browser"),
+    (re.compile(r"\bchromium\b"), "browser"),
+    (re.compile(r"\bChrome\b"), "Browser"),
+    (re.compile(r"\bchrome\b"), "browser"),
     (re.compile(r"\bGoogle['\u2019]s\b"), "external"),
     (re.compile(r"\bto\s+Google\b"), "to external servers"),
     (re.compile(r"\bfrom\s+Google\b"), "from external servers"),

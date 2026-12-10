@@ -22,47 +22,28 @@ google_default_client_id = ""
 google_default_client_secret = ""
 use_official_google_api_keys = false
 enable_reporting = false
-enable_crash_dialog = false
 enable_rlz = false
-enable_mdns = false
 enable_remoting = false
 enable_hangout_services_extension = false
 enable_widevine = false
 proprietary_codecs = false
 ffmpeg_branding = "Chromium"
 
-# Safe Browsing / cloud lookups & captive portal Google probes disabled
-safe_browsing_mode = 0
-enable_captive_portal_detection = false
-
 # Tier 1 high-CVE Chromium & ChromeOS Ash subsystem exclusions
+# Note: Obsolete R161 GN args and R161-asserted/unresolved toggles (including
+# safe_browsing_mode, captive portal detection, mDNS/service discovery,
+# printing/print preview, supervised users, plugins, speech service, and
+# background mode/contents) are omitted here so R161 `gn gen` succeeds; those
+# features are enforced off at runtime via chrome_setup.cc (0008) and
+# /etc/chromium/policies/managed/titaniumos-hardening.json.
 pdf_enable_v8 = false
 pdf_enable_xfa = false
-enable_nacl = false
-enable_plugins = false
-enable_ppapi = false
-enable_assistant = false
-enable_cros_libassistant = false
-enable_soda = false
-enable_speech_service = false
-enable_web_speech = false
-enable_nearby_sharing = false
-enable_phonehub = false
-enable_fast_pair = false
-enable_smart_lock = false
-enable_service_discovery = false
-enable_dial_discovery = false
 enable_cast_receiver = false
 enable_vr = false
 enable_openxr = false
-enable_background_mode = false
-enable_background_contents = false
-enable_supervised_users = false
 use_kerberos = false
 
 # Tier 2 hardened defaults (printing disabled by default)
-enable_printing = false
-enable_print_preview = false
 use_cups = false
 
 # Strict site isolation & sandbox enforcement

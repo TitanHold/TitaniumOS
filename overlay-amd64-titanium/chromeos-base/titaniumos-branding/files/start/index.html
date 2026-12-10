@@ -78,37 +78,22 @@
     .card:hover { border-color: var(--accent); }
     .card strong { display: block; font-size: 0.95rem; color: var(--accent); }
     .card .desc { display: block; font-size: 0.82rem; color: var(--ink-muted); }
-    .url-row {
+    .actions {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 0.45rem;
-      min-width: 0;
-      margin-top: 0.25rem;
-      padding: 0.3rem 0.45rem;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-    }
-    .url-row code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.76rem;
-      color: var(--ink);
-      user-select: all;
-      -webkit-user-select: all;
-      white-space: nowrap;
-      overflow-x: auto;
-      min-width: 0;
-      scrollbar-width: thin;
+      gap: 0.6rem;
+      margin-top: auto;
+      padding-top: 0.35rem;
     }
     .copy-btn {
       flex-shrink: 0;
-      padding: 0.2rem 0.5rem;
-      border-radius: 4px;
+      padding: 0.35rem 0.7rem;
+      border-radius: 6px;
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--accent);
-      font-size: 0.75rem;
+      font-size: 0.78rem;
       font-weight: 600;
       cursor: pointer;
     }
@@ -130,29 +115,26 @@
       <div class="card">
         <strong>System Settings</strong>
         <span class="desc">Network, display, security &amp; OS status</span>
-        <div class="url-row">
-          <code>chrome://os-settings</code>
-          <button type="button" class="copy-btn" data-copy="chrome://os-settings">Copy</button>
+        <div class="actions">
+          <button type="button" class="copy-btn" data-copy="chrome://os-settings">Copy address</button>
+          <span class="hint">Paste into address bar</span>
         </div>
-        <span class="hint">Open in address bar</span>
       </div>
       <div class="card">
         <strong>Browser Settings</strong>
         <span class="desc">Privacy, DNS-over-HTTPS &amp; site controls</span>
-        <div class="url-row">
-          <code>chrome://settings</code>
-          <button type="button" class="copy-btn" data-copy="chrome://settings">Copy</button>
+        <div class="actions">
+          <button type="button" class="copy-btn" data-copy="about:settings">Copy address</button>
+          <span class="hint">Paste into address bar</span>
         </div>
-        <span class="hint">Open in address bar</span>
       </div>
       <div class="card">
         <strong>Build &amp; Version</strong>
         <span class="desc">Inspect runtime build &amp; command line</span>
-        <div class="url-row">
-          <code>chrome://version</code>
-          <button type="button" class="copy-btn" data-copy="chrome://version">Copy</button>
+        <div class="actions">
+          <button type="button" class="copy-btn" data-copy="about:version">Copy address</button>
+          <span class="hint">Paste into address bar</span>
         </div>
-        <span class="hint">Open in address bar</span>
       </div>
     </div>
   </main>
@@ -170,12 +152,13 @@
         document.body.removeChild(ta);
       }
       document.querySelectorAll(".copy-btn").forEach(function (btn) {
+        var defaultLabel = btn.textContent || "Copy address";
         btn.addEventListener("click", function () {
           var val = btn.getAttribute("data-copy") || "";
           if (!val) return;
           var markCopied = function () {
             btn.textContent = "Copied";
-            window.setTimeout(function () { btn.textContent = "Copy"; }, 1500);
+            window.setTimeout(function () { btn.textContent = defaultLabel; }, 1500);
           };
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(val).then(markCopied, function () {

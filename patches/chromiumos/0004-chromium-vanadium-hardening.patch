@@ -1,18 +1,24 @@
-From 973e3fe6b70b1fbdf57df0ade645e827a8907887 Mon Sep 17 00:00:00 2001
-From: "Andrew D. Paolucci" <adpaolucci@titaniumos.org>
-Date: Sun, 6 Dec 2026 03:18:06 -0500
-Subject: [PATCH] chromium: enforce strict site-per-process isolation
- (Vanadium-aligned)
-
-Hardens Chromium renderer isolation defaults on TitaniumOS by enforcing
-strict dedicated site-per-process isolation unconditionally (paired with
-Vanadium-aligned browser policies and gn/chromium-titanium.args).
-
-Applies to: src/third_party/chromium/src (optional when building with LOCAL_SOURCE)
----
- chrome/browser/chrome_content_browser_client.cc | 3 ++-
- 1 file changed, 2 insertions(+), 1 deletion(-)
-
+diff --git a/chrome/browser/ash/system_web_apps/apps/mall_system_web_app_info.cc b/chrome/browser/ash/system_web_apps/apps/mall_system_web_app_info.cc
+index 1333b28..74b8b85 100644
+--- a/chrome/browser/ash/system_web_apps/apps/mall_system_web_app_info.cc
++++ b/chrome/browser/ash/system_web_apps/apps/mall_system_web_app_info.cc
+@@ -53,14 +53,8 @@ MallSystemAppDelegate::GetWebAppInfo() const {
+ }
+ 
+ bool MallSystemAppDelegate::IsAppEnabled() const {
+-  if (apps::DetermineUserType(profile()) != apps::kUserTypeUnmanaged) {
+-    return false;
+-  }
+-  // Do not enable Mall on Flex devices, which do  not support apps on ARC.
+-  if (ash::switches::IsRevenBranding()) {
+-    return false;
+-  }
+-  return true;
++  // TitaniumOS: disable Mall ("Apps & games") System Web App unconditionally.
++  return false;
+ }
+ 
+ std::vector<std::string> MallSystemAppDelegate::GetAppIdsToUninstallAndReplace()
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
 index d908a4f..3613f14 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
@@ -33,6 +39,62 @@ index d908a4f..3613f14 100644
  }
  
  bool ChromeContentBrowserClient::
--- 
-2.43.0
-
+diff --git a/chrome/browser/policy/chrome_browser_policy_connector.cc b/chrome/browser/policy/chrome_browser_policy_connector.cc
+index bee3db3..fa40737 100644
+--- a/chrome/browser/policy/chrome_browser_policy_connector.cc
++++ b/chrome/browser/policy/chrome_browser_policy_connector.cc
+@@ -411,7 +411,8 @@ ChromeBrowserPolicyConnector::CreatePlatformProvider() {
+       std::make_unique<MacPreferences>(), bundle_id);
+   return std::make_unique<AsyncPolicyProvider>(GetSchemaRegistry(),
+                                                std::move(loader));
+-#elif BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
++#elif BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
++  // TitaniumOS: load /etc/chromium/policies/managed/*.json natively on Ash-Chrome.
+   base::FilePath config_dir_path;
+   if (base::PathService::Get(chrome::DIR_POLICY_FILES, &config_dir_path)) {
+     std::vector<ConfigDirPolicyLoader::ConfigDirectory> config_dirs = {
+diff --git a/chrome/browser/ui/ash/projector/projector_utils.cc b/chrome/browser/ui/ash/projector/projector_utils.cc
+index 6d8147a..eada8de 100644
+--- a/chrome/browser/ui/ash/projector/projector_utils.cc
++++ b/chrome/browser/ui/ash/projector/projector_utils.cc
+@@ -56,15 +56,8 @@ bool IsProjectorAppEnabled(const Profile* profile) {
+     return false;
+   }
+ 
+-  // Projector for regular consumer users. IsProjectorAllowedForProfile() made
+-  // sure the User exists. Its policy status is known once its Profile has been
+-  // added, which happened before the session started. If it isn't, treat the
+-  // user as unmanaged, matching ProfileUserManagerController's default.
+-  const user_manager::User& user =
+-      CHECK_DEREF(ash::ProfileHelper::Get()->GetUserByProfile(profile));
+-  if (!user.is_managed().value_or(false)) {
+-    return true;
+-  }
++  // TitaniumOS: evaluate policy prefs (ProjectorEnabled: false) even for
++  // local/unmanaged profiles.
+ 
+   // Projector dogfood for supervised users is controlled by an enterprise
+   // policy. When the feature is out of dogfood phase the policy will be
+diff --git a/printing/printer_status.h b/printing/printer_status.h
+--- a/printing/printer_status.h
++++ b/printing/printer_status.h
+@@ -5,7 +5,18 @@
+ #ifndef PRINTING_PRINTER_STATUS_H_
+ #define PRINTING_PRINTER_STATUS_H_
+ 
+-#include <cups/cups.h>
++#include "printing/buildflags/buildflags.h"
++
++#if BUILDFLAG(USE_CUPS)
++#include <cups/cups.h>
++#else
++enum ipp_pstate_e {
++  IPP_PSTATE_IDLE = 3,
++  IPP_PSTATE_PROCESSING = 4,
++  IPP_PSTATE_STOPPED = 5
++};
++typedef enum ipp_pstate_e ipp_pstate_t;
++#endif
+ 
+ #include <string>
+ #include <string_view>

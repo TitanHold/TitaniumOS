@@ -94,13 +94,24 @@ class PoliciesAndBrandingTests(unittest.TestCase):
 
     def test_chrome_dev_conf_disable_features(self) -> None:
         chrome_dev = (POLICY_FILES / "chrome_dev.conf").read_text(encoding="utf-8")
+        lines = [line.strip() for line in chrome_dev.splitlines() if line.strip() and not line.strip().startswith("#")]
+        for flag in ("--disable-default-apps", "--disable-sync", "--disable-gaia-services"):
+            self.assertIn(flag, lines, f"Missing {flag!r} in chrome_dev.conf")
         disable_line = next(
-            (line for line in chrome_dev.splitlines() if line.startswith("--disable-features=")),
+            (line for line in lines if line.startswith("--disable-features=")),
             None,
         )
         self.assertIsNotNone(disable_line, "Missing --disable-features= line in chrome_dev.conf")
         features = disable_line.split("=", 1)[1].split(",")
-        for feature in ("Mall", "Projector", "LensOverlay"):
+        for feature in (
+            "Mall",
+            "Projector",
+            "LensOverlay",
+            "ProjectorV2",
+            "ProjectorRedirectToPwa",
+            "HelpAppAppsGamesBannerV2",
+            "HelpAppAppMall",
+        ):
             self.assertIn(feature, features, f"Missing {feature!r} in chrome_dev.conf --disable-features=")
 
     def test_hyperv_mouse_conf_invariants(self) -> None:
@@ -177,8 +188,12 @@ class PoliciesAndBrandingTests(unittest.TestCase):
         self.assertNotIn('href="chrome://', html)
         self.assertNotIn("http://", html)
         self.assertNotIn("https://", html)
-        for url in ("chrome://os-settings", "chrome://settings", "chrome://version"):
-            self.assertIn(url, html)
+        self.assertIsNone(re.search(r"<code\b[^>]*>[^<]*chrome://", html, re.IGNORECASE))
+        self.assertNotIn("<code>", html)
+        self.assertIn('class="copy-btn"', html)
+        self.assertIn(">Copy address</button>", html)
+        for addr in ("chrome://os-settings", "about:settings", "about:version"):
+            self.assertIn(f'data-copy="{addr}"', html)
 
 
 if __name__ == "__main__":
