@@ -2,7 +2,9 @@
  * Userspace ASan/UBSan + libFuzzer harness mirroring Offutt URL pinning,
  * fail-closed ShouldRequireOffuttPqc(), PEM/raw ML-DSA-87 public key loader,
  * FIPS 204 ML-DSA-87 size/signature checks, OmahaParserXml attribute parsing,
- * and multi-package hybrid PQC payload validation from:
+ * offline-signed freshness (epoch/expiry), v2 payload signatures bound to
+ * app/board/channel/version/delta source, strict version increase, and
+ * hybrid PQC payload validation from:
  *   patches/chromiumos/0002-update-engine-offutt-pinning.patch
  */
 #include <cassert>
@@ -28,11 +30,14 @@
 
 namespace {
 
-constexpr char kOffuttPayloadSigDomain[] = "offutt-payload-v1:";
-constexpr char kOffuttPayloadPqcSigDomain[] = "offutt-payload-pqc-v1:";
+constexpr char kOffuttPayloadSigDomain[] = "offutt-payload-v2:";
+constexpr char kOffuttPayloadPqcSigDomain[] = "offutt-payload-pqc-v2:";
+constexpr char kOffuttFreshnessSigDomain[] = "offutt-freshness-v1:";
 #if HAVE_OPENSSL_HEADERS && defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x30500000L)
-constexpr char kOffuttPayloadMldsaContext[] = "offutt-payload-pqc-v1";
+constexpr char kOffuttPayloadMldsaContext[] = "offutt-payload-pqc-v2";
+constexpr char kOffuttFreshnessMldsaContext[] = "offutt-freshness-v1";
 #endif
+constexpr size_t kOffuttMaxFieldBytes = 255;
 constexpr size_t kMlDsa87PublicKeyBytes = 2592;
 constexpr size_t kMlDsa87SignatureBytes = 4627;
 
@@ -256,7 +261,8 @@ using EvpSignaturePtr = std::unique_ptr<EVP_SIGNATURE, decltype(&EVP_SIGNATURE_f
 
 bool VerifyMlDsa87WithPem(const std::string &ml_pem,
                           const std::string &sig_bytes,
-                          const std::string &msg) {
+                          const std::string &msg,
+                          const char *context) {
     if (sig_bytes.size() != kMlDsa87SignatureBytes) {
         return false;
     }
@@ -285,8 +291,7 @@ bool VerifyMlDsa87WithPem(const std::string &ml_pem,
     OSSL_PARAM params[] = {
         OSSL_PARAM_construct_octet_string(
             OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
-            const_cast<char *>(kOffuttPayloadMldsaContext),
-            std::strlen(kOffuttPayloadMldsaContext)),
+            const_cast<char *>(context), std::strlen(context)),
         OSSL_PARAM_construct_end()};
     if (!ml_ctx || !ml_alg ||
         EVP_PKEY_verify_message_init(ml_ctx.get(), ml_alg.get(), params) != 1) {
@@ -319,7 +324,102 @@ struct MockOmahaAttrs {
     std::string ml_pem;
     bool conf_present = false;
     std::string conf_text;
+    // Device identity (OmahaRequestParams) and response fields added for v2.
+    std::string app_id = "{717A4105-A3D6-46E2-9E41-717A41050001}";
+    std::string board = "amd64-titanium";
+    std::string channel = "stable-channel";
+    std::string current_version = "2026.12.04.0";
+    std::string manifest_version;
+    std::string is_delta_payload;
+    std::string offutt_epoch;
+    std::string offutt_expires;
+    std::string freshness_ed25519;
+    std::string freshness_mldsa87;
+    int64_t now_unix = 1765000000;
+    uint64_t max_epoch = 0;
 };
+
+std::string AsciiLower(std::string s) {
+    for (auto &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string AsciiUpper(std::string s) {
+    for (auto &c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// Mirrors AppendOffuttField(): len_le_u16 || bytes, at most 255 bytes.
+bool AppendField(std::string *msg, const std::string &field) {
+    if (field.size() > kOffuttMaxFieldBytes) return false;
+    msg->push_back(static_cast<char>(field.size() & 0xff));
+    msg->push_back(static_cast<char>((field.size() >> 8) & 0xff));
+    msg->append(field);
+    return true;
+}
+
+void AppendLe64(std::string *msg, uint64_t v) {
+    for (int i = 0; i < 8; i++) msg->push_back(static_cast<char>((v >> (8 * i)) & 0xff));
+}
+
+// Mirrors NormalizeOffuttChannel() / offutt-core normalize_channel_name().
+std::string NormalizeChannel(const std::string &channel) {
+    std::string c = AsciiLower(TrimAscii(channel));
+    const std::string suffix = "-channel";
+    if (c.size() >= suffix.size() && c.compare(c.size() - suffix.size(), suffix.size(), suffix) == 0)
+        c.resize(c.size() - suffix.size());
+    return c;
+}
+
+// Mirrors ParseOffuttVersion(): exactly four dot-separated decimal parts.
+bool ParseVersion(const std::string &text, std::vector<uint64_t> *out) {
+    out->clear();
+    size_t start = 0;
+    while (true) {
+        size_t dot = text.find('.', start);
+        std::string part = text.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+        uint64_t v = 0;
+        if (part.empty() || part.size() > 9 || !ParseStrictUint64(part, &v)) return false;
+        out->push_back(v);
+        if (dot == std::string::npos) break;
+        start = dot + 1;
+    }
+    return out->size() == 4;
+}
+
+bool ParseStrictInt64(const std::string &s, int64_t *out) {
+    if (!s.empty() && s[0] == '-') {
+        uint64_t mag = 0;
+        if (!ParseStrictUint64(s.substr(1), &mag) ||
+            mag > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+            return false;
+        *out = -static_cast<int64_t>(mag);
+        return true;
+    }
+    uint64_t v = 0;
+    if (!ParseStrictUint64(s, &v) || v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        return false;
+    *out = static_cast<int64_t>(v);
+    return true;
+}
+
+bool BuildFreshnessMessage(const MockOmahaAttrs &a, uint64_t epoch, int64_t expires, std::string *msg) {
+    *msg = kOffuttFreshnessSigDomain;
+    if (!AppendField(msg, AsciiUpper(a.app_id)) || !AppendField(msg, AsciiLower(a.board)))
+        return false;
+    AppendLe64(msg, epoch);
+    AppendLe64(msg, static_cast<uint64_t>(expires));
+    return true;
+}
+
+bool BuildBindingFields(const MockOmahaAttrs &a, bool is_delta, std::string *fields) {
+    fields->clear();
+    return AppendField(fields, AsciiUpper(a.app_id)) &&
+           AppendField(fields, AsciiLower(a.board)) &&
+           AppendField(fields, NormalizeChannel(a.channel)) &&
+           AppendField(fields, TrimAscii(a.manifest_version)) &&
+           AppendField(fields, is_delta ? TrimAscii(a.current_version) : std::string());
+}
 
 bool IsXmlSpace(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
@@ -412,7 +512,19 @@ void ParseOmahaXmlFragment(const std::string &xml, MockOmahaAttrs *out) {
             attrs[key] = std::move(val);
         }
 
-        if (tag == "url") {
+        if (tag == "updatecheck") {
+            if (auto it = attrs.find("OffuttEpoch"); it != attrs.end())
+                out->offutt_epoch = it->second;
+            if (auto it = attrs.find("OffuttExpires"); it != attrs.end())
+                out->offutt_expires = it->second;
+            if (auto it = attrs.find("OffuttFreshnessEd25519"); it != attrs.end())
+                out->freshness_ed25519 = it->second;
+            if (auto it = attrs.find("OffuttFreshnessMlDsa87"); it != attrs.end())
+                out->freshness_mldsa87 = it->second;
+        } else if (tag == "manifest") {
+            if (auto it = attrs.find("version"); it != attrs.end())
+                out->manifest_version = it->second;
+        } else if (tag == "url") {
             if (auto c_it = attrs.find("codebase"); c_it != attrs.end()) {
                 out->url_codebases.push_back(c_it->second);
             }
@@ -437,6 +549,8 @@ void ParseOmahaXmlFragment(const std::string &xml, MockOmahaAttrs *out) {
                     out->sig_ed25519 = it->second;
                 if (auto it = attrs.find("OffuttSignatureMlDsa87"); it != attrs.end())
                     out->sig_mldsa87 = it->second;
+                if (auto it = attrs.find("IsDeltaPayload"); it != attrs.end())
+                    out->is_delta_payload = it->second;
             }
         }
 
@@ -459,6 +573,68 @@ void ParseOmahaXmlFragment(const std::string &xml, MockOmahaAttrs *out) {
     }
 }
 
+bool VerifyHybrid(const std::string &ed_pem, const std::string &ml_pem,
+                  const std::string &ed_sig, const std::string &ml_sig,
+                  const std::string &msg_ed, const std::string &msg_pqc,
+                  bool freshness) {
+    std::string ml_raw;
+    bool has_valid_custom_ml_key = ExtractValidatedMlDsa87RawKey(ml_pem, &ml_raw);
+    (void)has_valid_custom_ml_key;
+    (void)freshness;
+#if HAVE_OPENSSL_HEADERS
+    if (!VerifyEd25519WithSpkiPem(ed_pem, ed_sig, msg_ed))
+        return false;
+#if defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x30500000L)
+    return VerifyMlDsa87WithPem(ml_pem, ml_sig, msg_pqc,
+                                freshness ? kOffuttFreshnessMldsaContext
+                                          : kOffuttPayloadMldsaContext);
+#else
+    (void)ml_sig;
+    (void)msg_pqc;
+    return has_valid_custom_ml_key;
+#endif
+#else
+    (void)ed_pem;
+    (void)ed_sig;
+    (void)ml_sig;
+    (void)msg_ed;
+    (void)msg_pqc;
+    return has_valid_custom_ml_key;
+#endif
+}
+
+bool DecodeSigs(const std::string &ed_b64, const std::string &ml_b64,
+                std::string *ed_sig, std::string *ml_sig) {
+    return Base64DecodeStrict(ed_b64, ed_sig) && ed_sig->size() == 64 &&
+           Base64DecodeStrict(ml_b64, ml_sig) && ml_sig->size() == kMlDsa87SignatureBytes;
+}
+
+// Mirrors VerifyOffuttFreshness(): runs on every response, including
+// "noupdate". On success *new_max_epoch is the epoch to persist.
+bool VerifyFreshnessSimulated(const MockOmahaAttrs &a, uint64_t *new_max_epoch) {
+    *new_max_epoch = a.max_epoch;
+    if (!ShouldRequireOffuttPqcSimulated(a.conf_present, a.conf_text))
+        return true;
+    uint64_t epoch = 0;
+    int64_t expires = 0;
+    if (!ParseStrictUint64(a.offutt_epoch, &epoch) || !ParseStrictInt64(a.offutt_expires, &expires))
+        return false;
+    std::string ed_sig, ml_sig, msg;
+    if (!DecodeSigs(a.freshness_ed25519, a.freshness_mldsa87, &ed_sig, &ml_sig))
+        return false;
+    if (!BuildFreshnessMessage(a, epoch, expires, &msg))
+        return false;
+    if (!VerifyHybrid(a.ed_pem, a.ml_pem, ed_sig, ml_sig, msg, msg, true))
+        return false;
+    if (expires <= a.now_unix)
+        return false;
+    if (epoch < a.max_epoch)
+        return false;
+    *new_max_epoch = epoch;
+    return true;
+}
+
+// Mirrors VerifyOffuttPayloadDownloadUrls() + VerifyOffuttHybridPqcResponse().
 bool VerifyOffuttAttrsSimulated(const MockOmahaAttrs &a) {
     if (!IsAllowedOffuttUpdateUrl(a.update_url))
         return false;
@@ -475,70 +651,57 @@ bool VerifyOffuttAttrsSimulated(const MockOmahaAttrs &a) {
     if (!ShouldRequireOffuttPqcSimulated(a.conf_present, a.conf_text)) {
         return true;
     }
+    if (a.packages.size() != 1)
+        return false;
     if (a.offutt_sha512.empty() || a.sig_ed25519.empty() || a.sig_mldsa87.empty())
         return false;
 
-    std::string sha512_bytes, ed_sig, ml_sig, ml_raw;
+    std::string sha512_bytes, ed_sig, ml_sig;
     if (!Base64DecodeStrict(a.offutt_sha512, &sha512_bytes) || sha512_bytes.size() != 64 ||
-        !Base64DecodeStrict(a.sig_ed25519, &ed_sig) || ed_sig.size() != 64 ||
-        !Base64DecodeStrict(a.sig_mldsa87, &ml_sig) || ml_sig.size() != kMlDsa87SignatureBytes)
+        !DecodeSigs(a.sig_ed25519, a.sig_mldsa87, &ed_sig, &ml_sig))
         return false;
 
-    bool has_valid_custom_ml_key = ExtractValidatedMlDsa87RawKey(a.ml_pem, &ml_raw);
-    (void)has_valid_custom_ml_key;
+    // Strict version increase (update_engine has no downgrade protection).
+    std::vector<uint64_t> cur, tgt;
+    if (!ParseVersion(TrimAscii(a.current_version), &cur) ||
+        !ParseVersion(TrimAscii(a.manifest_version), &tgt) || tgt <= cur)
+        return false;
 
-    for (const auto &pkg : a.packages) {
-        if (pkg.hash.empty() || pkg.size.empty())
-            return false;
-        uint64_t payload_size = 0;
-        if (!ParseStrictUint64(pkg.size, &payload_size))
-            return false;
+    const bool is_delta = a.is_delta_payload == "true";
+    const auto &pkg = a.packages[0];
+    if (pkg.hash.empty() || pkg.size.empty())
+        return false;
+    uint64_t payload_size = 0;
+    if (!ParseStrictUint64(pkg.size, &payload_size))
+        return false;
 
-        // update_engine decodes <package hash_sha256> with base::HexStringToBytes.
-        std::string sha256_bytes;
-        if (!HexDecodeStrict(pkg.hash, &sha256_bytes) || sha256_bytes.size() != 32)
+    // update_engine decodes <package hash_sha256> with base::HexStringToBytes.
+    std::string sha256_bytes;
+    if (!HexDecodeStrict(pkg.hash, &sha256_bytes) || sha256_bytes.size() != 32)
+        return false;
+    if (!a.action_sha256.empty()) {
+        std::string action_sha256_bytes;
+        if (!Base64DecodeStrict(a.action_sha256, &action_sha256_bytes) ||
+            action_sha256_bytes != sha256_bytes)
             return false;
-        if (!a.action_sha256.empty()) {
-            std::string action_sha256_bytes;
-            if (!Base64DecodeStrict(a.action_sha256, &action_sha256_bytes) ||
-                action_sha256_bytes != sha256_bytes)
-                return false;
-        }
-
-        uint8_t le_size[8];
-        for (int i = 0; i < 8; i++)
-            le_size[i] = static_cast<uint8_t>((payload_size >> (8 * i)) & 0xffU);
-
-        std::string msg_ed;
-        msg_ed.append(kOffuttPayloadSigDomain);
-        msg_ed.append(sha256_bytes);
-        msg_ed.append(reinterpret_cast<const char *>(le_size), sizeof(le_size));
-
-        std::string msg_pqc;
-        msg_pqc.append(kOffuttPayloadPqcSigDomain);
-        msg_pqc.append(sha256_bytes);
-        msg_pqc.append(sha512_bytes);
-        msg_pqc.append(reinterpret_cast<const char *>(le_size), sizeof(le_size));
-
-#if HAVE_OPENSSL_HEADERS
-        if (!VerifyEd25519WithSpkiPem(a.ed_pem, ed_sig, msg_ed))
-            return false;
-#if defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x30500000L)
-        if (!VerifyMlDsa87WithPem(a.ml_pem, ml_sig, msg_pqc))
-            return false;
-#else
-        (void)msg_pqc;
-        if (!has_valid_custom_ml_key)
-            return false;
-#endif
-#else
-        (void)msg_ed;
-        (void)msg_pqc;
-        if (!has_valid_custom_ml_key)
-            return false;
-#endif
     }
-    return true;
+
+    std::string fields;
+    if (!BuildBindingFields(a, is_delta, &fields))
+        return false;
+
+    std::string msg_ed(kOffuttPayloadSigDomain);
+    msg_ed.append(sha256_bytes);
+    AppendLe64(&msg_ed, payload_size);
+    msg_ed.append(fields);
+
+    std::string msg_pqc(kOffuttPayloadPqcSigDomain);
+    msg_pqc.append(sha256_bytes);
+    msg_pqc.append(sha512_bytes);
+    AppendLe64(&msg_pqc, payload_size);
+    msg_pqc.append(fields);
+
+    return VerifyHybrid(a.ed_pem, a.ml_pem, ed_sig, ml_sig, msg_ed, msg_pqc, false);
 }
 
 }  // namespace
@@ -671,23 +834,219 @@ extern "C" int titaniumos_fuzz_self_test(void) {
                          reinterpret_cast<const uint8_t *>(msg_pqc.data()), msg_pqc.size()) == 1);
     assert(ml_sig_len == kMlDsa87SignatureBytes);
     ml_sig_b64 = Base64Encode(ml_sig_raw);
-    assert(VerifyMlDsa87WithPem(ml_pem_in_use, ml_sig_raw, msg_pqc));
+    assert(VerifyMlDsa87WithPem(ml_pem_in_use, ml_sig_raw, msg_pqc, kOffuttPayloadMldsaContext));
+    assert(!VerifyMlDsa87WithPem(ml_pem_in_use, ml_sig_raw, msg_pqc, kOffuttFreshnessMldsaContext));
     ml_sig_raw[0] ^= 0x01;
-    assert(!VerifyMlDsa87WithPem(ml_pem_in_use, ml_sig_raw, msg_pqc));
+    assert(!VerifyMlDsa87WithPem(ml_pem_in_use, ml_sig_raw, msg_pqc, kOffuttPayloadMldsaContext));
 #endif
 
-    // Multi-package fail-closed verification checks
+    (void)ml_sig_b64;
+
+    // Cross-implementation vectors: SHA-256 of the signing messages must match
+    // offutt-core crypto::cross_impl_vectors exactly.
+    {
+        MockOmahaAttrs v;
+        v.app_id = "{717a4105-a3d6-46e2-9e41-717a41050001}";
+        v.board = "AMD64-Titanium";
+        v.channel = "Stable-Channel";
+        v.manifest_version = "2026.12.05.0";
+        v.current_version = "2026.12.04.0";
+        std::string fields;
+        assert(BuildBindingFields(v, true, &fields));
+        std::string m_ed = std::string(kOffuttPayloadSigDomain) + sha256_32;
+        AppendLe64(&m_ed, 1);
+        m_ed += fields;
+        std::string m_pqc = std::string(kOffuttPayloadPqcSigDomain) + sha256_32 + sha512_64;
+        AppendLe64(&m_pqc, 1);
+        m_pqc += fields;
+        v.board = "amd64-titanium";
+        std::string m_fresh;
+        assert(BuildFreshnessMessage(v, 42, 1765497600, &m_fresh));
+        auto sha256_hex = [](const std::string &m) {
+            unsigned char md[32];
+            unsigned int md_len = 0;
+            assert(EVP_Digest(m.data(), m.size(), md, &md_len, EVP_sha256(), nullptr) == 1);
+            return HexEncodeLower(std::string(reinterpret_cast<char *>(md), md_len));
+        };
+        assert(sha256_hex(m_ed) == "4fcb5e379c694fdf305e38e585151f4733e3d4a2497d710e1c989694ecbe325e");
+        assert(sha256_hex(m_pqc) == "6bb2639659db6e5428fd5406fd31fb1d4f6da9a5d831d34582518004bbf46ebf");
+        assert(sha256_hex(m_fresh) == "ced89931cfadcb0abf97a7a5faa3c7514455f87c5943cd7cae2fae29c2521aaa");
+    }
+
+    auto sign_ed = [&](const std::string &m) {
+        std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> c(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+        size_t l = 64;
+        std::string out(64, '\0');
+        assert(EVP_DigestSignInit(c.get(), nullptr, nullptr, nullptr, kp.get()) == 1);
+        assert(EVP_DigestSign(c.get(), reinterpret_cast<uint8_t *>(&out[0]), &l,
+                              reinterpret_cast<const uint8_t *>(m.data()), m.size()) == 1);
+        return Base64Encode(out);
+    };
+    auto sign_ml = [&](const std::string &m, bool freshness) {
+#if defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x30500000L)
+        const char *ctx_str = freshness ? kOffuttFreshnessMldsaContext : kOffuttPayloadMldsaContext;
+        EvpPkeyCtxPtr c(EVP_PKEY_CTX_new_from_pkey(nullptr, ml_kp.get(), nullptr), &EVP_PKEY_CTX_free);
+        EvpSignaturePtr alg(EVP_SIGNATURE_fetch(nullptr, "ML-DSA-87", nullptr), &EVP_SIGNATURE_free);
+        OSSL_PARAM prm[] = {
+            OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
+                                              const_cast<char *>(ctx_str), std::strlen(ctx_str)),
+            OSSL_PARAM_construct_end()};
+        assert(c && alg && EVP_PKEY_sign_message_init(c.get(), alg.get(), prm) == 1);
+        size_t l = kMlDsa87SignatureBytes;
+        std::string out(kMlDsa87SignatureBytes, '\0');
+        assert(EVP_PKEY_sign(c.get(), reinterpret_cast<uint8_t *>(&out[0]), &l,
+                             reinterpret_cast<const uint8_t *>(m.data()), m.size()) == 1);
+        return Base64Encode(out);
+#else
+        (void)m;
+        (void)freshness;
+        return Base64Encode(std::string(kMlDsa87SignatureBytes, '\x22'));
+#endif
+    };
+    // Signs the v2 payload signatures for a's identity, version and delta flag.
+    auto sign_payload = [&](MockOmahaAttrs *a) {
+        std::string fields;
+        assert(BuildBindingFields(*a, a->is_delta_payload == "true", &fields));
+        std::string m_ed = std::string(kOffuttPayloadSigDomain) + sha256_32;
+        AppendLe64(&m_ed, 1);
+        m_ed += fields;
+        std::string m_pqc = std::string(kOffuttPayloadPqcSigDomain) + sha256_32 + sha512_64;
+        AppendLe64(&m_pqc, 1);
+        m_pqc += fields;
+        a->sig_ed25519 = sign_ed(m_ed);
+        a->sig_mldsa87 = sign_ml(m_pqc, false);
+    };
+    auto sign_freshness = [&](MockOmahaAttrs *a, uint64_t epoch, int64_t expires) {
+        std::string m;
+        assert(BuildFreshnessMessage(*a, epoch, expires, &m));
+        a->offutt_epoch = std::to_string(epoch);
+        a->offutt_expires = std::to_string(expires);
+        a->freshness_ed25519 = sign_ed(m);
+        a->freshness_mldsa87 = sign_ml(m, true);
+    };
+
     MockOmahaAttrs base_attrs;
     base_attrs.update_url = "https://offutt.ca/service/update2";
     base_attrs.packages = {{"payload.bin", HexEncodeLower(sha256_32), "1",
                             {"https://offutt.ca/payloads/payload.bin"}}};
     base_attrs.action_sha256 = Base64Encode(sha256_32);
     base_attrs.offutt_sha512 = Base64Encode(sha512_64);
-    base_attrs.sig_ed25519 = Base64Encode(sig);
-    base_attrs.sig_mldsa87 = ml_sig_b64;
+    base_attrs.manifest_version = "2026.12.05.0";
+    base_attrs.current_version = "2026.12.04.0";
+    base_attrs.is_delta_payload = "false";
     base_attrs.ed_pem = pub_pem;
     base_attrs.ml_pem = ml_pem_in_use;
+    sign_payload(&base_attrs);
+    sign_freshness(&base_attrs, 7, base_attrs.now_unix + 3600);
     assert(VerifyOffuttAttrsSimulated(base_attrs));
+
+    // v2 binding: the server cannot re-label a payload. Any change to the
+    // device's channel, board, app ID, the target version or the delta flag
+    // breaks the signature.
+    {
+        MockOmahaAttrs t = base_attrs;
+        t.channel = "beta-channel";
+        assert(!VerifyOffuttAttrsSimulated(t));
+        t = base_attrs;
+        t.board = "amd64-generic";
+        assert(!VerifyOffuttAttrsSimulated(t));
+        t = base_attrs;
+        t.app_id = "{87EFFACE-864D-49A5-9BB3-4B050A7C227A}";
+        assert(!VerifyOffuttAttrsSimulated(t));
+        t = base_attrs;
+        t.manifest_version = "2026.12.06.0";
+        assert(!VerifyOffuttAttrsSimulated(t));
+        t = base_attrs;
+        t.is_delta_payload = "true";
+        assert(!VerifyOffuttAttrsSimulated(t));
+        // Canonicalisation: case and the "-channel" suffix don't matter.
+        t = base_attrs;
+        t.app_id = AsciiLower(t.app_id);
+        t.board = "AMD64-TITANIUM";
+        t.channel = " Stable ";
+        assert(VerifyOffuttAttrsSimulated(t));
+    }
+
+    // Delta payloads are bound to the running version as their source.
+    {
+        MockOmahaAttrs d = base_attrs;
+        d.is_delta_payload = "true";
+        sign_payload(&d);
+        assert(VerifyOffuttAttrsSimulated(d));
+        d.current_version = "2026.12.03.0";
+        assert(!VerifyOffuttAttrsSimulated(d));
+    }
+
+    // Anti-rollback: target must be strictly newer and well formed.
+    {
+        MockOmahaAttrs t = base_attrs;
+        t.current_version = "2026.12.05.0";
+        assert(!VerifyOffuttAttrsSimulated(t));
+        t.current_version = "2026.12.06.0";
+        assert(!VerifyOffuttAttrsSimulated(t));
+        t.current_version = "16913.0.0";
+        assert(!VerifyOffuttAttrsSimulated(t));
+        t = base_attrs;
+        t.manifest_version = "2026.12.05.0.1";
+        sign_payload(&t);
+        assert(!VerifyOffuttAttrsSimulated(t));
+        std::vector<uint64_t> a_parts, b_parts;
+        assert(ParseVersion("2026.12.10.0", &a_parts) && ParseVersion("2026.12.9.9", &b_parts));
+        assert(b_parts < a_parts);
+        assert(!ParseVersion("2026.12.-1.0", &a_parts));
+        assert(!ParseVersion("2026..12.0", &a_parts));
+    }
+
+    // Freshness: verified on every response, including noupdate.
+    {
+        uint64_t new_max = 0;
+        assert(VerifyFreshnessSimulated(base_attrs, &new_max) && new_max == 7);
+        MockOmahaAttrs f = base_attrs;
+        f.max_epoch = 7;
+        assert(VerifyFreshnessSimulated(f, &new_max) && new_max == 7);
+        f.max_epoch = 8;
+        assert(!VerifyFreshnessSimulated(f, &new_max));  // rolled-back catalog
+        f = base_attrs;
+        f.now_unix = base_attrs.now_unix + 3600;
+        assert(!VerifyFreshnessSimulated(f, &new_max));  // expired / replayed
+        f = base_attrs;
+        f.offutt_epoch = "8";
+        assert(!VerifyFreshnessSimulated(f, &new_max));  // epoch not signed
+        f = base_attrs;
+        f.offutt_expires = std::to_string(base_attrs.now_unix + 999999);
+        assert(!VerifyFreshnessSimulated(f, &new_max));  // expiry not signed
+        f = base_attrs;
+        f.board = "amd64-generic";
+        assert(!VerifyFreshnessSimulated(f, &new_max));  // other board
+        f = base_attrs;
+        f.freshness_ed25519.clear();
+        assert(!VerifyFreshnessSimulated(f, &new_max));
+        f = base_attrs;
+        f.offutt_epoch = "-1";
+        assert(!VerifyFreshnessSimulated(f, &new_max));
+        f = base_attrs;
+        f.offutt_expires.clear();
+        assert(!VerifyFreshnessSimulated(f, &new_max));
+        f.conf_present = true;
+        f.conf_text = "REQUIRE_PQC_HYBRID_SIG=false\n";
+        assert(VerifyFreshnessSimulated(f, &new_max));
+    }
+
+    // XML round trip: freshness on a noupdate <updatecheck> is parsed.
+    {
+        MockOmahaAttrs x;
+        ParseOmahaXmlFragment(
+            "<response><app><updatecheck status=\"noupdate\" OffuttEpoch=\"" +
+                base_attrs.offutt_epoch + "\" OffuttExpires=\"" + base_attrs.offutt_expires +
+                "\" OffuttFreshnessEd25519=\"" + base_attrs.freshness_ed25519 +
+                "\" OffuttFreshnessMlDsa87=\"" + base_attrs.freshness_mldsa87 +
+                "\"/></app></response>",
+            &x);
+        x.ed_pem = pub_pem;
+        x.ml_pem = ml_pem_in_use;
+        uint64_t new_max = 0;
+        assert(VerifyFreshnessSimulated(x, &new_max) && new_max == 7);
+    }
 
     // Reject non-Offutt payload download URLs (including secondary mirror URLs)
     MockOmahaAttrs bad_dl_url = base_attrs;
@@ -725,7 +1084,7 @@ extern "C" int titaniumos_fuzz_self_test(void) {
 #if defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x30500000L)
     assert(EVP_PKEY_is_a(ml_kp.get(), "ML-DSA-87") == 1);
     assert(EVP_PKEY_is_a(kp.get(), "ML-DSA-87") == 0);
-    assert(!VerifyMlDsa87WithPem(pub_pem, ml_sig_raw, msg_pqc));
+    assert(!VerifyMlDsa87WithPem(pub_pem, ml_sig_raw, msg_pqc, kOffuttPayloadMldsaContext));
     MockOmahaAttrs wrong_ml_key = base_attrs;
     wrong_ml_key.ml_pem = pub_pem;
     assert(!VerifyOffuttAttrsSimulated(wrong_ml_key));
@@ -767,7 +1126,7 @@ extern "C" int titaniumos_fuzz_self_test(void) {
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     /* Split input on '\0' into fields to exercise all parsers cleanly */
-    std::vector<std::string> fields(12);
+    std::vector<std::string> fields(17);
     size_t idx = 0;
     for (size_t i = 0; i < size && idx < fields.size(); i++) {
         if (data[i] == 0) {
@@ -806,7 +1165,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         }
         attrs.conf_present = !fields[11].empty();
         attrs.conf_text = fields[11];
+        attrs.manifest_version = fields[12];
+        attrs.offutt_epoch = fields[13];
+        attrs.offutt_expires = fields[14];
+        attrs.freshness_ed25519 = fields[15];
+        attrs.freshness_mldsa87 = fields[16];
     }
+    uint64_t new_max_epoch = 0;
+    (void)VerifyFreshnessSimulated(attrs, &new_max_epoch);
     (void)VerifyOffuttAttrsSimulated(attrs);
     return 0;
 }

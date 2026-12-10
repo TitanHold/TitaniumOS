@@ -74,7 +74,7 @@ diff --git a/update_engine/cros/omaha_parser_data.cc b/update_engine/cros/omaha_
 index 6b97aef4..c9165603 100644
 --- a/update_engine/cros/omaha_parser_data.cc
 +++ b/update_engine/cros/omaha_parser_data.cc
-@@ -68,6 +68,10 @@ const char kAttrPollInterval[] = "PollInterval";
+@@ -68,6 +68,14 @@ const char kAttrPollInterval[] = "PollInterval";
  const char kAttrPowerwash[] = "Powerwash";
  const char kAttrPrompt[] = "Prompt";
  const char kAttrPublicKeyRsa[] = "PublicKeyRsa";
@@ -82,6 +82,10 @@ index 6b97aef4..c9165603 100644
 +const char kAttrOffuttSha512[] = "OffuttSha512";
 +const char kAttrOffuttSignatureEd25519[] = "OffuttSignatureEd25519";
 +const char kAttrOffuttSignatureMlDsa87[] = "OffuttSignatureMlDsa87";
++const char kAttrOffuttEpoch[] = "OffuttEpoch";
++const char kAttrOffuttExpires[] = "OffuttExpires";
++const char kAttrOffuttFreshnessEd25519[] = "OffuttFreshnessEd25519";
++const char kAttrOffuttFreshnessMlDsa87[] = "OffuttFreshnessMlDsa87";
  // Deprecated: "sha256"; Although we still need to pass it from the server for
  // backward compatibility.
  // |postinstall| values.
@@ -89,7 +93,7 @@ diff --git a/update_engine/cros/omaha_parser_data.h b/update_engine/cros/omaha_p
 index 63a354a8..4cba9f99 100644
 --- a/update_engine/cros/omaha_parser_data.h
 +++ b/update_engine/cros/omaha_parser_data.h
-@@ -65,6 +65,10 @@ extern const char kAttrPollInterval[];
+@@ -65,6 +65,14 @@ extern const char kAttrPollInterval[];
  extern const char kAttrPowerwash[];
  extern const char kAttrPrompt[];
  extern const char kAttrPublicKeyRsa[];
@@ -97,10 +101,25 @@ index 63a354a8..4cba9f99 100644
 +extern const char kAttrOffuttSha512[];
 +extern const char kAttrOffuttSignatureEd25519[];
 +extern const char kAttrOffuttSignatureMlDsa87[];
++extern const char kAttrOffuttEpoch[];
++extern const char kAttrOffuttExpires[];
++extern const char kAttrOffuttFreshnessEd25519[];
++extern const char kAttrOffuttFreshnessMlDsa87[];
  // |postinstall| values.
  extern const char kValPostInstall[];
  extern const char kValNoUpdate[];
-@@ -125,6 +129,10 @@ struct OmahaParserData {
+@@ -106,6 +114,10 @@ struct OmahaParserData {
+       std::string disable_market_segment;
+       std::string invalidate_last_update;
+       std::string no_update_reason;
++      std::string offutt_epoch;
++      std::string offutt_expires;
++      std::string offutt_freshness_ed25519;
++      std::string offutt_freshness_mldsa87;
+     } updatecheck;
+ 
+     struct PostInstallAction {
+@@ -125,6 +137,10 @@ struct OmahaParserData {
        std::string powerwash_required;
        std::string disable_hash_checks;
        std::string disable_repeated_updates;
@@ -115,7 +134,18 @@ diff --git a/update_engine/cros/omaha_parser_xml.cc b/update_engine/cros/omaha_p
 index 50746d4f..10ddbb1b 100644
 --- a/update_engine/cros/omaha_parser_xml.cc
 +++ b/update_engine/cros/omaha_parser_xml.cc
-@@ -141,6 +141,10 @@ void OmahaParserXml::ParserHandlerStart(void* user_data,
+@@ -101,6 +101,10 @@ void OmahaParserXml::ParserHandlerStart(void* user_data,
+         .disable_market_segment = attrs[kAttrDisableMarketSegment],
+         .invalidate_last_update = attrs[kAttrInvalidateLastUpdate],
+         .no_update_reason = attrs[kAttrNoUpdateReason],
++        .offutt_epoch = attrs[kAttrOffuttEpoch],
++        .offutt_expires = attrs[kAttrOffuttExpires],
++        .offutt_freshness_ed25519 = attrs[kAttrOffuttFreshnessEd25519],
++        .offutt_freshness_mldsa87 = attrs[kAttrOffuttFreshnessMlDsa87],
+     };
+   } else if (parser->current_path_ == "/response/app/updatecheck/urls/url") {
+     data->apps.back().urls.push_back({.codebase = attrs[kAttrCodeBase]});
+@@ -141,6 +145,10 @@ void OmahaParserXml::ParserHandlerStart(void* user_data,
            .powerwash_required = attrs[kAttrPowerwash],
            .disable_hash_checks = attrs[kAttrDisableHashChecks],
            .disable_repeated_updates = attrs[kAttrDisableRepeatedUpdates],
@@ -127,10 +157,10 @@ index 50746d4f..10ddbb1b 100644
        data->apps.back().postinstall_action = std::move(action);
      }
 diff --git a/update_engine/cros/omaha_request_action.cc b/update_engine/cros/omaha_request_action.cc
-index 07674e89..dce5ded3 100644
+index 07674e89..8050ea88 100644
 --- a/update_engine/cros/omaha_request_action.cc
 +++ b/update_engine/cros/omaha_request_action.cc
-@@ -6,13 +6,25 @@
+@@ -6,18 +6,32 @@
  
  #include <inttypes.h>
  
@@ -156,7 +186,14 @@ index 07674e89..dce5ded3 100644
  #include <base/functional/bind.h>
  #include <base/logging.h>
  #include <base/notreached.h>
-@@ -252,6 +264,19 @@ void OmahaRequestAction::PerformAction() {
+ #include <base/rand_util.h>
+ #include <base/strings/string_number_conversions.h>
++#include <base/strings/string_split.h>
++#include <base/strings/string_util.h>
+ #include <base/strings/stringprintf.h>
+ #include <base/time/time.h>
+ #include <brillo/key_value_store.h>
+@@ -252,6 +266,19 @@ void OmahaRequestAction::PerformAction() {
    // Set X-Goog-Update headers.
    auto* system_state = SystemState::Get();
    const auto* params = system_state->request_params();
@@ -176,7 +213,7 @@ index 07674e89..dce5ded3 100644
    auto* update_attempter = system_state->update_attempter();
    bool interactive = params->interactive() || !update_attempter->IsUpdating();
    http_fetcher_->SetHeader(kXGoogleUpdateInteractivity,
-@@ -490,6 +515,258 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
+@@ -490,6 +517,448 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
    }
  }
  
@@ -184,9 +221,17 @@ index 07674e89..dce5ded3 100644
 +
 +constexpr char kOffuttUpdateEngineConfPath[] =
 +    "/etc/titaniumos/update_engine.conf";
-+constexpr char kOffuttPayloadSigDomain[] = "offutt-payload-v1:";
-+constexpr char kOffuttPayloadPqcSigDomain[] = "offutt-payload-pqc-v1:";
-+constexpr char kOffuttPayloadMldsaContext[] = "offutt-payload-pqc-v1";
++// v2 payload signatures bind app ID, board, channel, version and delta source
++// (see Offutt docs/PROTOCOL.md).
++constexpr char kOffuttPayloadSigDomain[] = "offutt-payload-v2:";
++constexpr char kOffuttPayloadPqcSigDomain[] = "offutt-payload-pqc-v2:";
++constexpr char kOffuttPayloadMldsaContext[] = "offutt-payload-pqc-v2";
++constexpr char kOffuttFreshnessSigDomain[] = "offutt-freshness-v1:";
++constexpr char kOffuttFreshnessMldsaContext[] = "offutt-freshness-v1";
++// Highest Offutt catalog epoch seen. Lives in the update_engine prefs, so a
++// powerwash resets it; freshness expiry still bounds replay after that.
++constexpr char kPrefsOffuttMaxEpoch[] = "offutt-max-catalog-epoch";
++constexpr size_t kOffuttMaxFieldBytes = 255;
 +constexpr size_t kMlDsa87PublicKeyBytes = 2592;
 +constexpr size_t kMlDsa87SignatureBytes = 4627;
 +
@@ -283,12 +328,212 @@ index 07674e89..dce5ded3 100644
 +      &EVP_PKEY_free);
 +}
 +
-+bool VerifyOffuttHybridPqcResponse(const OmahaParserData::App& app) {
++// Appends `len_le_u16 || bytes`, matching offutt-core push_field().
++bool AppendOffuttField(std::string* msg, const std::string& field) {
++  if (field.size() > kOffuttMaxFieldBytes) {
++    return false;
++  }
++  const uint16_t len = static_cast<uint16_t>(field.size());
++  msg->push_back(static_cast<char>(len & 0xff));
++  msg->push_back(static_cast<char>((len >> 8) & 0xff));
++  msg->append(field);
++  return true;
++}
++
++void AppendOffuttLe64(std::string* msg, uint64_t value) {
++  for (int i = 0; i < 8; ++i) {
++    msg->push_back(static_cast<char>((value >> (8 * i)) & 0xff));
++  }
++}
++
++// Matches offutt-core normalize_channel_name(): trim, lower-case, and drop a
++// trailing "-channel".
++std::string NormalizeOffuttChannel(const std::string& channel) {
++  std::string c = base::ToLowerASCII(
++      base::TrimWhitespaceASCII(channel, base::TRIM_ALL));
++  constexpr char kSuffix[] = "-channel";
++  if (base::EndsWith(c, kSuffix, base::CompareCase::SENSITIVE)) {
++    c.resize(c.size() - std::strlen(kSuffix));
++  }
++  return c;
++}
++
++// Parses an Offutt release version (YYYY.MM.DD.RR) into four numbers.
++bool ParseOffuttVersion(const std::string& text, std::vector<uint64_t>* out) {
++  std::vector<std::string> parts = base::SplitString(
++      text, ".", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  if (parts.size() != 4) {
++    return false;
++  }
++  out->clear();
++  for (const auto& part : parts) {
++    uint64_t value = 0;
++    if (part.empty() || part.size() > 9 ||
++        !base::ContainsOnlyChars(part, "0123456789") ||
++        !base::StringToUint64(part, &value)) {
++      return false;
++    }
++    out->push_back(value);
++  }
++  return true;
++}
++
++bool LoadOffuttPinnedKeys(EvpPkeyPtr* ed_out, EvpPkeyPtr* ml_out) {
++  std::string ed_pem, ml_pem;
++  if (!base::ReadFileToString(
++          base::FilePath(constants::kOffuttCatalogEd25519KeyPath), &ed_pem) ||
++      !base::ReadFileToString(
++          base::FilePath(constants::kOffuttCatalogMlDsa87KeyPath), &ml_pem)) {
++    LOG(ERROR) << "Offutt verification failed: pinned public keys missing.";
++    return false;
++  }
++  EvpPkeyPtr ed_pkey = LoadSpkiPemKey(ed_pem);
++  EvpPkeyPtr ml_pkey = LoadMlDsa87PubKey(ml_pem);
++  if (!ed_pkey || !ml_pkey) {
++    LOG(ERROR) << "Offutt verification failed: unable to parse pinned public keys.";
++    return false;
++  }
++  if (!(EVP_PKEY_is_a(ed_pkey.get(), "ED25519") == 1 &&
++        EVP_PKEY_is_a(ml_pkey.get(), "ML-DSA-87") == 1)) {
++    LOG(ERROR) << "Offutt verification failed: unexpected pinned public key type.";
++    return false;
++  }
++  *ed_out = std::move(ed_pkey);
++  *ml_out = std::move(ml_pkey);
++  return true;
++}
++
++bool VerifyOffuttEd25519(EVP_PKEY* pkey,
++                         const std::string& sig,
++                         const std::string& msg) {
++  EvpMdCtxPtr ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
++  return ctx &&
++         EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, pkey) ==
++             1 &&
++         EVP_DigestVerify(ctx.get(),
++                          reinterpret_cast<const uint8_t*>(sig.data()),
++                          sig.size(),
++                          reinterpret_cast<const uint8_t*>(msg.data()),
++                          msg.size()) == 1;
++}
++
++bool VerifyOffuttMlDsa87(EVP_PKEY* pkey,
++                         const std::string& sig,
++                         const std::string& msg,
++                         const char* context) {
++  EvpPkeyCtxPtr ctx(EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr),
++                    &EVP_PKEY_CTX_free);
++  EvpSignaturePtr alg(EVP_SIGNATURE_fetch(nullptr, "ML-DSA-87", nullptr),
++                      &EVP_SIGNATURE_free);
++  OSSL_PARAM params[] = {
++      OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
++                                        const_cast<char*>(context),
++                                        std::strlen(context)),
++      OSSL_PARAM_construct_end()};
++  return ctx && alg &&
++         EVP_PKEY_verify_message_init(ctx.get(), alg.get(), params) == 1 &&
++         EVP_PKEY_verify(ctx.get(),
++                         reinterpret_cast<const uint8_t*>(sig.data()),
++                         sig.size(),
++                         reinterpret_cast<const uint8_t*>(msg.data()),
++                         msg.size()) == 1;
++}
++
++bool DecodeOffuttSignatures(const std::string& ed_b64,
++                            const std::string& ml_b64,
++                            std::string* ed_sig,
++                            std::string* ml_sig) {
++  return base::Base64Decode(ed_b64, ed_sig) && ed_sig->size() == 64 &&
++         base::Base64Decode(ml_b64, ml_sig) &&
++         ml_sig->size() == kMlDsa87SignatureBytes;
++}
++
++// Verifies the offline-signed freshness statement that Offutt attaches to
++// every <updatecheck>, including status="noupdate". This stops a compromised
++// or frozen server from replaying old answers (for example "noupdate" to hide
++// a security release) once the statement expires, and stops it from rolling
++// the catalog epoch back. A network attacker can still block update checks
++// entirely; that is indistinguishable from being offline.
++bool VerifyOffuttFreshness(const OmahaParserData::App& app,
++                           const OmahaRequestParams& params) {
 +  if (!ShouldRequireOffuttPqc()) {
 +    return true;
 +  }
-+  if (!app.postinstall_action.has_value() || app.packages.empty()) {
-+    LOG(ERROR) << "Offutt PQC verification failed: missing action or package.";
++  const auto& uc = app.updatecheck;
++  uint64_t epoch = 0;
++  int64_t expires_at = 0;
++  if (!base::StringToUint64(uc.offutt_epoch, &epoch) ||
++      !base::StringToInt64(uc.offutt_expires, &expires_at)) {
++    LOG(ERROR) << "Offutt freshness verification failed: missing or malformed "
++               << "OffuttEpoch/OffuttExpires.";
++    return false;
++  }
++  std::string ed_sig, ml_sig;
++  if (!DecodeOffuttSignatures(uc.offutt_freshness_ed25519,
++                              uc.offutt_freshness_mldsa87, &ed_sig,
++                              &ml_sig)) {
++    LOG(ERROR) << "Offutt freshness verification failed: missing or malformed "
++               << "freshness signatures.";
++    return false;
++  }
++
++  std::string msg(kOffuttFreshnessSigDomain);
++  if (!AppendOffuttField(&msg, base::ToUpperASCII(params.GetAppId())) ||
++      !AppendOffuttField(&msg, base::ToLowerASCII(params.os_board()))) {
++    LOG(ERROR) << "Offutt freshness verification failed: app ID or board too long.";
++    return false;
++  }
++  AppendOffuttLe64(&msg, epoch);
++  AppendOffuttLe64(&msg, static_cast<uint64_t>(expires_at));
++
++  EvpPkeyPtr ed_pkey(nullptr, &EVP_PKEY_free);
++  EvpPkeyPtr ml_pkey(nullptr, &EVP_PKEY_free);
++  if (!LoadOffuttPinnedKeys(&ed_pkey, &ml_pkey)) {
++    return false;
++  }
++  if (!VerifyOffuttEd25519(ed_pkey.get(), ed_sig, msg) ||
++      !VerifyOffuttMlDsa87(ml_pkey.get(), ml_sig, msg,
++                           kOffuttFreshnessMldsaContext)) {
++    LOG(ERROR) << "Offutt freshness signature verification failed.";
++    return false;
++  }
++
++  const int64_t now =
++      static_cast<int64_t>(SystemState::Get()->clock()->GetWallclockTime().ToTimeT());
++  if (expires_at <= now) {
++    LOG(ERROR) << "Offutt freshness statement expired at " << expires_at
++               << " (now " << now << "); refusing a stale or replayed response.";
++    return false;
++  }
++
++  auto* prefs = SystemState::Get()->prefs();
++  uint64_t max_epoch = 0;
++  std::string stored;
++  if (prefs->GetString(kPrefsOffuttMaxEpoch, &stored) &&
++      !base::StringToUint64(stored, &max_epoch)) {
++    max_epoch = 0;
++  }
++  if (epoch < max_epoch) {
++    LOG(ERROR) << "Offutt catalog epoch " << epoch
++               << " is older than the highest seen epoch " << max_epoch
++               << "; refusing a rolled-back catalog.";
++    return false;
++  }
++  if (epoch > max_epoch &&
++      !prefs->SetString(kPrefsOffuttMaxEpoch, base::NumberToString(epoch))) {
++    LOG(WARNING) << "Unable to persist Offutt catalog epoch " << epoch;
++  }
++  return true;
++}
++
++bool VerifyOffuttHybridPqcResponse(const OmahaParserData::App& app,
++                                   const OmahaRequestParams& params) {
++  if (!ShouldRequireOffuttPqc()) {
++    return true;
++  }
++  if (!app.postinstall_action.has_value() || app.packages.size() != 1) {
++    LOG(ERROR) << "Offutt PQC verification failed: expected one postinstall "
++               << "action and exactly one package.";
 +    return false;
 +  }
 +  const auto& action = *app.postinstall_action;
@@ -302,131 +547,113 @@ index 07674e89..dce5ded3 100644
 +  std::string sha512_bytes, ed_sig_bytes, ml_sig_bytes;
 +  if (!base::Base64Decode(action.offutt_sha512, &sha512_bytes) ||
 +      sha512_bytes.size() != 64 ||
-+      !base::Base64Decode(action.offutt_signature_ed25519, &ed_sig_bytes) ||
-+      ed_sig_bytes.size() != 64 ||
-+      !base::Base64Decode(action.offutt_signature_mldsa87, &ml_sig_bytes) ||
-+      ml_sig_bytes.size() != kMlDsa87SignatureBytes) {
++      !DecodeOffuttSignatures(action.offutt_signature_ed25519,
++                              action.offutt_signature_mldsa87, &ed_sig_bytes,
++                              &ml_sig_bytes)) {
 +    LOG(ERROR) << "Offutt PQC verification failed: malformed base64 digest or signature.";
 +    return false;
 +  }
 +
-+  std::string ed_pem, ml_pem;
-+  if (!base::ReadFileToString(base::FilePath(constants::kOffuttCatalogEd25519KeyPath),
-+                              &ed_pem) ||
-+      !base::ReadFileToString(base::FilePath(constants::kOffuttCatalogMlDsa87KeyPath),
-+                              &ml_pem)) {
-+    LOG(ERROR) << "Offutt PQC verification failed: pinned public keys missing.";
++  // Anti-rollback: the signed target version must be strictly newer than the
++  // running image. update_engine itself has no downgrade protection.
++  const std::string current_version(
++      base::TrimWhitespaceASCII(params.app_version(), base::TRIM_ALL));
++  const std::string target_version(
++      base::TrimWhitespaceASCII(app.manifest.version, base::TRIM_ALL));
++  std::vector<uint64_t> current_parts, target_parts;
++  if (!ParseOffuttVersion(current_version, &current_parts) ||
++      !ParseOffuttVersion(target_version, &target_parts)) {
++    LOG(ERROR) << "Offutt PQC verification failed: unparseable version (current '"
++               << current_version << "', target '" << target_version << "').";
++    return false;
++  }
++  if (target_parts <= current_parts) {
++    LOG(ERROR) << "Refusing Offutt update to " << target_version
++               << ": not newer than the running version " << current_version
++               << ".";
 +    return false;
 +  }
 +
-+  EvpPkeyPtr ed_pkey = LoadSpkiPemKey(ed_pem);
-+  EvpPkeyPtr ml_pkey = LoadMlDsa87PubKey(ml_pem);
-+  if (!ed_pkey || !ml_pkey) {
-+    LOG(ERROR) << "Offutt PQC verification failed: unable to parse pinned public keys.";
++  bool is_delta = false;
++  if (!action.is_delta_payloads.empty()) {
++    is_delta = ParseBool(action.is_delta_payloads[0]);
++  }
++
++  const auto& pkg = app.packages[0];
++  if (pkg.hash.empty() || pkg.size.empty()) {
++    LOG(ERROR) << "Offutt PQC verification failed: empty package hash or size.";
 +    return false;
 +  }
-+  if (!(EVP_PKEY_is_a(ed_pkey.get(), "ED25519") == 1 &&
-+        EVP_PKEY_is_a(ml_pkey.get(), "ML-DSA-87") == 1)) {
-+    LOG(ERROR) << "Offutt PQC verification failed: unexpected pinned public key type.";
++  uint64_t payload_size = 0;
++  if (!base::StringToUint64(pkg.size, &payload_size)) {
++    LOG(ERROR) << "Offutt PQC verification failed: invalid package size.";
++    return false;
++  }
++  // OmahaResponseHandlerAction decodes <package hash_sha256> with
++  // base::HexStringToBytes, so Offutt emits it as hex. <action sha256> and
++  // the Offutt* attributes are Base64.
++  std::vector<uint8_t> sha256_raw;
++  if (!base::HexStringToBytes(pkg.hash, &sha256_raw) ||
++      sha256_raw.size() != 32) {
++    LOG(ERROR) << "Offutt PQC verification failed: malformed package SHA-256.";
++    return false;
++  }
++  const std::string sha256_bytes(sha256_raw.begin(), sha256_raw.end());
++  if (!action.sha256.empty()) {
++    std::string action_sha256_bytes;
++    if (!base::Base64Decode(action.sha256, &action_sha256_bytes) ||
++        action_sha256_bytes != sha256_bytes) {
++      LOG(ERROR) << "Offutt PQC verification failed: action/package SHA-256 mismatch.";
++      return false;
++    }
++  }
++
++  // v2 binding, in offutt-core push_binding() order. The device supplies its
++  // own identity, so a server cannot re-label a payload for another app,
++  // board, channel, version or delta source.
++  std::string fields;
++  if (!AppendOffuttField(&fields, base::ToUpperASCII(params.GetAppId())) ||
++      !AppendOffuttField(&fields, base::ToLowerASCII(params.os_board())) ||
++      !AppendOffuttField(&fields,
++                         NormalizeOffuttChannel(params.download_channel())) ||
++      !AppendOffuttField(&fields, target_version) ||
++      !AppendOffuttField(&fields, is_delta ? current_version : std::string())) {
++    LOG(ERROR) << "Offutt PQC verification failed: binding field too long.";
 +    return false;
 +  }
 +
-+  for (size_t pkg_idx = 0; pkg_idx < app.packages.size(); ++pkg_idx) {
-+    const auto& pkg = app.packages[pkg_idx];
-+    if (pkg.hash.empty() || pkg.size.empty()) {
-+      LOG(ERROR) << "Offutt PQC verification failed: empty hash or size on package "
-+                 << pkg_idx << ".";
-+      return false;
-+    }
-+    uint64_t payload_size = 0;
-+    if (!base::StringToUint64(pkg.size, &payload_size)) {
-+      LOG(ERROR) << "Offutt PQC verification failed: invalid package size on package "
-+                 << pkg_idx << ".";
-+      return false;
-+    }
-+    // OmahaResponseHandlerAction decodes <package hash_sha256> with
-+    // base::HexStringToBytes, so Offutt emits it as hex. <action sha256> and
-+    // the Offutt* attributes are Base64.
-+    std::vector<uint8_t> sha256_raw;
-+    if (!base::HexStringToBytes(pkg.hash, &sha256_raw) ||
-+        sha256_raw.size() != 32) {
-+      LOG(ERROR) << "Offutt PQC verification failed: malformed package SHA-256 on package "
-+                 << pkg_idx << ".";
-+      return false;
-+    }
-+    const std::string sha256_bytes(sha256_raw.begin(), sha256_raw.end());
-+    if (!action.sha256.empty()) {
-+      std::string action_sha256_bytes;
-+      if (!base::Base64Decode(action.sha256, &action_sha256_bytes) ||
-+          action_sha256_bytes != sha256_bytes) {
-+        LOG(ERROR) << "Offutt PQC verification failed: action/package SHA-256 mismatch on package "
-+                   << pkg_idx << ".";
-+        return false;
-+      }
-+    }
-+
-+    uint8_t le_size[8];
-+    for (int i = 0; i < 8; ++i) {
-+      le_size[i] = static_cast<uint8_t>((payload_size >> (8 * i)) & 0xff);
-+    }
-+
-+    // 1. Verify Ed25519 over "offutt-payload-v1:" || sha256(32) || size_le(8).
-+    std::string msg_ed;
-+    msg_ed.reserve(std::strlen(kOffuttPayloadSigDomain) + 32 + 8);
-+    msg_ed.append(kOffuttPayloadSigDomain);
-+    msg_ed.append(sha256_bytes);
-+    msg_ed.append(reinterpret_cast<const char*>(le_size), sizeof(le_size));
-+
-+    EvpMdCtxPtr ed_ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
-+    if (!ed_ctx ||
-+        EVP_DigestVerifyInit(ed_ctx.get(), nullptr, nullptr, nullptr,
-+                             ed_pkey.get()) != 1 ||
-+        EVP_DigestVerify(
-+            ed_ctx.get(),
-+            reinterpret_cast<const uint8_t*>(ed_sig_bytes.data()),
-+            ed_sig_bytes.size(),
-+            reinterpret_cast<const uint8_t*>(msg_ed.data()),
-+            msg_ed.size()) != 1) {
-+      LOG(ERROR) << "Offutt Ed25519 payload signature verification failed on package "
-+                 << pkg_idx << ".";
-+      return false;
-+    }
-+
-+    // 2. Verify FIPS 204 ML-DSA-87 over "offutt-payload-pqc-v1:" || sha256(32) || sha512(64) || size_le(8).
-+    std::string msg_pqc;
-+    msg_pqc.reserve(std::strlen(kOffuttPayloadPqcSigDomain) + 32 + 64 + 8);
-+    msg_pqc.append(kOffuttPayloadPqcSigDomain);
-+    msg_pqc.append(sha256_bytes);
-+    msg_pqc.append(sha512_bytes);
-+    msg_pqc.append(reinterpret_cast<const char*>(le_size), sizeof(le_size));
-+
-+    EvpPkeyCtxPtr ml_ctx(
-+        EVP_PKEY_CTX_new_from_pkey(nullptr, ml_pkey.get(), nullptr),
-+        &EVP_PKEY_CTX_free);
-+    EvpSignaturePtr ml_alg(EVP_SIGNATURE_fetch(nullptr, "ML-DSA-87", nullptr),
-+                           &EVP_SIGNATURE_free);
-+    OSSL_PARAM params[] = {
-+        OSSL_PARAM_construct_octet_string(
-+            OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
-+            const_cast<char*>(kOffuttPayloadMldsaContext),
-+            std::strlen(kOffuttPayloadMldsaContext)),
-+        OSSL_PARAM_construct_end()};
-+    if (!ml_ctx || !ml_alg ||
-+        EVP_PKEY_verify_message_init(ml_ctx.get(), ml_alg.get(), params) != 1 ||
-+        EVP_PKEY_verify(
-+            ml_ctx.get(),
-+            reinterpret_cast<const uint8_t*>(ml_sig_bytes.data()),
-+            ml_sig_bytes.size(),
-+            reinterpret_cast<const uint8_t*>(msg_pqc.data()),
-+            msg_pqc.size()) != 1) {
-+      LOG(ERROR) << "Offutt FIPS 204 ML-DSA-87 payload signature verification failed on package "
-+                 << pkg_idx << ".";
-+      return false;
-+    }
++  EvpPkeyPtr ed_pkey(nullptr, &EVP_PKEY_free);
++  EvpPkeyPtr ml_pkey(nullptr, &EVP_PKEY_free);
++  if (!LoadOffuttPinnedKeys(&ed_pkey, &ml_pkey)) {
++    return false;
 +  }
 +
-+  LOG(INFO) << "Verified Offutt hybrid Ed25519 + ML-DSA-87 + SHA-512 signatures for version "
-+            << app.manifest.version << " (" << app.packages.size() << " package(s))";
++  // 1. Ed25519 over "offutt-payload-v2:" || sha256 || size_le || fields.
++  std::string msg_ed(kOffuttPayloadSigDomain);
++  msg_ed.append(sha256_bytes);
++  AppendOffuttLe64(&msg_ed, payload_size);
++  msg_ed.append(fields);
++  if (!VerifyOffuttEd25519(ed_pkey.get(), ed_sig_bytes, msg_ed)) {
++    LOG(ERROR) << "Offutt Ed25519 payload signature verification failed.";
++    return false;
++  }
++
++  // 2. FIPS 204 ML-DSA-87 over
++  //    "offutt-payload-pqc-v2:" || sha256 || sha512 || size_le || fields.
++  std::string msg_pqc(kOffuttPayloadPqcSigDomain);
++  msg_pqc.append(sha256_bytes);
++  msg_pqc.append(sha512_bytes);
++  AppendOffuttLe64(&msg_pqc, payload_size);
++  msg_pqc.append(fields);
++  if (!VerifyOffuttMlDsa87(ml_pkey.get(), ml_sig_bytes, msg_pqc,
++                           kOffuttPayloadMldsaContext)) {
++    LOG(ERROR) << "Offutt FIPS 204 ML-DSA-87 payload signature verification failed.";
++    return false;
++  }
++
++  LOG(INFO) << "Verified Offutt v2 hybrid Ed25519 + ML-DSA-87 + SHA-512 "
++            << "signatures for " << (is_delta ? "delta" : "full")
++            << " update " << current_version << " -> " << target_version;
 +  return true;
 +}
 +
@@ -435,7 +662,23 @@ index 07674e89..dce5ded3 100644
  bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
    if (parser_data_.apps.empty()) {
      completer->set_code(ErrorCode::kOmahaResponseInvalid);
-@@ -585,6 +862,20 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -504,6 +973,15 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+                    [&params](const OmahaParserData::App& app) {
+                      return app.id == params->GetAppId();
+                    });
++  // TitaniumOS: verify the offline-signed Offutt freshness statement on every
++  // response, including "noupdate", before trusting or persisting any of it.
++  if (platform_app == parser_data_.apps.end() ||
++      !VerifyOffuttFreshness(*platform_app, *params)) {
++    LOG(ERROR) << "Rejecting Omaha response: Offutt freshness verification "
++               << "failed.";
++    completer->set_code(ErrorCode::kOmahaResponseInvalid);
++    return false;
++  }
+   if (platform_app == parser_data_.apps.end()) {
+     LOG(WARNING) << "Platform App is missing.";
+   } else {
+@@ -585,6 +1063,20 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
      }
    }
  
@@ -446,7 +689,7 @@ index 07674e89..dce5ded3 100644
 +      return false;
 +    }
 +    if (platform_app == parser_data_.apps.end() ||
-+        !VerifyOffuttHybridPqcResponse(*platform_app)) {
++        !VerifyOffuttHybridPqcResponse(*platform_app, *params)) {
 +      LOG(ERROR) << "Rejecting update response: Offutt hybrid PQC verification failed.";
 +      completer->set_code(ErrorCode::kOmahaResponseInvalid);
 +      return false;
@@ -456,7 +699,7 @@ index 07674e89..dce5ded3 100644
    return true;
  }
  
-@@ -807,15 +1098,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
+@@ -807,15 +1299,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
      return;
    }
  
