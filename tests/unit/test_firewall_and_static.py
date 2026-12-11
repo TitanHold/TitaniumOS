@@ -81,6 +81,8 @@ class FirewallAndStaticTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, f"shellcheck errors in {s}:\n{res.stdout}\n{res.stderr}")
 
     def test_cups_stub_compiles_strict_and_exports_all_symbols(self) -> None:
+        if os.name == "nt":
+            self.skipTest("ELF shared-object compilation (-fPIC / nm -D) requires a POSIX/ELF toolchain")
         cc = shutil.which("gcc") or shutil.which("clang")
         if not cc:
             if STRICT:

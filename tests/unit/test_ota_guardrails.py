@@ -6,6 +6,7 @@ import base64
 import hashlib
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,26 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECK_SCRIPT = REPO_ROOT / "scripts/check-ota-test-ca.py"
 VERIFY_REPO = REPO_ROOT / "scripts/verify-repo.py"
+STRICT = os.environ.get("TITANIUMOS_TEST_STRICT") == "1"
+
+
+def _can_symlink() -> bool:
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            os.symlink("target", Path(tmp) / "probe")
+            return True
+        except OSError:
+            return False
+
+
+def _have_host_bash_and_python3() -> bool:
+    if not shutil.which("bash"):
+        return False
+    probe = subprocess.run(
+        ["bash", "-c", 'test -f "$1" && command -v python3 >/dev/null && python3 -c "pass"', "_", __file__],
+        capture_output=True,
+    )
+    return probe.returncode == 0
 
 
 def _load(path: Path, name: str):
@@ -75,6 +96,7 @@ class RootfsCheckTests(unittest.TestCase):
         (self.root / "etc/ssl/certs/ota.der").write_bytes(fake_der(check.TEST_CA_COMMON_NAME))
         self.assertTrue(any("ota.der" in p for p in check.scan_rootfs(self.root)))
 
+    @unittest.skipUnless(STRICT or _can_symlink(), "os.symlink requires symlink privilege on Windows")
     def test_hash_symlink_is_resolved_inside_the_rootfs(self) -> None:
         store = self.root / "usr/share/chromeos-ca-certificates"
         hidden = self.root / "opt/hidden"
@@ -103,6 +125,7 @@ class RootfsCheckTests(unittest.TestCase):
         hosts.write_text("10.0.2.100 notoffutt.ca\n", encoding="utf-8")
         self.assertEqual(check.scan_rootfs(self.root), [])
 
+    @unittest.skipUnless(STRICT or _can_symlink(), "os.symlink requires symlink privilege on Windows")
     def test_dangling_and_looping_links_are_ignored_not_crashing(self) -> None:
         store = self.root / "etc/ssl/certs"
         os.symlink("/does/not/exist.pem", store / "dangling.0")
@@ -153,6 +176,7 @@ class VerifyRepoGuardTests(unittest.TestCase):
 
 
 
+@unittest.skipUnless(STRICT or _have_host_bash_and_python3(), "requires host-path bash and python3")
 class VerifyKvmSnippetTests(unittest.TestCase):
     """Runs the exact ROOT-A shell snippet from scripts/gcp/verify-kvm.py against fake root filesystems."""
 

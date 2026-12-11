@@ -24,6 +24,13 @@ BUILD_IMAGE_SH = REPO_ROOT / "scripts/build-image.sh"
 PACKAGE_ARCHIVE_SH = REPO_ROOT / "scripts/gcp/package-build-archive.sh"
 GEN_KEYS_SH = REPO_ROOT / "scripts/generate-keys.sh"
 ENC_KEYS_SH = REPO_ROOT / "scripts/encrypt-keys.sh"
+STRICT = os.environ.get("TITANIUMOS_TEST_STRICT") == "1"
+
+
+def _have_host_bash() -> bool:
+    if not shutil.which("bash"):
+        return False
+    return subprocess.run(["bash", "-c", 'test -f "$1"', "_", __file__], capture_output=True).returncode == 0
 
 
 def _make_executable(path: Path, content: str) -> None:
@@ -31,6 +38,7 @@ def _make_executable(path: Path, content: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+@unittest.skipUnless(STRICT or _have_host_bash(), "requires host-path bash")
 class ScriptsAndNetTests(unittest.TestCase):
     def test_randomize_mac_locally_administered_unicast_bitmask(self) -> None:
         text = RANDOMIZE_MAC_SH.read_text(encoding="utf-8")

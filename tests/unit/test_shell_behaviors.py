@@ -18,8 +18,16 @@ REBRAND_SH = REPO_ROOT / "overlay-amd64-titanium/chromeos-base/titaniumos-brandi
 AUTOLOGIN_SH = REPO_ROOT / "overlay-amd64-titanium/chromeos-base/titaniumos-autologin/files/autologin-prepare"
 GEN_KEYS_SH = REPO_ROOT / "scripts/generate-keys.sh"
 ENC_KEYS_SH = REPO_ROOT / "scripts/encrypt-keys.sh"
+STRICT = os.environ.get("TITANIUMOS_TEST_STRICT") == "1"
 
 
+def _have_host_bash() -> bool:
+    if not shutil.which("bash"):
+        return False
+    return subprocess.run(["bash", "-c", 'test -f "$1"', "_", __file__], capture_output=True).returncode == 0
+
+
+@unittest.skipUnless(STRICT or _have_host_bash(), "requires host-path bash")
 class ShellBehaviorTests(unittest.TestCase):
     def test_harden_rootfs_inits_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
