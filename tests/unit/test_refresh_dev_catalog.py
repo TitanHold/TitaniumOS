@@ -12,6 +12,13 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts/gcp/refresh-dev-catalog.sh"
+STRICT = os.environ.get("TITANIUMOS_TEST_STRICT") == "1"
+
+
+def _have_host_bash() -> bool:
+    if not shutil.which("bash"):
+        return False
+    return subprocess.run(["bash", "-c", 'test -f "$1"', "_", __file__], capture_output=True).returncode == 0
 
 STUB = r"""#!/usr/bin/env bash
 set -euo pipefail
@@ -39,6 +46,7 @@ esac
 """
 
 
+@unittest.skipUnless(STRICT or _have_host_bash(), "requires host-path bash")
 class RefreshDevCatalogTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

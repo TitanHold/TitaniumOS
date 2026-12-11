@@ -4,13 +4,19 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import textwrap
 import unittest
 import xml.etree.ElementTree as ET
 
-import yaml
+try:
+    import yaml
+except ImportError:  # pragma: no cover - optional on non-CI developer workstations
+    yaml = None  # type: ignore[assignment]
+
+STRICT = os.environ.get("TITANIUMOS_TEST_STRICT") == "1"
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 UPSTREAM_SOURCES_JSON = REPO_ROOT / "scripts/upstream-sources.json"
@@ -294,6 +300,10 @@ class UpstreamMonitorTests(unittest.TestCase):
         self.assertTrue(any("CVE-2026-10005 (no-programFiles)" in h for h in hits))
 
     def test_upstream_monitor_workflow_contract_and_embedded_python(self) -> None:
+        if yaml is None:
+            if STRICT:
+                self.fail("PyYAML missing under TITANIUMOS_TEST_STRICT=1")
+            self.skipTest("PyYAML not installed")
         self.assertTrue(UPSTREAM_MONITOR_YML.is_file())
         raw_txt = UPSTREAM_MONITOR_YML.read_text(encoding="utf-8")
         wf = yaml.safe_load(raw_txt)
@@ -330,6 +340,10 @@ class UpstreamMonitorTests(unittest.TestCase):
         self.assertEqual(parse_feed_titles(rss_xml, limit=2), ["GLSA-202612-01: Mesa"])
 
     def test_ci_and_fuzz_workflows_install_pyyaml_and_declare_permissions(self) -> None:
+        if yaml is None:
+            if STRICT:
+                self.fail("PyYAML missing under TITANIUMOS_TEST_STRICT=1")
+            self.skipTest("PyYAML not installed")
         for wf_path in (CI_YML, FUZZ_NIGHTLY_YML):
             self.assertTrue(wf_path.is_file(), f"Missing workflow file: {wf_path}")
             raw_bytes = wf_path.read_bytes()
