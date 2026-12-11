@@ -18,6 +18,8 @@ curl -fsSL https://raw.githubusercontent.com/TitanHold/TitaniumOS/main/manifests
 repo sync -j"$(nproc)"
 ```
 
+> **Note — Deterministic build configuration (release tags pin exact manifest revisions):** During Alpha development, `manifests/local_manifest.xml` tracks `revision="main"` for `TitaniumOS` (and `refs/tags/13` for `hardened_malloc`) on top of ChromiumOS `stable`. Tagged releases snapshot commit-pinned `repo manifest -r` revisions across every checkout (see [docs/UPDATES_AND_PATCHING.md](UPDATES_AND_PATCHING.md) §3.1).
+
 ## 2. Generate & Encrypt Offline Signing Keys
 
 Generate UEFI Secure Boot (`PK`/`KEK`/`db` RSA-4096 keys, X.509 PEMs, DER certificates, plus `.esl` signature lists and signed `.auth` enrollment payloads when `cert-to-efi-sig-list` and `sign-efi-sig-list` are installed), `vboot` (`root_key`/`recovery_key` RSA-8192 + `kernel_data_key` RSA-4096 with SHA-512), OpenSSH `ECDSA P-521` release keys (`id_ecdsa` + `allowed_signers`), and Offutt hybrid `Ed25519 + ML-DSA-87 + RSA-4096` keys on an offline host (pass `--offutt-ctl /path/to/offutt-ctl` when using OpenSSL `< 3.5` so FIPS 204 `offutt-mldsa87.{key,pub}` are generated):
@@ -86,10 +88,21 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\TitaniumOS\scripts\gcp
 
 ## 5. Local Hyper-V Gen 2 Testing (`vm/`)
 
-After `pull-vhdx -Extract` places `vm/titaniumos-<version>-amd64-titanium.vhdx` in the workspace sibling `vm/` directory, run the Hyper-V helpers from an **elevated (Administrator)** Windows PowerShell 5.1+ prompt:
+After `pull-vhdx -Extract` places `vm/titaniumos-<version>-amd64-titanium.vhdx` in a workspace sibling `vm/` directory, create and boot a Generation 2 UEFI Hyper-V VM from an **elevated (Administrator)** Windows PowerShell 5.1+ prompt using standard Hyper-V cmdlets (`New-VM -Generation 2`, `Set-VMFirmware -EnableSecureBoot On`, `Enable-VMTPM`, and `Set-VMComPort`).
+
+Any local Hyper-V helper scripts under `vm/` (such as `Setup-TitaniumOS-HyperV.ps1` and `Capture-HyperV-Serial.ps1`) are **optional untracked host wrappers** around those documented `New-VM` / Generation 2 UEFI steps:
 
 ```powershell
-# Create and boot a Gen 2 Hyper-V VM with TPM 2.0, custom UEFI Secure Boot keys, and COM1 pipe logging
+# Standard Hyper-V Generation 2 UEFI + TPM 2.0 setup (no wrapper required):
+New-VM -Name "TitaniumOS-2026.12.08.1" -Generation 2 -MemoryStartupBytes 8GB `
+  -VHDPath .\vm\titaniumos-2026.12.08.1-amd64-titanium.vhdx -SwitchName "Default Switch"
+Set-VMProcessor -VMName "TitaniumOS-2026.12.08.1" -Count 4
+Set-VMFirmware -VMName "TitaniumOS-2026.12.08.1" -EnableSecureBoot On -SecureBootTemplate "MicrosoftUEFICertificateAuthority"
+Set-VMKeyProtector -VMName "TitaniumOS-2026.12.08.1" -NewLocalKeyProtector
+Enable-VMTPM -VMName "TitaniumOS-2026.12.08.1"
+Set-VMComPort -VMName "TitaniumOS-2026.12.08.1" -Number 1 -Path "\\.\pipe\titaniumos-com1"
+
+# Or, if using optional local untracked vm/ host wrapper scripts:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\vm\Setup-TitaniumOS-HyperV.ps1 `
   -VmName "TitaniumOS-2026.12.08.1" `
   -VhdxPath .\vm\titaniumos-2026.12.08.1-amd64-titanium.vhdx `
@@ -100,14 +113,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\vm\Setup-TitaniumOS-Hy
   -UefiDbAuthPath .\keys\uefi\db.auth `
   -ForceRecreate
 
-# Capture live COM1 serial boot/kernel logs to vm/hyperv-com1.log
+# Optional untracked wrapper to capture live COM1 serial boot/kernel logs to vm/hyperv-com1.log:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\vm\Capture-HyperV-Serial.ps1 `
   -VmName "TitaniumOS-2026.12.08.1" `
   -CaptureSeconds 90 `
   -NoVmConnect
 ```
 
-`Setup-TitaniumOS-HyperV.ps1` also accepts `-VhdxZstPath` to stream-decompress `.vhdx.zst` directly via `libzstd.dll` with `vhdxfile` magic verification.
+When present locally, `Setup-TitaniumOS-HyperV.ps1` also accepts `-VhdxZstPath` to stream-decompress `.vhdx.zst` directly via `libzstd.dll` with `vhdxfile` magic verification.
 
 ## 6. Repository Compliance, Unit Tests, & Fuzz Harnesses
 

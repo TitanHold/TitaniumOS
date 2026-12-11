@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Andrew D. Paolucci
-# Reproducible ChromiumOS -> TitaniumOS (amd64-titanium) image build & Offutt signing pipeline.
+# Deterministic build configuration (release tags pin exact manifest revisions)
+# for ChromiumOS -> TitaniumOS (amd64-titanium) image builds & Offutt signing.
 
 set -euo pipefail
 
