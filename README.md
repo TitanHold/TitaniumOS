@@ -1,5 +1,8 @@
 # TitaniumOS
 
+> [!WARNING]
+> **Status: Alpha — Active Development, Not Ready for Public Use.** `TitaniumOS` is in an early Alpha stage and under active development; APIs, interfaces, and formats may change without notice and it is not yet ready for production or public use. Beta builds are planned for Q1 2027.
+
 **TitaniumOS** (`amd64-titanium`) is a security-hardened, de-Googled fork of the ChromiumOS project targeting `amd64-generic` x86_64 hardware, built to serve as the ChromiumOS equivalent of **GrapheneOS** to Android. Updates are signed offline and distributed through **[Offutt](https://github.com/TitanHold/Offutt)**, and project documentation lives at **[titaniumos.org](https://titaniumos.org)**.
 
 ## Core Security Pillars
