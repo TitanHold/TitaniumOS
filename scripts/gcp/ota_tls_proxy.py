@@ -108,6 +108,15 @@ def _pump(a: socket.socket, b: socket.socket, idle_timeout: float) -> None:
                 except (ssl.SSLWantReadError, BlockingIOError):
                     continue
                 if not data:
+                    # Send a clean TLS close_notify when the plain-TCP upstream finishes first so
+                    # strict OpenSSL 3 / libcurl clients without OP_IGNORE_UNEXPECTED_EOF do not fail
+                    # with SSL_R_UNEXPECTED_EOF_WHILE_READING.
+                    if isinstance(dst, ssl.SSLSocket):
+                        try:
+                            dst.settimeout(0.2)
+                            dst.unwrap()
+                        except (OSError, ssl.SSLError):
+                            pass
                     return
                 dst.sendall(data)
                 # TLS may hold more decrypted bytes than select() can see on the raw socket.

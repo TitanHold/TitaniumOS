@@ -57,7 +57,7 @@ Builder: offutt-server (plain HTTP) on 127.0.0.1:<http_port>
    - **Expired freshness:** a valid `N+2` catalog with an expired freshness statement.
    - **Epoch rollback:** a valid `N+2` catalog with a freshness epoch `< E1`.
    - **Relabelled payload:** the `N+1` payload with its catalog entry changed to another channel or board. The bound v2 signature must fail.
-   - **SHA-512 mismatch** (once the device-side SHA-512 check from gap-list F6 lands): a payload whose SHA-256 matches but whose signed SHA-512 does not.
+   - **SHA-512 mismatch** (device-side SHA-512 check implemented in `TitaniumOS#9`): a payload whose SHA-256 matches but whose signed SHA-512 does not.
 
 ## 5. Out of Scope
 
