@@ -98,6 +98,7 @@ class ProxyTests(unittest.TestCase):
 
     def test_untrusting_client_rejects_the_test_ca(self) -> None:
         ctx = ssl.create_default_context()  # system roots only, as on a release image
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as raw:
             with self.assertRaises(ssl.SSLCertVerificationError):
                 ctx.wrap_socket(raw, server_hostname="offutt.ca")
