@@ -13,7 +13,7 @@ TitaniumOS (`amd64-titanium`) builds directly on upstream ChromiumOS (`amd64-gen
 4. **Encrypted User State (`cryptohome` + Pure TPM 2.0)**
    User data resides on stateful storage encrypted via `cryptohome` with pure TPM 2.0 PCR-bound local AuthFactors (`USE="-tpm tpm2 -tpm_dynamic"` across `profiles/base/make.defaults`, `package.use`, `vboot_reference`, `libhwsec-foundation`, `tpm2-simulator`, `ecryptfs-utils`, and `crosvm`). `patches/chromiumos/0011-vboot-tpm2-uefi-nvread-authread.patch` updates `TlclRead()` in `vboot_reference` to retry `TPM2_NV_Read` with index-self authorization (`TPMA_NV_AUTHREAD` for spaces such as `0x800005` `encstateful`) when UEFI / Hyper-V / OVMF firmware leaves `phEnable=1` while randomizing `platformAuth`. No Google Gaia OAuth tokens or cloud escrow keys are created.
 5. **A/B Slot Atomic Updates via Offutt**
-   `update_engine` polls `https://offutt.ca/service/update2` (`{717A4105-A3D6-46E2-9E41-717A41050001}`), enforces in-process OpenSSL 3.5.9 hybrid Ed25519 + FIPS 204 ML-DSA-87 catalog signatures alongside RSA-4096 metadata signatures and SHA-512 / SHA-256 payload digests, writes to the inactive root/kernel slot, and atomically switches boot priority on reboot.
+   `update_engine` polls `https://offutt.ca/service/update2` (`{717A4105-A3D6-46E2-9E41-717A41050001}`), enforces in-process OpenSSL 3.5.9 hybrid Ed25519 + FIPS 204 ML-DSA-87 catalog signatures alongside RSA-4096 metadata signatures, checks the downloaded payload against both its SHA-256 (`hash_sha256`) and the ML-DSA-87-signed SHA-512 (`OffuttSha512`, persisted across resumed downloads), writes to the inactive root/kernel slot, and atomically switches boot priority on reboot.
 
 ## Bare-Metal Hardware, Microcode, Graphics, & Firmware Parity
 
