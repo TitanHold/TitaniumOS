@@ -586,6 +586,7 @@ set -euo pipefail
 export PATH="/sbin:/usr/sbin:$PATH"
 RAW="$1"
 KEYS_DIR="${2:-/opt/titaniumos-build/keys-dev}"
+OTA_CHECK="${3:-}"
 WORK="$(mktemp -d /tmp/tios-diskchk-XXXXXX)"
 mkdir -p "$WORK/e" "$WORK/r"
 LOOP="$(losetup --show -f -P "$RAW")"
@@ -920,6 +921,24 @@ print(f"kernel_modules_unsigned={len(unsigned_kos)}")
 if unsigned_kos:
     print("kernel_modules_unsigned_list=" + ",".join(unsigned_kos[:10]))
 PYEOF
+# BEGIN ota-override-check
+# Release guard (docs/OTA-E2E-TEST-DESIGN.md 2.2): no OTA test CA or offutt.ca hosts override in ROOT-A.
+if [ -n "$OTA_CHECK" ] && [ -f "$OTA_CHECK" ]; then
+  if python3 "$OTA_CHECK" --rootfs "$WORK/r" >/dev/null 2>"$WORK/ota.err"; then
+    echo "rootfs_ota_test_overrides=NONE"
+  else
+    ota_rc=$?
+    if [ "$ota_rc" -eq 1 ]; then
+      echo "rootfs_ota_test_overrides=FOUND"
+    else
+      echo "rootfs_ota_test_overrides=ERROR"
+    fi
+    echo "rootfs_ota_test_overrides_detail=$(head -n 1 "$WORK/ota.err" | tr -d '\r')"
+  fi
+else
+  echo "rootfs_ota_test_overrides=UNCHECKED"
+fi
+# END ota-override-check
 dd if="${LOOP}p2" of="$WORK/kern_a.bin" bs=1M status=none
 chmod 644 "$WORK/kern_a.bin"
 CROS_ROOT="/opt/titaniumos-build/chromiumos"
@@ -948,8 +967,9 @@ else
   echo "kern_a_verity_behavior=UNCHECKED"
 fi
 """
+    ota_check = str(pathlib.Path(__file__).resolve().parents[1] / "check-ota-test-ca.py")
     proc = subprocess.run(
-        ["sudo", "bash", "-s", raw_disk, keys_dir],
+        ["sudo", "bash", "-s", raw_disk, keys_dir, ota_check],
         input=script.encode("utf-8"),
         capture_output=True,
         check=True,
@@ -1433,6 +1453,11 @@ def main() -> int:
         disk_boot = inspect_disk_boot(base_img, args.keys_dir)
         for k, v in sorted(disk_boot.items()):
             print(f"{k}={v}")
+        if disk_boot.get("rootfs_ota_test_overrides") != "NONE":
+            failures.append(
+                "Expected rootfs_ota_test_overrides=NONE (no OTA test CA or offutt.ca hosts override), got "
+                f"{disk_boot.get('rootfs_ota_test_overrides')} {disk_boot.get('rootfs_ota_test_overrides_detail', '')}".rstrip()
+            )
         if disk_boot.get("grub_verity_behavior") != "eio":
             failures.append(f"Expected grub_verity_behavior=eio, got {disk_boot.get('grub_verity_behavior')}")
         if disk_boot.get("lsb_devserver") != "EMPTY":

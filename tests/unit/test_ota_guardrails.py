@@ -152,5 +152,55 @@ class VerifyRepoGuardTests(unittest.TestCase):
             self.assertIn("SECURITY ERROR", res.stderr)
 
 
+
+class VerifyKvmSnippetTests(unittest.TestCase):
+    """Runs the exact ROOT-A shell snippet from scripts/gcp/verify-kvm.py against fake root filesystems."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        src = (REPO_ROOT / "scripts/gcp/verify-kvm.py").read_text(encoding="utf-8")
+        start = src.index("# BEGIN ota-override-check")
+        end = src.index("# END ota-override-check")
+        cls.snippet = src[start:end]
+
+    def _run(self, populate, ota_check: str | None = str(CHECK_SCRIPT)) -> dict[str, str]:
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work) / "r"
+            (root / "etc").mkdir(parents=True)
+            (root / "usr/share/chromeos-ca-certificates").mkdir(parents=True)
+            (root / "etc/hosts").write_text("127.0.0.1 localhost\n", encoding="utf-8")
+            populate(root)
+            script = "set -euo pipefail\n" + f'WORK="{work}"\nOTA_CHECK="{ota_check or ""}"\n' + self.snippet
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        out: dict[str, str] = {}
+        for line in res.stdout.splitlines():
+            key, _, value = line.partition("=")
+            out[key] = value
+        return out
+
+    def test_clean_rootfs_reports_none(self) -> None:
+        self.assertEqual(self._run(lambda r: None)["rootfs_ota_test_overrides"], "NONE")
+
+    def test_test_ca_reports_found_with_detail(self) -> None:
+        def add_ca(root: Path) -> None:
+            (root / "usr/share/chromeos-ca-certificates/t.pem").write_bytes(pem(fake_der(check.TEST_CA_COMMON_NAME)))
+
+        out = self._run(add_ca)
+        self.assertEqual(out["rootfs_ota_test_overrides"], "FOUND")
+        self.assertIn("SECURITY ERROR", out["rootfs_ota_test_overrides_detail"])
+
+    def test_hosts_override_reports_found(self) -> None:
+        def add_hosts(root: Path) -> None:
+            (root / "etc/hosts").write_text("10.0.2.100 offutt.ca\n", encoding="utf-8")
+
+        self.assertEqual(self._run(add_hosts)["rootfs_ota_test_overrides"], "FOUND")
+
+    def test_missing_checker_is_unchecked_and_therefore_fails_the_gate(self) -> None:
+        out = self._run(lambda r: None, ota_check="/nonexistent/check-ota-test-ca.py")
+        self.assertEqual(out["rootfs_ota_test_overrides"], "UNCHECKED")
+        src = (REPO_ROOT / "scripts/gcp/verify-kvm.py").read_text(encoding="utf-8")
+        self.assertIn('disk_boot.get("rootfs_ota_test_overrides") != "NONE"', src)
+
 if __name__ == "__main__":
     unittest.main()
