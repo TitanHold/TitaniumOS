@@ -317,6 +317,11 @@ class ShellBehaviorTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("openssl") and shutil.which("ssh-keygen"), "requires openssl and ssh-keygen")
     def test_generate_and_encrypt_keys_roundtrip(self) -> None:
+        enc_script = ENC_KEYS_SH.read_text(encoding="utf-8")
+        self.assertIn("SSH_ASKPASS_REQUIRE=force", enc_script)
+        self.assertNotIn("-P ", enc_script)
+        self.assertNotIn("-N ", enc_script)
+
         with tempfile.TemporaryDirectory() as td:
             keys_dir = Path(td) / "keys"
 
@@ -349,13 +354,14 @@ class ShellBehaviorTests(unittest.TestCase):
             self.assertTrue((keys_dir / "offutt/update-payload-key.pem").is_file())
 
             # Encrypt keys from empty -> PassOne!
-            subprocess.run(
+            enc1 = subprocess.run(
                 ["bash", str(ENC_KEYS_SH), str(keys_dir)],
                 input="\nPassOne123!\nPassOne123!\n",
                 text=True,
                 check=True,
                 capture_output=True,
             )
+            self.assertIn("LUKS2", enc1.stdout)
             db_key_txt = (keys_dir / "uefi/db.key").read_text(encoding="utf-8")
             self.assertIn("BEGIN ENCRYPTED PRIVATE KEY", db_key_txt)
 
@@ -377,15 +383,35 @@ class ShellBehaviorTests(unittest.TestCase):
             )
 
             # Re-encrypt PassOne123! -> PassTwo456!
-            subprocess.run(
+            enc2 = subprocess.run(
                 ["bash", str(ENC_KEYS_SH), str(keys_dir)],
                 input="PassOne123!\nPassTwo456!\nPassTwo456!\n",
                 text=True,
                 check=True,
                 capture_output=True,
             )
+            self.assertNotIn("CoW filesystems", enc2.stdout)
             subprocess.run(
                 ["openssl", "pkey", "-in", str(keys_dir / "uefi/db.key"), "-passin", "pass:PassTwo456!", "-noout"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["ssh-keygen", "-y", "-P", "PassTwo456!", "-f", str(keys_dir / "release/id_ecdsa")],
+                check=True,
+                capture_output=True,
+            )
+
+            # Wrong old passphrase during re-encryption must fail and preserve existing keys
+            wrong_old = subprocess.run(
+                ["bash", str(ENC_KEYS_SH), str(keys_dir)],
+                input="WrongOldPass!\nPassThree!\nPassThree!\n",
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(wrong_old.returncode, 0)
+            subprocess.run(
+                ["ssh-keygen", "-y", "-P", "PassTwo456!", "-f", str(keys_dir / "release/id_ecdsa")],
                 check=True,
                 capture_output=True,
             )
@@ -400,6 +426,36 @@ class ShellBehaviorTests(unittest.TestCase):
             self.assertNotEqual(mismatch.returncode, 0)
             subprocess.run(
                 ["openssl", "pkey", "-in", str(keys_dir / "uefi/db.key"), "-passin", "pass:PassTwo456!", "-noout"],
+                check=True,
+                capture_output=True,
+            )
+
+            # Exercise dd fallback path when shred is absent from PATH
+            dd_keys_dir = Path(td) / "keys-no-shred"
+            (dd_keys_dir / "release").mkdir(parents=True)
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ecdsa", "-b", "521", "-N", "", "-f", str(dd_keys_dir / "release/id_ecdsa")],
+                check=True,
+                capture_output=True,
+            )
+            no_shred_bin = Path(td) / "no-shred-bin"
+            no_shred_bin.mkdir()
+            for tool in ("bash", "cat", "chmod", "cp", "dd", "dirname", "head", "mkdir", "mktemp", "mv", "openssl", "printf", "rm", "ssh-keygen", "sync", "tr", "wc"):
+                tool_path = shutil.which(tool)
+                if tool_path:
+                    (no_shred_bin / tool).symlink_to(tool_path)
+            dd_env = {**os.environ, "PATH": str(no_shred_bin)}
+            enc_dd = subprocess.run(
+                [str(no_shred_bin / "bash"), str(ENC_KEYS_SH), str(dd_keys_dir)],
+                input="\nDdFallback789!\nDdFallback789!\n",
+                text=True,
+                env=dd_env,
+                check=True,
+                capture_output=True,
+            )
+            self.assertIn("LUKS2", enc_dd.stdout)
+            subprocess.run(
+                ["ssh-keygen", "-y", "-P", "DdFallback789!", "-f", str(dd_keys_dir / "release/id_ecdsa")],
                 check=True,
                 capture_output=True,
             )

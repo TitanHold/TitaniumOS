@@ -52,7 +52,7 @@ jobs:
             nftables \
             shellcheck \
             zstd
-          python3 -m pip install --no-cache-dir pytest hypothesis pillow pyyaml
+          python3 -m pip install --no-cache-dir "pytest>=8,<10" "hypothesis>=6,<7" "pillow>=10,<13" "pyyaml>=6,<7"
       - name: Run Tier 1 + Tier 2 test and fuzz suite
         run: bash scripts/run-tests.sh --strict --fuzz-seconds 20
       - name: Smoke-test air-gapped key generation

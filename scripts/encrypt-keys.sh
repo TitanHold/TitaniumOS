@@ -98,23 +98,83 @@ if [[ -f "${KEYS_DIR}/release/id_ecdsa" ]]; then
   mkdir -p "${tmp}/release"
   cp "${KEYS_DIR}/release/id_ecdsa" "${tmp}/release/id_ecdsa"
   chmod 0600 "${tmp}/release/id_ecdsa"
-  ssh-keygen -q -p -P "${old_password}" -N "${new_password}" -o -a 100 \
-    -f "${tmp}/release/id_ecdsa"
+  askpass="${tmp}/ssh-askpass.sh"
+  askpass_state="${tmp}/ssh-askpass.old-tried"
+  rm -f "${askpass_state}"
+  cat > "${askpass}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+prompt="${1:-}"
+case "${prompt}" in
+  *[Oo]ld*|*[Cc]urrent*)
+    if [[ -f "${TITANIUMOS_ASKPASS_STATE}" ]]; then
+      exit 1
+    fi
+    : > "${TITANIUMOS_ASKPASS_STATE}"
+    printf '%s\n' "${old_password}"
+    ;;
+  *[Nn]ew*|*[Ss]ame*|*[Aa]gain*)
+    printf '%s\n' "${new_password}"
+    ;;
+  *)
+    if [[ -n "${old_password}" && ! -f "${TITANIUMOS_ASKPASS_STATE}" ]]; then
+      : > "${TITANIUMOS_ASKPASS_STATE}"
+      printf '%s\n' "${old_password}"
+    else
+      printf '%s\n' "${new_password}"
+    fi
+    ;;
+esac
+EOF
+  chmod 0700 "${askpass}"
+  LC_ALL=C TITANIUMOS_ASKPASS_STATE="${askpass_state}" \
+    DISPLAY=titaniumos:0 SSH_ASKPASS="${askpass}" SSH_ASKPASS_REQUIRE=force \
+    ssh-keygen -q -p -o -a 100 -f "${tmp}/release/id_ecdsa" </dev/null
+  rm -f "${askpass}" "${askpass_state}"
+fi
+
+was_unencrypted="false"
+if [[ -z "${old_password}" ]]; then
+  was_unencrypted="true"
 fi
 
 unset old_password
 unset new_password
 unset confirm_new_password
 
+wipe_plaintext_file() {
+  local target="$1"
+  if command -v shred >/dev/null 2>&1; then
+    shred -u "${target}"
+  else
+    local size
+    size="$(wc -c < "${target}" | tr -d '[:space:]')"
+    if [[ "${size}" =~ ^[0-9]+$ && "${size}" -gt 0 ]]; then
+      dd if=/dev/urandom of="${target}" bs=1 count="${size}" conv=notrunc 2>/dev/null
+    fi
+    sync "${target}" 2>/dev/null || sync
+    rm -f "${target}"
+  fi
+}
+
+sanitized_plaintext="false"
 for rel in "${pkcs8_keys[@]}" "offutt/offutt-ed25519.key" "release/id_ecdsa"; do
   staged="${tmp}/${rel}"
   if [[ -f "${staged}" ]]; then
-    mv -f "${staged}" "${KEYS_DIR}/${rel}"
-    chmod 0600 "${KEYS_DIR}/${rel}"
+    target="${KEYS_DIR}/${rel}"
+    if [[ "${was_unencrypted}" == "true" && -f "${target}" && ! -L "${target}" ]]; then
+      wipe_plaintext_file "${target}"
+      sanitized_plaintext="true"
+    fi
+    mv -f "${staged}" "${target}"
+    chmod 0600 "${target}"
   fi
 done
 
 echo "Encrypted TitaniumOS PKCS#8 (scrypt + AES-256) and OpenSSH (bcrypt) private keys in: ${KEYS_DIR}"
+if [[ "${sanitized_plaintext}" == "true" ]]; then
+  echo "Note: CoW filesystems and SSD wear-leveling FTLs require full-disk encryption (such as LUKS2) for guaranteed media sanitization."
+fi
 if [[ -f "${KEYS_DIR}/offutt/offutt-mldsa87.key" ]]; then
   echo "Note: offutt/offutt-mldsa87.key uses raw FIPS 204 format for offutt-ctl; keep the keys volume on encrypted offline storage (e.g., LUKS2)."
 fi
