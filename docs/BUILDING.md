@@ -85,6 +85,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\TitaniumOS\scripts\gcp
   - `--swtpm`: Attaches a persistent `swtpm` TPM 2.0 emulator across Boot 1, a full power-cycle `#RESET` into Boot 2 (clearing volatile `TPMA_NV_READLOCKED` while preserving `0x800005` NVRAM), and Boot 3 orphan-vault recovery.
   - `--test-verity-tamper`: Flips 1 bit inside `ROOT-A` on a throwaway image copy and asserts `dm-verity` rejects boot.
   - Supports `--boot1-only` and `--skip-corners` for targeted diagnostics.
+- **Dev catalog refresh:** Offutt catalogs expire (`expires_at`). Before the builder's dev catalog lapses, run `scripts/gcp/refresh-dev-catalog.sh --catalog /opt/titaniumos-build/offutt-out/catalog.json --keys-dir <keys> [--ttl-hours 168]` on the builder. It keeps `<catalog>.bak-<UTC>`, runs `offutt-ctl refresh-catalog` (epoch + 1), checks the result with `offutt-ctl verify-catalog`, and restores the backup if verification fails. An encrypted `offutt-ed25519.key` is decrypted into tmpfs using `TITANIUMOS_KEY_PASSPHRASE_FD` or `TITANIUMOS_KEY_PASSPHRASE_FILE`, as in `build-image.sh`.
 
 ## 5. Local Hyper-V Gen 2 Testing (`vm/`)
 
