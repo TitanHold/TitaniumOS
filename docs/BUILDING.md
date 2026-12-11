@@ -90,7 +90,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\TitaniumOS\scripts\gcp
 
 After `pull-vhdx -Extract` places `vm/titaniumos-<version>-amd64-titanium.vhdx` in a workspace sibling `vm/` directory, create and boot a Generation 2 UEFI Hyper-V VM from an **elevated (Administrator)** Windows PowerShell 5.1+ prompt using standard Hyper-V cmdlets (`New-VM -Generation 2`, `Set-VMFirmware -EnableSecureBoot On`, `Enable-VMTPM`, and `Set-VMComPort`).
 
-Any local Hyper-V helper scripts under `vm/` (such as `Setup-TitaniumOS-HyperV.ps1` and `Capture-HyperV-Serial.ps1`) are **optional untracked host wrappers** around those documented `New-VM` / Generation 2 UEFI steps:
+The tracked helper scripts in `scripts/hyperv/` (`Setup-TitaniumOS-HyperV.ps1` and `Capture-HyperV-Serial.ps1`) are optional wrappers around those documented `New-VM` / Generation 2 UEFI steps. They read images from and write logs to the workspace sibling `vm/` directory by default (override with `-VmDir`). The commands below run from the workspace root that holds both `TitaniumOS/` and `vm/`:
 
 ```powershell
 # Standard Hyper-V Generation 2 UEFI + TPM 2.0 setup (no wrapper required):
@@ -102,8 +102,8 @@ Set-VMKeyProtector -VMName "TitaniumOS-2026.12.08.1" -NewLocalKeyProtector
 Enable-VMTPM -VMName "TitaniumOS-2026.12.08.1"
 Set-VMComPort -VMName "TitaniumOS-2026.12.08.1" -Number 1 -Path "\\.\pipe\titaniumos-com1"
 
-# Or, if using optional local untracked vm/ host wrapper scripts:
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\vm\Setup-TitaniumOS-HyperV.ps1 `
+# Or, with the tracked wrapper script:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\TitaniumOS\scripts\hyperv\Setup-TitaniumOS-HyperV.ps1 `
   -VmName "TitaniumOS-2026.12.08.1" `
   -VhdxPath .\vm\titaniumos-2026.12.08.1-amd64-titanium.vhdx `
   -EnableTpm `
@@ -113,14 +113,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\vm\Setup-TitaniumOS-Hy
   -UefiDbAuthPath .\keys\uefi\db.auth `
   -ForceRecreate
 
-# Optional untracked wrapper to capture live COM1 serial boot/kernel logs to vm/hyperv-com1.log:
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\vm\Capture-HyperV-Serial.ps1 `
+# Capture live COM1 serial boot/kernel logs to vm/hyperv-com1.log:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\TitaniumOS\scripts\hyperv\Capture-HyperV-Serial.ps1 `
   -VmName "TitaniumOS-2026.12.08.1" `
   -CaptureSeconds 90 `
   -NoVmConnect
 ```
 
-When present locally, `Setup-TitaniumOS-HyperV.ps1` also accepts `-VhdxZstPath` to stream-decompress `.vhdx.zst` directly via `libzstd.dll` with `vhdxfile` magic verification.
+`Setup-TitaniumOS-HyperV.ps1` also accepts `-VhdxZstPath` to stream-decompress `.vhdx.zst` directly via `libzstd.dll` with `vhdxfile` magic verification.
 
 ## 6. Repository Compliance, Unit Tests, & Fuzz Harnesses
 
