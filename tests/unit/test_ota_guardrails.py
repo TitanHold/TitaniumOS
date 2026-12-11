@@ -1,0 +1,156 @@
+"""Tests for the OTA test-override guardrails (docs/OTA-E2E-TEST-DESIGN.md section 2)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CHECK_SCRIPT = REPO_ROOT / "scripts/check-ota-test-ca.py"
+VERIFY_REPO = REPO_ROOT / "scripts/verify-repo.py"
+
+
+def _load(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+check = _load(CHECK_SCRIPT, "check_ota_test_ca")
+
+
+def fake_der(common_name: str) -> bytes:
+    """A DER-shaped blob (ASN.1 SEQUENCE header) that carries `common_name` as a UTF8String, which is
+    how the CN appears inside a real certificate's subject and issuer."""
+    cn = common_name.encode("utf-8")
+    body = b"\x06\x03\x55\x04\x03" + b"\x0c" + bytes([len(cn)]) + cn + b"\x00" * 16
+    return b"\x30\x82" + len(body).to_bytes(2, "big") + body
+
+
+def pem(der: bytes) -> bytes:
+    b64 = base64.b64encode(der)
+    lines = b"\n".join(b64[i : i + 64] for i in range(0, len(b64), 64))
+    return b"-----BEGIN CERTIFICATE-----\n" + lines + b"\n-----END CERTIFICATE-----\n"
+
+
+class RootfsCheckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        (self.root / "etc/ssl/certs").mkdir(parents=True)
+        (self.root / "usr/share/chromeos-ca-certificates").mkdir(parents=True)
+        (self.root / "etc/hosts").write_text("127.0.0.1 localhost\n::1 localhost\n", encoding="utf-8")
+        (self.root / "usr/share/chromeos-ca-certificates/real-root.pem").write_bytes(pem(fake_der("Real Public Root CA")))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_clean_rootfs_passes(self) -> None:
+        self.assertEqual(check.scan_rootfs(self.root), [])
+        self.assertEqual(check.main(["--rootfs", str(self.root)]), 0)
+
+    def test_test_ca_in_update_engine_store_fails(self) -> None:
+        (self.root / "usr/share/chromeos-ca-certificates/ota-test.pem").write_bytes(pem(fake_der(check.TEST_CA_COMMON_NAME)))
+        problems = check.scan_rootfs(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("chromeos-ca-certificates/ota-test.pem", problems[0])
+        self.assertEqual(check.main(["--rootfs", str(self.root)]), 1)
+
+    def test_test_ca_inside_a_bundle_fails(self) -> None:
+        bundle = pem(fake_der("Real Public Root CA")) + pem(fake_der(check.TEST_CA_COMMON_NAME))
+        (self.root / "etc/ssl/certs/ca-certificates.crt").write_bytes(bundle)
+        self.assertTrue(any("ca-certificates.crt" in p for p in check.scan_rootfs(self.root)))
+
+    def test_raw_der_test_ca_fails(self) -> None:
+        (self.root / "etc/ssl/certs/ota.der").write_bytes(fake_der(check.TEST_CA_COMMON_NAME))
+        self.assertTrue(any("ota.der" in p for p in check.scan_rootfs(self.root)))
+
+    def test_hash_symlink_is_resolved_inside_the_rootfs(self) -> None:
+        store = self.root / "usr/share/chromeos-ca-certificates"
+        hidden = self.root / "opt/hidden"
+        hidden.mkdir(parents=True)
+        (hidden / "ca.pem").write_bytes(pem(fake_der(check.TEST_CA_COMMON_NAME)))
+        # Absolute target: must be re-rooted at the image root, not followed on the host.
+        os.symlink("/opt/hidden/ca.pem", store / "deadbeef.0")
+        self.assertTrue(any("deadbeef.0" in p for p in check.scan_rootfs(self.root)))
+
+    def test_fingerprint_match_fails_even_without_the_name(self) -> None:
+        der = fake_der("Innocuous Looking CA")
+        (self.root / "etc/ssl/certs/x.pem").write_bytes(pem(der))
+        fp = hashlib.sha256(der).hexdigest()
+        colon_fp = ":".join(fp[i : i + 2] for i in range(0, len(fp), 2)).upper()
+        self.assertEqual(check.scan_rootfs(self.root), [])
+        self.assertTrue(check.scan_rootfs(self.root, {colon_fp}))
+
+    def test_hosts_override_fails_but_comments_do_not(self) -> None:
+        hosts = self.root / "etc/hosts"
+        hosts.write_text("127.0.0.1 localhost\n# 10.0.2.100 offutt.ca\n", encoding="utf-8")
+        self.assertEqual(check.scan_rootfs(self.root), [])
+        hosts.write_text("127.0.0.1 localhost\n10.0.2.100 offutt.ca\n", encoding="utf-8")
+        self.assertTrue(any("etc/hosts:2" in p for p in check.scan_rootfs(self.root)))
+        hosts.write_text("10.0.2.100 updates WWW.Offutt.CA.\n", encoding="utf-8")
+        self.assertTrue(check.scan_rootfs(self.root))
+        hosts.write_text("10.0.2.100 notoffutt.ca\n", encoding="utf-8")
+        self.assertEqual(check.scan_rootfs(self.root), [])
+
+    def test_dangling_and_looping_links_are_ignored_not_crashing(self) -> None:
+        store = self.root / "etc/ssl/certs"
+        os.symlink("/does/not/exist.pem", store / "dangling.0")
+        os.symlink("loop-b", store / "loop-a")
+        os.symlink("loop-a", store / "loop-b")
+        self.assertEqual(check.scan_rootfs(self.root), [])
+
+    def test_non_rootfs_directory_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as empty:
+            self.assertEqual(check.main(["--rootfs", empty]), 2)
+
+
+class VerifyRepoGuardTests(unittest.TestCase):
+    def test_repo_overlay_has_no_ota_test_overrides(self) -> None:
+        verify = _load(VERIFY_REPO, "verify_repo_for_ota_guard")
+        errors: list[str] = []
+        verify.check_no_ota_test_overrides(errors)
+        self.assertEqual(errors, [])
+
+    def test_guard_flags_committed_overrides(self) -> None:
+        verify = _load(VERIFY_REPO, "verify_repo_for_ota_guard_neg")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp)
+            files = fake_repo / "overlay-amd64-titanium/chromeos-base/x/files"
+            files.mkdir(parents=True)
+            (files / "hosts").write_text("10.0.2.100 offutt.ca\n", encoding="utf-8")
+            (files / "titaniumos-ota-test-ca.pem").write_text("x", encoding="utf-8")
+            (files / "ca.pem").write_bytes(pem(fake_der("TitaniumOS OTA Test CA")))
+            (files / "update_engine.conf").write_text("AUSERVER=https://offutt.ca/service/update2\n", encoding="utf-8")
+            verify.REPO_ROOT = fake_repo
+            errors: list[str] = []
+            verify.check_no_ota_test_overrides(errors)
+        joined = "\n".join(errors)
+        self.assertEqual(len(errors), 3, joined)
+        self.assertIn("files/hosts", joined)
+        self.assertIn("titaniumos-ota-test-ca.pem", joined)
+        self.assertIn("files/ca.pem", joined)
+        self.assertNotIn("update_engine.conf", joined)
+
+    def test_cli_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "etc").mkdir()
+            (root / "etc/hosts").write_text("10.0.2.100 offutt.ca\n", encoding="utf-8")
+            res = subprocess.run([sys.executable, str(CHECK_SCRIPT), "--rootfs", str(root)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("SECURITY ERROR", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import re
 import shutil
@@ -797,6 +799,33 @@ def check_patch_series_docs(errors: list[str]) -> None:
                 errors.append(f"docs/ARCHITECTURE.md does not document {name}")
 
 
+def check_no_ota_test_overrides(errors: list[str]) -> None:
+    """The dev-only OTA test CA and offutt.ca hosts override must never be committed to the overlay
+    (docs/OTA-E2E-TEST-DESIGN.md section 2). The harness generates both at build time."""
+    overlay = REPO_ROOT / "overlay-amd64-titanium"
+    marker = b"TitaniumOS OTA Test CA"
+    hosts_override = re.compile(rb"^\s*[0-9A-Fa-f:.]+\s+(?:\S+\s+)*(?:[\w.-]+\.)?offutt\.ca\.?(?:\s|$)", re.MULTILINE)
+    for path in sorted(overlay.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if "ota-test-ca" in path.name.lower():
+            errors.append(f"{rel}: OTA test CA files must not be committed to the overlay")
+            continue
+        data = path.read_bytes()
+        decoded = b""
+        if b"-----BEGIN" in data and b"CERTIFICATE-----" in data:
+            for block in re.findall(rb"-----BEGIN [A-Z ]*CERTIFICATE-----(.+?)-----END", data, re.DOTALL):
+                try:
+                    decoded += base64.b64decode(b"".join(block.split()), validate=True)
+                except (binascii.Error, ValueError):
+                    pass
+        if marker in data or marker in decoded:
+            errors.append(f"{rel}: contains the OTA test CA name; it must only exist in the dev test harness")
+        if hosts_override.search(data):
+            errors.append(f"{rel}: maps offutt.ca in a hosts-style line; update pinning must resolve the real host")
+
+
 def main() -> int:
     errors: list[str] = []
     check_required_files(errors)
@@ -812,6 +841,7 @@ def main() -> int:
     check_pqc_defenses(errors)
     check_signing_key_strength(errors)
     check_patch_series_docs(errors)
+    check_no_ota_test_overrides(errors)
 
     if errors:
         for err in errors:
@@ -819,7 +849,7 @@ def main() -> int:
         print(f"Verification failed with {len(errors)} error(s).", file=sys.stderr)
         return 1
 
-    print("[OK] TitaniumOS repository verification passed (JSON policies, GN args, XML manifest, Kconfig, masks/profiles, scripts, Offutt pinning, firewall, PQC, signing key strength, patch SERIES/docs parity).")
+    print("[OK] TitaniumOS repository verification passed (JSON policies, GN args, XML manifest, Kconfig, masks/profiles, scripts, Offutt pinning, firewall, PQC, signing key strength, patch SERIES/docs parity, no OTA test overrides).")
     return 0
 
 
