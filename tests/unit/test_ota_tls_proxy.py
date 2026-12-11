@@ -91,6 +91,17 @@ class ProxyTests(unittest.TestCase):
         self.assertIn(b"200", data.split(b"\r\n", 1)[0])
         self.assertIn(b'"path":"/service/update2"', data)
 
+    def test_strict_openssl_eof_receives_close_notify(self) -> None:
+        ctx = self._client_ctx()
+        ctx.options &= ~getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as raw:
+            with ctx.wrap_socket(raw, server_hostname="offutt.ca") as tls:
+                tls.sendall(b"GET /payloads/test.bin HTTP/1.1\r\nHost: offutt.ca\r\nConnection: close\r\n\r\n")
+                data = b""
+                while chunk := tls.recv(4096):
+                    data += chunk
+        self.assertIn(b"200", data.split(b"\r\n", 1)[0])
+
     def test_leaf_is_only_valid_for_offutt_ca(self) -> None:
         with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as raw:
             with self.assertRaises(ssl.SSLCertVerificationError):
