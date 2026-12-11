@@ -1,3 +1,142 @@
+diff --git a/update_engine/common/constants.cc b/update_engine/common/constants.cc
+index 4706cbbe..8ca6132b 100644
+--- a/update_engine/common/constants.cc
++++ b/update_engine/common/constants.cc
+@@ -96,6 +96,9 @@ const char kPrefsUpdateStateNextDataOffset[] = "update-state-next-data-offset";
+ const char kPrefsUpdateStateNextOperation[] = "update-state-next-operation";
+ const char kPrefsUpdateStatePayloadIndex[] = "update-state-payload-index";
+ const char kPrefsUpdateStateSHA256Context[] = "update-state-sha-256-context";
++// TitaniumOS: running SHA-512 of the payload, checked against Offutt's signed OffuttSha512.
++const char kPrefsUpdateStateOffuttSHA512Context[] =
++    "update-state-offutt-sha-512-context";
+ const char kPrefsUpdateStateSignatureBlob[] = "update-state-signature-blob";
+ const char kPrefsUpdateStateSignedSHA256Context[] =
+     "update-state-signed-sha-256-context";
+diff --git a/update_engine/common/constants.h b/update_engine/common/constants.h
+index 7e2a1e44..a42cb86e 100644
+--- a/update_engine/common/constants.h
++++ b/update_engine/common/constants.h
+@@ -98,6 +98,7 @@ extern const char kPrefsUpdateStateNextDataOffset[];
+ extern const char kPrefsUpdateStateNextOperation[];
+ extern const char kPrefsUpdateStatePayloadIndex[];
+ extern const char kPrefsUpdateStateSHA256Context[];
++extern const char kPrefsUpdateStateOffuttSHA512Context[];
+ extern const char kPrefsUpdateStateSignatureBlob[];
+ extern const char kPrefsUpdateStateSignedSHA256Context[];
+ extern const char kPrefsUpdateBootTimestampStart[];
+diff --git a/update_engine/common/hash_calculator.cc b/update_engine/common/hash_calculator.cc
+index a71146a8..fec56933 100644
+--- a/update_engine/common/hash_calculator.cc
++++ b/update_engine/common/hash_calculator.cc
+@@ -108,4 +108,34 @@ bool HashCalculator::SetContext(const string& context) {
+   return true;
+ }
+ 
++Sha512HashCalculator::Sha512HashCalculator() {
++  valid_ = (SHA512_Init(&ctx_) == 1);
++  LOG_IF(ERROR, !valid_) << "SHA512_Init failed";
++}
++
++bool Sha512HashCalculator::Update(const void* data, size_t length) {
++  TEST_AND_RETURN_FALSE(valid_);
++  TEST_AND_RETURN_FALSE(raw_hash_.empty());
++  TEST_AND_RETURN_FALSE(SHA512_Update(&ctx_, data, length) == 1);
++  return true;
++}
++
++bool Sha512HashCalculator::Finalize() {
++  TEST_AND_RETURN_FALSE(valid_);
++  TEST_AND_RETURN_FALSE(raw_hash_.empty());
++  raw_hash_.resize(SHA512_DIGEST_LENGTH);
++  TEST_AND_RETURN_FALSE(SHA512_Final(raw_hash_.data(), &ctx_) == 1);
++  return true;
++}
++
++string Sha512HashCalculator::GetContext() const {
++  return string(reinterpret_cast<const char*>(&ctx_), sizeof(ctx_));
++}
++
++bool Sha512HashCalculator::SetContext(const string& context) {
++  TEST_AND_RETURN_FALSE(context.size() == sizeof(ctx_));
++  memcpy(&ctx_, context.data(), sizeof(ctx_));
++  return true;
++}
++
+ }  // namespace chromeos_update_engine
+diff --git a/update_engine/common/hash_calculator.h b/update_engine/common/hash_calculator.h
+index 36f1fad0..08d6366e 100644
+--- a/update_engine/common/hash_calculator.h
++++ b/update_engine/common/hash_calculator.h
+@@ -77,6 +77,28 @@ class HashCalculator {
+   SHA256_CTX ctx_;
+ };
+ 
++// TitaniumOS: streaming SHA-512 used to check a downloaded payload against the SHA-512 that Offutt
++// signs with ML-DSA-87 (OffuttSha512). Same contract as HashCalculator, including Get/SetContext so
++// the check survives a resumed download.
++class Sha512HashCalculator {
++ public:
++  Sha512HashCalculator();
++  Sha512HashCalculator(const Sha512HashCalculator&) = delete;
++  Sha512HashCalculator& operator=(const Sha512HashCalculator&) = delete;
++
++  bool Update(const void* data, size_t length);
++  bool Finalize();
++  // Empty until Finalize() succeeds.
++  const brillo::Blob& raw_hash() const { return raw_hash_; }
++  std::string GetContext() const;
++  bool SetContext(const std::string& context);
++
++ private:
++  brillo::Blob raw_hash_;
++  bool valid_;
++  SHA512_CTX ctx_;
++};
++
+ }  // namespace chromeos_update_engine
+ 
+ #endif  // UPDATE_ENGINE_COMMON_HASH_CALCULATOR_H_
+diff --git a/update_engine/common/hash_calculator_unittest.cc b/update_engine/common/hash_calculator_unittest.cc
+index 34c190e6..49ea0989 100644
+--- a/update_engine/common/hash_calculator_unittest.cc
++++ b/update_engine/common/hash_calculator_unittest.cc
+@@ -141,4 +141,36 @@ TEST_F(HashCalculatorTest, AbortTest) {
+   }
+ }
+ 
++// TitaniumOS: Sha512HashCalculator (Offutt SHA-512 payload check, gap list F6).
++TEST_F(HashCalculatorTest, Sha512KnownAnswerTest) {
++  // FIPS 180-4 example: SHA-512("abc").
++  const uint8_t kExpected[] = {0xdd, 0xaf, 0x35, 0xa1, 0x93, 0x61, 0x7a, 0xba, 0xcc, 0x41, 0x73, 0x49, 0xae, 0x20, 0x41, 0x31, 0x12, 0xe6, 0xfa, 0x4e, 0x89, 0xa9, 0x7e, 0xa2, 0x0a, 0x9e, 0xee, 0xe6, 0x4b, 0x55, 0xd3, 0x9a, 0x21, 0x92, 0x99, 0x2a, 0x27, 0x4f, 0xc1, 0xa8, 0x36, 0xba, 0x3c, 0x23, 0xa3, 0xfe, 0xeb, 0xbd, 0x45, 0x4d, 0x44, 0x23, 0x64, 0x3c, 0xe8, 0x0e, 0x2a, 0x9a, 0xc9, 0x4f, 0xa5, 0x4c, 0xa4, 0x9f};
++  Sha512HashCalculator calc;
++  EXPECT_TRUE(calc.raw_hash().empty());
++  calc.Update("abc", 3);
++  EXPECT_TRUE(calc.Finalize());
++  EXPECT_EQ(brillo::Blob(std::begin(kExpected), std::end(kExpected)),
++            calc.raw_hash());
++  // No updates or second Finalize() after finalizing.
++  EXPECT_FALSE(calc.Update("x", 1));
++  EXPECT_FALSE(calc.Finalize());
++}
++
++TEST_F(HashCalculatorTest, Sha512ContextResumeTest) {
++  const uint8_t kExpected[] = {0x30, 0x9e, 0xcc, 0x48, 0x9c, 0x12, 0xd6, 0xeb, 0x4c, 0xc4, 0x0f, 0x50, 0xc9, 0x02, 0xf2, 0xb4, 0xd0, 0xed, 0x77, 0xee, 0x51, 0x1a, 0x7c, 0x7a, 0x9b, 0xcd, 0x3c, 0xa8, 0x6d, 0x4c, 0xd8, 0x6f, 0x98, 0x9d, 0xd3, 0x5b, 0xc5, 0xff, 0x49, 0x96, 0x70, 0xda, 0x34, 0x25, 0x5b, 0x45, 0xb0, 0xcf, 0xd8, 0x30, 0xe8, 0x1f, 0x60, 0x5d, 0xcf, 0x7d, 0xc5, 0x54, 0x2e, 0x93, 0xae, 0x9c, 0xd7, 0x6f};
++  Sha512HashCalculator first;
++  first.Update("hello ", 6);
++  const std::string context = first.GetContext();
++
++  Sha512HashCalculator resumed;
++  EXPECT_TRUE(resumed.SetContext(context));
++  resumed.Update("world", 5);
++  EXPECT_TRUE(resumed.Finalize());
++  EXPECT_EQ(brillo::Blob(std::begin(kExpected), std::end(kExpected)),
++            resumed.raw_hash());
++
++  Sha512HashCalculator bad;
++  EXPECT_FALSE(bad.SetContext("short"));
++}
++
+ }  // namespace chromeos_update_engine
 diff --git a/update_engine/common/platform_constants.h b/update_engine/common/platform_constants.h
 index febed4ed..f454a822 100644
 --- a/update_engine/common/platform_constants.h
@@ -13,7 +152,7 @@ index febed4ed..f454a822 100644
  // Path to the location of the zip archive file that contains PEM encoded X509
  // certificates. e.g. 'system/etc/security/otacerts.zip'.
 diff --git a/update_engine/cros/image_properties_chromeos.cc b/update_engine/cros/image_properties_chromeos.cc
-index 2dc1f7ab..8e5356c4 100644
+index 2dc1f7ab..ff1f0e79 100644
 --- a/update_engine/cros/image_properties_chromeos.cc
 +++ b/update_engine/cros/image_properties_chromeos.cc
 @@ -32,7 +32,8 @@ constexpr char kLsbReleaseIsPowerwashAllowedKey[] =
@@ -71,7 +210,7 @@ index 2dc1f7ab..8e5356c4 100644
        GetStringWithDefault(lsb_release, kLsbReleaseBuilderPath, "");
    // Build fingerprint not used in Chrome OS.
 diff --git a/update_engine/cros/omaha_parser_data.cc b/update_engine/cros/omaha_parser_data.cc
-index 6b97aef4..c9165603 100644
+index 6b97aef4..4b530472 100644
 --- a/update_engine/cros/omaha_parser_data.cc
 +++ b/update_engine/cros/omaha_parser_data.cc
 @@ -68,6 +68,14 @@ const char kAttrPollInterval[] = "PollInterval";
@@ -90,7 +229,7 @@ index 6b97aef4..c9165603 100644
  // backward compatibility.
  // |postinstall| values.
 diff --git a/update_engine/cros/omaha_parser_data.h b/update_engine/cros/omaha_parser_data.h
-index 63a354a8..4cba9f99 100644
+index 63a354a8..9cbc9d64 100644
 --- a/update_engine/cros/omaha_parser_data.h
 +++ b/update_engine/cros/omaha_parser_data.h
 @@ -65,6 +65,14 @@ extern const char kAttrPollInterval[];
@@ -131,7 +270,7 @@ index 63a354a8..4cba9f99 100644
      std::optional<PostInstallAction> postinstall_action;
  
 diff --git a/update_engine/cros/omaha_parser_xml.cc b/update_engine/cros/omaha_parser_xml.cc
-index 50746d4f..10ddbb1b 100644
+index 50746d4f..1788b836 100644
 --- a/update_engine/cros/omaha_parser_xml.cc
 +++ b/update_engine/cros/omaha_parser_xml.cc
 @@ -101,6 +101,10 @@ void OmahaParserXml::ParserHandlerStart(void* user_data,
@@ -157,7 +296,7 @@ index 50746d4f..10ddbb1b 100644
        data->apps.back().postinstall_action = std::move(action);
      }
 diff --git a/update_engine/cros/omaha_request_action.cc b/update_engine/cros/omaha_request_action.cc
-index 07674e89..8050ea88 100644
+index 07674e89..e516ac2e 100644
 --- a/update_engine/cros/omaha_request_action.cc
 +++ b/update_engine/cros/omaha_request_action.cc
 @@ -6,18 +6,32 @@
@@ -213,7 +352,17 @@ index 07674e89..8050ea88 100644
    auto* update_attempter = system_state->update_attempter();
    bool interactive = params->interactive() || !update_attempter->IsUpdating();
    http_fetcher_->SetHeader(kXGoogleUpdateInteractivity,
-@@ -490,6 +517,448 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
+@@ -365,6 +392,9 @@ bool OmahaRequestAction::ParsePackage(OmahaParserData::App* app,
+     }
+ 
+     out_package.fp = package.fp;
++    if (app->packages.size() == 1) {
++      out_package.offutt_sha512 = app->postinstall_action->offutt_sha512;
++    }
+ 
+     if (i < app->postinstall_action->is_delta_payloads.size()) {
+       out_package.is_delta =
+@@ -490,6 +520,448 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
    }
  }
  
@@ -662,7 +811,7 @@ index 07674e89..8050ea88 100644
  bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
    if (parser_data_.apps.empty()) {
      completer->set_code(ErrorCode::kOmahaResponseInvalid);
-@@ -504,6 +973,15 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -504,6 +976,15 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
                     [&params](const OmahaParserData::App& app) {
                       return app.id == params->GetAppId();
                     });
@@ -678,7 +827,7 @@ index 07674e89..8050ea88 100644
    if (platform_app == parser_data_.apps.end()) {
      LOG(WARNING) << "Platform App is missing.";
    } else {
-@@ -585,6 +1063,20 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -585,6 +1066,20 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
      }
    }
  
@@ -699,7 +848,7 @@ index 07674e89..8050ea88 100644
    return true;
  }
  
-@@ -807,15 +1299,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
+@@ -807,15 +1302,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
      return;
    }
  
@@ -735,6 +884,60 @@ index 7a3d98a3..df07f3e6 100644
  };
  
  }  // namespace chromeos_update_engine
+diff --git a/update_engine/cros/omaha_response.h b/update_engine/cros/omaha_response.h
+index a82147cc..4f2ba177 100644
+--- a/update_engine/cros/omaha_response.h
++++ b/update_engine/cros/omaha_response.h
+@@ -45,6 +45,9 @@ struct OmahaResponse {
+     std::string app_id;
+     // The unique fingerprint value associated with the package.
+     std::string fp;
++    // TitaniumOS: base64 SHA-512 of the payload from OffuttSha512. Bound into the ML-DSA-87
++    // signature checked by VerifyOffuttHybridPqcResponse(); empty when PQC is not required.
++    std::string offutt_sha512;
+   };
+   std::vector<Package> packages;
+ 
+diff --git a/update_engine/cros/omaha_response_handler_action.cc b/update_engine/cros/omaha_response_handler_action.cc
+index 41f91de7..17e70538 100644
+--- a/update_engine/cros/omaha_response_handler_action.cc
++++ b/update_engine/cros/omaha_response_handler_action.cc
+@@ -8,6 +8,7 @@
+ #include <memory>
+ #include <string>
+ 
++#include <base/base64.h>
+ #include <base/logging.h>
+ #include <base/strings/string_number_conversions.h>
+ #include <base/version.h>
+@@ -127,6 +128,17 @@ void OmahaResponseHandlerAction::PerformAction() {
+       completer.set_code(ErrorCode::kOmahaResponseInvalid);
+       return;
+     }
++    brillo::Blob raw_sha512;
++    if (!package.offutt_sha512.empty()) {
++      std::string decoded;
++      if (!base::Base64Decode(package.offutt_sha512, &decoded) ||
++          decoded.size() != 64) {
++        LOG(ERROR) << "Offutt SHA-512 is not a base64 64-byte digest.";
++        completer.set_code(ErrorCode::kOmahaResponseInvalid);
++        return;
++      }
++      raw_sha512.assign(decoded.begin(), decoded.end());
++    }
+     install_plan_.payloads.push_back(
+         {.payload_urls = package.payload_urls,
+          .size = package.size,
+@@ -136,7 +148,8 @@ void OmahaResponseHandlerAction::PerformAction() {
+          .type = package.is_delta ? InstallPayloadType::kDelta
+                                   : InstallPayloadType::kFull,
+          .fp = package.fp,
+-         .app_id = package.app_id});
++         .app_id = package.app_id,
++         .offutt_sha512 = raw_sha512});
+     update_check_response_hash += package.hash + ":";
+     if (params->IsMiniOSAppId(package.app_id)) {
+       install_plan_.switch_minios_slot = true;
 diff --git a/update_engine/cros/platform_constants_chromeos.cc b/update_engine/cros/platform_constants_chromeos.cc
 index 4f475198..fc2d7968 100644
 --- a/update_engine/cros/platform_constants_chromeos.cc
@@ -775,3 +978,139 @@ index 72a7659a..b2a99fbc 100644
      logger -t "${UPSTART_JOB}" "Failed to read flashrom."
      unlink "${recovery_key_tmp}"
      exit 0
+diff --git a/update_engine/payload_consumer/delta_performer.cc b/update_engine/payload_consumer/delta_performer.cc
+index 1ea8af14..a2be841c 100644
+--- a/update_engine/payload_consumer/delta_performer.cc
++++ b/update_engine/payload_consumer/delta_performer.cc
+@@ -267,7 +267,8 @@ bool DeltaPerformer::HandleOpResult(bool op_result,
+ int DeltaPerformer::Close() {
+   int err = -CloseCurrentPartition();
+   LOG_IF(ERROR, !payload_hash_calculator_.Finalize() ||
+-                    !signed_hash_calculator_.Finalize())
++                    !signed_hash_calculator_.Finalize() ||
++                    !offutt_sha512_calculator_.Finalize())
+       << "Unable to finalize the hash.";
+   if (!buffer_.empty()) {
+     LOG(INFO) << "Discarding " << buffer_.size() << " unused downloaded bytes";
+@@ -1681,6 +1682,17 @@ ErrorCode DeltaPerformer::VerifyPayload(
+       ErrorCode::kPayloadHashMismatchError,
+       payload_hash_calculator_.raw_hash() == update_check_response_hash);
+ 
++  // TitaniumOS (gap list F6): the payload must also match the SHA-512 that Offutt signed with
++  // ML-DSA-87, so a SHA-256 collision alone cannot pass.
++  if (payload_ && !payload_->offutt_sha512.empty()) {
++    TEST_AND_RETURN_VAL(ErrorCode::kDownloadPayloadVerificationError,
++                        !offutt_sha512_calculator_.raw_hash().empty());
++    TEST_AND_RETURN_VAL(
++        ErrorCode::kPayloadHashMismatchError,
++        offutt_sha512_calculator_.raw_hash() == payload_->offutt_sha512);
++    LOG(INFO) << "Payload SHA-512 matches the Offutt-signed digest.";
++  }
++
+   // NOLINTNEXTLINE(whitespace/braces)
+   auto [payload_verifier, perform_verification] = CreatePayloadVerifier();
+   if (!perform_verification) {
+@@ -1718,6 +1730,7 @@ void DeltaPerformer::DiscardBuffer(bool do_advance_offset,
+ 
+   // Hash the content.
+   payload_hash_calculator_.Update(buffer_.data(), buffer_.size());
++  offutt_sha512_calculator_.Update(buffer_.data(), buffer_.size());
+   signed_hash_calculator_.Update(buffer_.data(), signed_hash_buffer_size);
+ 
+   // Swap content with an empty vector to ensure that all memory is released.
+@@ -1783,6 +1796,7 @@ bool DeltaPerformer::ResetUpdateProgress(PrefsInterface* prefs, bool quick) {
+     prefs->SetInt64(kPrefsUpdateStateNextDataOffset, -1);
+     prefs->SetInt64(kPrefsUpdateStateNextDataLength, 0);
+     prefs->SetString(kPrefsUpdateStateSHA256Context, "");
++    prefs->SetString(kPrefsUpdateStateOffuttSHA512Context, "");
+     prefs->SetString(kPrefsUpdateStateSignedSHA256Context, "");
+     prefs->SetString(kPrefsUpdateStateSignatureBlob, "");
+     prefs->SetInt64(kPrefsManifestMetadataSize, -1);
+@@ -1808,6 +1822,9 @@ bool DeltaPerformer::CheckpointUpdateProgress(bool force) {
+     ResetUpdateProgress(prefs_, true);
+     TEST_AND_RETURN_FALSE(prefs_->SetString(
+         kPrefsUpdateStateSHA256Context, payload_hash_calculator_.GetContext()));
++    TEST_AND_RETURN_FALSE(
++        prefs_->SetString(kPrefsUpdateStateOffuttSHA512Context,
++                          offutt_sha512_calculator_.GetContext()));
+     TEST_AND_RETURN_FALSE(
+         prefs_->SetString(kPrefsUpdateStateSignedSHA256Context,
+                           signed_hash_calculator_.GetContext()));
+@@ -1871,6 +1888,14 @@ bool DeltaPerformer::PrimeUpdateState() {
+       prefs_->GetString(kPrefsUpdateStateSHA256Context, &hash_context) &&
+       payload_hash_calculator_.SetContext(hash_context));
+ 
++  // Without the SHA-512 state the Offutt check cannot be completed, so refuse to resume and let
++  // the download restart from the beginning.
++  string sha512_context;
++  TEST_AND_RETURN_FALSE(
++      prefs_->GetString(kPrefsUpdateStateOffuttSHA512Context,
++                        &sha512_context) &&
++      offutt_sha512_calculator_.SetContext(sha512_context));
++
+   int64_t manifest_metadata_size = 0;
+   TEST_AND_RETURN_FALSE(
+       prefs_->GetInt64(kPrefsManifestMetadataSize, &manifest_metadata_size) &&
+diff --git a/update_engine/payload_consumer/delta_performer.h b/update_engine/payload_consumer/delta_performer.h
+index 3caf42cb..84b19ce4 100644
+--- a/update_engine/payload_consumer/delta_performer.h
++++ b/update_engine/payload_consumer/delta_performer.h
+@@ -375,6 +375,10 @@ class DeltaPerformer : public FileWriter {
+   // the metadata and doesn't include the payload signature itself.
+   HashCalculator signed_hash_calculator_;
+ 
++  // TitaniumOS: SHA-512 over the same bytes as |payload_hash_calculator_|, compared with
++  // |payload_->offutt_sha512| in VerifyPayload().
++  Sha512HashCalculator offutt_sha512_calculator_;
++
+   // Signatures message blob extracted directly from the payload.
+   std::string signatures_message_data_;
+ 
+diff --git a/update_engine/payload_consumer/delta_performer_integration_test.cc b/update_engine/payload_consumer/delta_performer_integration_test.cc
+index 92918f1b..e4a69f59 100644
+--- a/update_engine/payload_consumer/delta_performer_integration_test.cc
++++ b/update_engine/payload_consumer/delta_performer_integration_test.cc
+@@ -692,6 +692,8 @@ static void ApplyDeltaFile(bool full_kernel,
+       .WillRepeatedly(Return(true));
+   EXPECT_CALL(prefs, SetString(kPrefsUpdateStateSHA256Context, _))
+       .WillRepeatedly(Return(true));
++  EXPECT_CALL(prefs, SetString(kPrefsUpdateStateOffuttSHA512Context, _))
++      .WillRepeatedly(Return(true));
+   EXPECT_CALL(prefs, SetString(kPrefsUpdateStateSignedSHA256Context, _))
+       .WillRepeatedly(Return(true));
+   EXPECT_CALL(prefs, SetString(kPrefsManifestBytes,
+diff --git a/update_engine/payload_consumer/install_plan.cc b/update_engine/payload_consumer/install_plan.cc
+index 44c9d438..0bbc328b 100644
+--- a/update_engine/payload_consumer/install_plan.cc
++++ b/update_engine/payload_consumer/install_plan.cc
+@@ -132,6 +132,7 @@ string InstallPlan::ToString() const {
+             {"metadata_size", base::NumberToString(payload.metadata_size)},
+             {"metadata_signature", payload.metadata_signature},
+             {"hash", base::HexEncode(payload.hash)},
++            {"offutt_sha512", base::HexEncode(payload.offutt_sha512)},
+             {"type", InstallPayloadTypeToString(payload.type)},
+             {"fingerprint", payload.fp},
+             {"app_id", payload.app_id},
+diff --git a/update_engine/payload_consumer/install_plan.h b/update_engine/payload_consumer/install_plan.h
+index f71421a5..2c18730e 100644
+--- a/update_engine/payload_consumer/install_plan.h
++++ b/update_engine/payload_consumer/install_plan.h
+@@ -62,6 +62,9 @@ struct InstallPlan {
+     // apply the payload if true. Will be set by DownloadAction when resuming
+     // multi-payload.
+     bool already_applied = false;
++    // TitaniumOS: SHA-512 of the whole payload signed by Offutt (ML-DSA-87). When non-empty,
++    // DeltaPerformer::VerifyPayload() requires the downloaded bytes to match it.
++    brillo::Blob offutt_sha512;
+ 
+     bool operator==(const Payload& that) const {
+       return payload_urls == that.payload_urls && size == that.size &&
+@@ -69,7 +72,7 @@ struct InstallPlan {
+              metadata_signature == that.metadata_signature &&
+              hash == that.hash && type == that.type &&
+              already_applied == that.already_applied && fp == that.fp &&
+-             app_id == that.app_id;
++             app_id == that.app_id && offutt_sha512 == that.offutt_sha512;
+     }
+   };
+   std::vector<Payload> payloads;
