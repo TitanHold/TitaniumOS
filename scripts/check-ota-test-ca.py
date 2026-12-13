@@ -89,19 +89,48 @@ def scan_ca_store(root: Path, fingerprints: set[str]) -> list[str]:
     problems: list[str] = []
     marker = TEST_CA_COMMON_NAME.encode("utf-8")
     for ca_dir in CA_DIRS:
-        base = root / ca_dir
-        if not base.is_dir():
+        base_rel = PurePosixPath(ca_dir)
+        base = resolve_in_root(root, base_rel)
+        if base is None or not base.is_dir():
             continue
-        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            dirnames.sort()
-            for name in sorted(filenames):
-                entry = Path(dirpath) / name
-                rel = PurePosixPath(entry.relative_to(root).as_posix())
+
+        visited_dirs: set[tuple[int, int]] = set()
+        stack: list[tuple[PurePosixPath, Path]] = [(base_rel, base)]
+        while stack:
+            dir_rel, resolved_dir = stack.pop()
+            try:
+                dir_stat = resolved_dir.stat()
+            except OSError:
+                continue
+            dir_id = (dir_stat.st_dev, dir_stat.st_ino)
+            if dir_id in visited_dirs:
+                continue
+            visited_dirs.add(dir_id)
+
+            try:
+                names = sorted(os.listdir(resolved_dir))
+            except OSError:
+                continue
+
+            subdirs: list[tuple[PurePosixPath, Path]] = []
+            for name in names:
+                rel = dir_rel / name
                 target = resolve_in_root(root, rel)
-                if target is None or not target.is_file():
+                if target is None:
                     continue
-                if target.stat().st_size > MAX_CERT_FILE_BYTES:
-                    problems.append(f"{rel}: certificate file larger than {MAX_CERT_FILE_BYTES} bytes; refusing to trust it unchecked")
+                if target.is_dir():
+                    subdirs.append((rel, target))
+                    continue
+                if not target.is_file():
+                    continue
+                try:
+                    file_size = target.stat().st_size
+                except OSError:
+                    continue
+                if file_size > MAX_CERT_FILE_BYTES:
+                    problems.append(
+                        f"{rel}: certificate file larger than {MAX_CERT_FILE_BYTES} bytes; refusing to trust it unchecked"
+                    )
                     continue
                 data = target.read_bytes()
                 if marker in data:
@@ -109,12 +138,15 @@ def scan_ca_store(root: Path, fingerprints: set[str]) -> list[str]:
                     continue
                 for der in certificate_ders(data):
                     if marker in der:
-                        problems.append(f"{rel}: certificate subject or issuer is the OTA test CA '{TEST_CA_COMMON_NAME}'")
+                        problems.append(
+                            f"{rel}: certificate subject or issuer is the OTA test CA '{TEST_CA_COMMON_NAME}'"
+                        )
                         break
                     digest = hashlib.sha256(der).hexdigest()
                     if digest in fingerprints:
                         problems.append(f"{rel}: certificate matches OTA test CA fingerprint {digest}")
                         break
+            stack.extend(reversed(subdirs))
     return problems
 
 
@@ -154,7 +186,12 @@ def main(argv: list[str] | None = None) -> int:
     if not root.is_dir():
         print(f"ERROR: --rootfs is not a directory: {root}", file=sys.stderr)
         return 2
-    if not any((root / d).is_dir() for d in CA_DIRS) and not (root / "etc").is_dir():
+    has_ca_dir = any(
+        (resolved := resolve_in_root(root, PurePosixPath(d))) is not None and resolved.is_dir()
+        for d in CA_DIRS
+    )
+    etc_dir = resolve_in_root(root, PurePosixPath("etc"))
+    if not has_ca_dir and (etc_dir is None or not etc_dir.is_dir()):
         print(f"ERROR: {root} does not look like a root filesystem (no etc/ or CA store)", file=sys.stderr)
         return 2
     problems = scan_rootfs(root, set(args.fingerprint))
