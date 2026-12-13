@@ -24,12 +24,67 @@ for tool in openssl ssh-keygen; do
   fi
 done
 
-if [[ -d /dev/shm && -w /dev/shm ]]; then
-  tmp="$(mktemp -d /dev/shm/titaniumos-encrypt-keys.XXXXXXXXXX)"
+shm_dir="${TITANIUMOS_SHM_DIR:-/dev/shm}"
+used_shm="false"
+active_tmp_target=""
+if [[ -d "${shm_dir}" && -w "${shm_dir}" ]]; then
+  tmp="$(mktemp -d "${shm_dir%/}/titaniumos-encrypt-keys.XXXXXXXXXX")"
+  used_shm="true"
 else
   tmp="$(mktemp -d)"
+  echo "Warning: /dev/shm is not available; using disk-backed temporary directory ${tmp}" >&2
 fi
-trap 'rm -rf "${tmp}"' EXIT
+
+wipe_tmp_file() {
+  local f="$1"
+  if command -v shred >/dev/null 2>&1; then
+    shred -u "${f}" 2>/dev/null || rm -f "${f}"
+  else
+    local size
+    size="$(wc -c < "${f}" 2>/dev/null | tr -d '[:space:]')"
+    if [[ "${size}" =~ ^[0-9]+$ && "${size}" -gt 0 ]]; then
+      dd if=/dev/urandom of="${f}" bs=1 count="${size}" conv=notrunc 2>/dev/null || true
+    fi
+    sync "${f}" 2>/dev/null || sync || true
+    rm -f "${f}"
+  fi
+}
+
+shred_tmp_tree() {
+  local dir="$1"
+  local entry base
+  for entry in "${dir}"/*; do
+    base="${entry##*/}"
+    if [[ "${base}" == "." || "${base}" == ".." ]]; then
+      continue
+    fi
+    if [[ -L "${entry}" ]]; then
+      rm -f "${entry}"
+    elif [[ -d "${entry}" ]]; then
+      shred_tmp_tree "${entry}"
+    elif [[ -f "${entry}" ]]; then
+      wipe_tmp_file "${entry}"
+    fi
+  done
+}
+
+cleanup_tmp() {
+  local rc=$?
+  if [[ -n "${active_tmp_target:-}" ]]; then
+    rm -f "${active_tmp_target}" || true
+  fi
+  if [[ -n "${tmp:-}" && -d "${tmp}" ]]; then
+    if [[ "${used_shm:-false}" != "true" ]]; then
+      (
+        shopt -s nullglob dotglob
+        shred_tmp_tree "${tmp}"
+      )
+    fi
+    rm -rf "${tmp}"
+  fi
+  return "${rc}"
+}
+trap cleanup_tmp EXIT
 chmod 700 "${tmp}"
 
 read -rsp "Enter old key passphrase (empty if unencrypted): " old_password
@@ -162,11 +217,25 @@ for rel in "${pkcs8_keys[@]}" "offutt/offutt-ed25519.key" "release/id_ecdsa"; do
   staged="${tmp}/${rel}"
   if [[ -f "${staged}" ]]; then
     target="${KEYS_DIR}/${rel}"
+    tmp_target="${target}.enc.tmp.$$"
+    active_tmp_target="${tmp_target}"
+    if ! (
+      cp -f "${staged}" "${tmp_target}" &&
+      chmod 0600 "${tmp_target}" &&
+      [[ -s "${tmp_target}" ]] &&
+      sync
+    ); then
+      rm -f "${tmp_target}"
+      active_tmp_target=""
+      echo "Error: failed to stage encrypted key onto destination filesystem: ${tmp_target}" >&2
+      exit 1
+    fi
     if [[ "${was_unencrypted}" == "true" && -f "${target}" && ! -L "${target}" ]]; then
       wipe_plaintext_file "${target}"
       sanitized_plaintext="true"
     fi
-    mv -f "${staged}" "${target}"
+    mv -f "${tmp_target}" "${target}"
+    active_tmp_target=""
     chmod 0600 "${target}"
   fi
 done

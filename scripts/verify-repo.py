@@ -678,6 +678,11 @@ def check_pqc_defenses(errors: list[str]) -> None:
         "offutt_sha512_calculator_.Update(buffer_.data(), buffer_.size());",
         "offutt_sha512_calculator_.raw_hash() == payload_->offutt_sha512",
         "kPrefsUpdateStateOffuttSHA512Context",
+        "response_.packages.size() != 1",
+        "response_.packages[0].app_id != params->GetAppId()",
+        "!app.packages.empty() || app.postinstall_action.has_value()",
+        "platform_app_count != 1",
+        'u.rfind("https://offutt.ca/", 0) == 0',
     ):
         if token not in patch_text:
             errors.append(f"0002-update-engine-offutt-pinning.patch missing {token}")

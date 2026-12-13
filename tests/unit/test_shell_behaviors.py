@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -467,6 +468,176 @@ class ShellBehaviorTests(unittest.TestCase):
                 check=True,
                 capture_output=True,
             )
+
+    @unittest.skipUnless(shutil.which("openssl") and shutil.which("ssh-keygen"), "requires openssl and ssh-keygen")
+    def test_encrypt_keys_replacement_safety_and_disk_fallback_shred(self) -> None:
+        real_cp = shutil.which("cp")
+        real_mv = shutil.which("mv")
+        real_sync = shutil.which("sync")
+        real_shred = shutil.which("shred")
+        self.assertIsNotNone(real_cp)
+        self.assertIsNotNone(real_mv)
+        self.assertIsNotNone(real_sync)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sample_key = root / "sample_rsa.key"
+            subprocess.run(
+                ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:4096", "-out", str(sample_key)],
+                check=True,
+                capture_output=True,
+            )
+            sample_key_bytes = sample_key.read_bytes()
+
+            def make_rsa_key(path: Path) -> bytes:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(sample_key_bytes)
+                path.chmod(0o600)
+                return sample_key_bytes
+
+            # 1. Stage failure (cp error, empty staged file, and sync error) must preserve plaintext target
+            for mode in ("cp_fail", "cp_empty", "sync_fail"):
+                with self.subTest(failure_mode=mode):
+                    keys_dir = root / f"keys-{mode}"
+                    orig = make_rsa_key(keys_dir / "uefi/db.key")
+                    bin_dir = root / f"bin-{mode}"
+                    bin_dir.mkdir()
+                    if mode == "cp_fail":
+                        cp_script = (
+                            f"#!/usr/bin/env bash\n"
+                            f"if [[ \"${{@: -1}}\" == *.enc.tmp.* ]]; then exit 1; fi\n"
+                            f"exec '{real_cp}' \"$@\"\n"
+                        )
+                    elif mode == "cp_empty":
+                        cp_script = (
+                            f"#!/usr/bin/env bash\n"
+                            f"if [[ \"${{@: -1}}\" == *.enc.tmp.* ]]; then : > \"${{@: -1}}\"; exit 0; fi\n"
+                            f"exec '{real_cp}' \"$@\"\n"
+                        )
+                    else:
+                        cp_script = f"#!/usr/bin/env bash\nexec '{real_cp}' \"$@\"\n"
+                    (bin_dir / "cp").write_text(cp_script, encoding="utf-8")
+                    (bin_dir / "cp").chmod(0o755)
+                    sync_script = "#!/usr/bin/env bash\nexit 1\n" if mode == "sync_fail" else f"#!/usr/bin/env bash\nexec '{real_sync}' \"$@\"\n"
+                    (bin_dir / "sync").write_text(sync_script, encoding="utf-8")
+                    (bin_dir / "sync").chmod(0o755)
+
+                    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+                    res = subprocess.run(
+                        ["bash", str(ENC_KEYS_SH), str(keys_dir)],
+                        input="\nSafePass123!\nSafePass123!\n",
+                        text=True,
+                        env=env,
+                        capture_output=True,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertEqual((keys_dir / "uefi/db.key").read_bytes(), orig)
+                    self.assertEqual(list((keys_dir / "uefi").glob("*.enc.tmp.*")), [])
+
+            # 2. Successful replacement must stage -> sync -> wipe plaintext -> atomic mv -> 0600
+            keys_ok = root / "keys-ok"
+            make_rsa_key(keys_ok / "uefi/db.key")
+            ops_log = root / "ops.log"
+            bin_ok = root / "bin-ok"
+            bin_ok.mkdir()
+            (bin_ok / "cp").write_text(
+                f"#!/usr/bin/env bash\necho \"cp $*\" >> '{ops_log}'\nexec '{real_cp}' \"$@\"\n",
+                encoding="utf-8",
+            )
+            (bin_ok / "sync").write_text(
+                f"#!/usr/bin/env bash\necho \"sync\" >> '{ops_log}'\nexec '{real_sync}' \"$@\"\n",
+                encoding="utf-8",
+            )
+            (bin_ok / "mv").write_text(
+                f"#!/usr/bin/env bash\necho \"mv $*\" >> '{ops_log}'\nexec '{real_mv}' \"$@\"\n",
+                encoding="utf-8",
+            )
+            for tool in ("cp", "sync", "mv"):
+                (bin_ok / tool).chmod(0o755)
+            if real_shred:
+                (bin_ok / "shred").write_text(
+                    f"#!/usr/bin/env bash\necho \"shred $*\" >> '{ops_log}'\nexec '{real_shred}' \"$@\"\n",
+                    encoding="utf-8",
+                )
+                (bin_ok / "shred").chmod(0o755)
+
+            subprocess.run(
+                ["bash", str(ENC_KEYS_SH), str(keys_ok)],
+                input="\nSafePass123!\nSafePass123!\n",
+                text=True,
+                env={**os.environ, "PATH": f"{bin_ok}:{os.environ.get('PATH', '')}"},
+                check=True,
+                capture_output=True,
+            )
+            ops = ops_log.read_text(encoding="utf-8").splitlines()
+            cp_idx = next(i for i, l in enumerate(ops) if l.startswith("cp ") and ".enc.tmp." in l)
+            sync_idx = next(i for i, l in enumerate(ops) if i > cp_idx and l == "sync")
+            mv_idx = next(i for i, l in enumerate(ops) if l.startswith("mv ") and ".enc.tmp." in l)
+            self.assertLess(cp_idx, sync_idx)
+            self.assertLess(sync_idx, mv_idx)
+            if real_shred:
+                shred_idx = next(i for i, l in enumerate(ops) if l.startswith("shred ") and "uefi/db.key" in l)
+                self.assertLess(sync_idx, shred_idx)
+                self.assertLess(shred_idx, mv_idx)
+            self.assertEqual(stat.S_IMODE((keys_ok / "uefi/db.key").stat().st_mode), 0o600)
+            self.assertEqual(list((keys_ok / "uefi").glob("*.enc.tmp.*")), [])
+            subprocess.run(
+                ["openssl", "pkey", "-in", str(keys_ok / "uefi/db.key"), "-passin", "pass:SafePass123!", "-noout"],
+                check=True,
+                capture_output=True,
+            )
+
+            # 3. Unavailable /dev/shm warns on stderr and EXIT trap shreds regular files in disk tmp even on failure
+            if real_shred:
+                disk_tmp = root / "disk-tmp"
+                disk_tmp.mkdir()
+                unwritable_shm = root / "no-shm"
+                if hasattr(os, "geteuid") and os.geteuid() != 0:
+                    unwritable_shm.mkdir()
+                    unwritable_shm.chmod(0o555)
+                shred_log = root / "shred_fallback.log"
+                bin_shm = root / "bin-shm"
+                bin_shm.mkdir()
+                (bin_shm / "shred").write_text(
+                    f"#!/usr/bin/env bash\necho \"$*\" >> '{shred_log}'\nexec '{real_shred}' \"$@\"\n",
+                    encoding="utf-8",
+                )
+                (bin_shm / "shred").chmod(0o755)
+                (bin_shm / "ssh-keygen").write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+                (bin_shm / "ssh-keygen").chmod(0o755)
+
+                keys_fb = root / "keys-fb"
+                orig_db = make_rsa_key(keys_fb / "uefi/db.key")
+                (keys_fb / "release").mkdir(parents=True)
+                subprocess.run(
+                    ["ssh-keygen", "-q", "-t", "ecdsa", "-b", "521", "-N", "", "-f", str(keys_fb / "release/id_ecdsa")],
+                    check=True,
+                    capture_output=True,
+                )
+
+                fb_env = {
+                    **os.environ,
+                    "PATH": f"{bin_shm}:{os.environ.get('PATH', '')}",
+                    "TITANIUMOS_SHM_DIR": str(unwritable_shm),
+                    "TMPDIR": str(disk_tmp),
+                }
+                fb_res = subprocess.run(
+                    ["bash", str(ENC_KEYS_SH), str(keys_fb)],
+                    input="\nDiskFallback1!\nDiskFallback1!\n",
+                    text=True,
+                    env=fb_env,
+                    capture_output=True,
+                )
+                if unwritable_shm.exists():
+                    unwritable_shm.chmod(0o755)
+                self.assertNotEqual(fb_res.returncode, 0)
+                self.assertIn("Warning: /dev/shm is not available; using disk-backed temporary directory", fb_res.stderr)
+                shredded = shred_log.read_text(encoding="utf-8")
+                self.assertIn(f"{disk_tmp}/", shredded)
+                self.assertIn("uefi/db.key", shredded)
+                self.assertIn("release/id_ecdsa", shredded)
+                self.assertEqual(list(disk_tmp.iterdir()), [])
+                self.assertEqual((keys_fb / "uefi/db.key").read_bytes(), orig_db)
 
 
 if __name__ == "__main__":

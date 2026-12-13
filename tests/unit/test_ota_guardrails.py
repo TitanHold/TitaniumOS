@@ -133,6 +133,47 @@ class RootfsCheckTests(unittest.TestCase):
         os.symlink("loop-a", store / "loop-b")
         self.assertEqual(check.scan_rootfs(self.root), [])
 
+    @unittest.skipUnless(STRICT or _can_symlink(), "os.symlink requires symlink privilege on Windows")
+    def test_absolute_symlink_ca_dir_resolves_inside_rootfs(self) -> None:
+        self.assertFalse(Path("/real_ca_dir").exists())
+        shutil.rmtree(self.root / "usr/share/chromeos-ca-certificates")
+        real_ca_dir = self.root / "real_ca_dir"
+        real_ca_dir.mkdir()
+        (real_ca_dir / "real-root.pem").write_bytes(pem(fake_der("Real Public Root CA")))
+        os.symlink("/real_ca_dir", self.root / "usr/share/chromeos-ca-certificates")
+        self.assertEqual(check.scan_rootfs(self.root), [])
+        self.assertEqual(check.main(["--rootfs", str(self.root)]), 0)
+
+        (real_ca_dir / "ota-test.pem").write_bytes(pem(fake_der(check.TEST_CA_COMMON_NAME)))
+        problems = check.scan_rootfs(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("usr/share/chromeos-ca-certificates/ota-test.pem", problems[0])
+        self.assertEqual(check.main(["--rootfs", str(self.root)]), 1)
+
+        with tempfile.TemporaryDirectory() as etc_td:
+            etc_root = Path(etc_td)
+            real_etc = etc_root / "real_etc"
+            (real_etc / "ssl/certs").mkdir(parents=True)
+            (real_etc / "hosts").write_text("127.0.0.1 localhost\n", encoding="utf-8")
+            os.symlink("/real_etc", etc_root / "etc")
+            self.assertEqual(check.main(["--rootfs", str(etc_root)]), 0)
+            (real_etc / "hosts").write_text("10.0.2.100 offutt.ca\n", encoding="utf-8")
+            self.assertEqual(check.main(["--rootfs", str(etc_root)]), 1)
+
+    @unittest.skipUnless(STRICT or _can_symlink(), "os.symlink requires symlink privilege on Windows")
+    def test_symlinked_subdirectory_inside_ca_store_is_caught(self) -> None:
+        extra = self.root / "opt/extra-certs"
+        extra.mkdir(parents=True)
+        (extra / "test-ca.pem").write_bytes(pem(fake_der(check.TEST_CA_COMMON_NAME)))
+        # Include a directory symlink loop inside the target directory to verify cycle tracking.
+        os.symlink("/etc/ssl/certs", extra / "back-to-certs")
+        os.symlink("/opt/extra-certs", self.root / "etc/ssl/certs/sub")
+
+        problems = check.scan_rootfs(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("etc/ssl/certs/sub/test-ca.pem", problems[0])
+        self.assertEqual(check.main(["--rootfs", str(self.root)]), 1)
+
     def test_non_rootfs_directory_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as empty:
             self.assertEqual(check.main(["--rootfs", empty]), 2)
