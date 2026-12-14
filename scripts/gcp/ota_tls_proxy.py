@@ -98,9 +98,15 @@ def _pump(a: socket.socket, b: socket.socket, idle_timeout: float) -> None:
     sockets = [a, b]
     try:
         while True:
-            readable, _, errored = select.select(sockets, [], sockets, idle_timeout)
-            if errored or not readable:
-                return
+            # Drain any TLS socket that already holds decrypted bytes in OpenSSL's buffer
+            # before blocking in select(), which only watches the raw kernel socket.
+            pending_ready = [s for s in sockets if isinstance(s, ssl.SSLSocket) and s.pending() > 0]
+            if pending_ready:
+                readable = pending_ready
+            else:
+                readable, _, errored = select.select(sockets, [], sockets, idle_timeout)
+                if errored or not readable:
+                    return
             for src in readable:
                 dst = b if src is a else a
                 try:
@@ -120,8 +126,14 @@ def _pump(a: socket.socket, b: socket.socket, idle_timeout: float) -> None:
                     return
                 dst.sendall(data)
                 # TLS may hold more decrypted bytes than select() can see on the raw socket.
-                while isinstance(src, ssl.SSLSocket) and src.pending():
-                    more = src.recv(src.pending())
+                while isinstance(src, ssl.SSLSocket):
+                    avail = src.pending()
+                    if avail <= 0:
+                        break
+                    try:
+                        more = src.recv(min(avail, BUFFER_SIZE))
+                    except (ssl.SSLWantReadError, BlockingIOError):
+                        break
                     if not more:
                         return
                     dst.sendall(more)

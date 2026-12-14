@@ -197,10 +197,15 @@ init_key_passphrase() {
   fi
 
   if [[ "${HAS_KEY_PASSPHRASE}" == "true" ]]; then
-    if [[ -d /dev/shm && -w /dev/shm ]]; then
-      PASS_TMPDIR="$(mktemp -d /dev/shm/titaniumos-pass.XXXXXXXXXX)"
-    else
+    local shm_dir="${TITANIUMOS_SHM_DIR:-/dev/shm}"
+    if [[ -d "${shm_dir}" && -w "${shm_dir}" ]]; then
+      PASS_TMPDIR="$(mktemp -d "${shm_dir%/}/titaniumos-pass.XXXXXXXXXX")"
+    elif [[ "${TITANIUMOS_ALLOW_DISK_TMP:-false}" == "true" ]]; then
       PASS_TMPDIR="$(mktemp -d)"
+      echo "Warning: ${shm_dir} unavailable; using disk-backed temp dir ${PASS_TMPDIR} (TITANIUMOS_ALLOW_DISK_TMP=true)." >&2
+    else
+      echo "Error: ${shm_dir} is not writable; refusing to stage plaintext signing keys/passphrase on disk (set TITANIUMOS_ALLOW_DISK_TMP=true to override)." >&2
+      exit 1
     fi
     chmod 0700 "${PASS_TMPDIR}"
     printf '%s\n' "${key_pass}" > "${PASS_TMPDIR}/passphrase"
