@@ -14,6 +14,7 @@ Exercises the full offutt-ctl -> offutt-server -> ota_tls_proxy -> QEMU guestfwd
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import importlib.util
 import json
@@ -31,6 +32,9 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 APP_ID = "{717A4105-A3D6-46E2-9E41-717A41050001}"
 BOARD = "amd64-titanium"
+CATALOG_MLDSA_CONTEXT = b"offutt-catalog-v2"
+FRESHNESS_MLDSA_CONTEXT = b"offutt-freshness-v1"
+BOUND_PAYLOAD_MLDSA_CONTEXT = b"offutt-payload-pqc-v2"
 
 
 def _load_proxy_mod():
@@ -99,9 +103,12 @@ int main(int argc, char** argv) {
     cache_dir = Path(cros_root) / ".cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix="tios-mldsa-", dir=str(cache_dir)))
+    os.chmod(tmp_dir, 0o700)
     try:
         (tmp_dir / "s.c").write_text(c_src, encoding="utf-8")
-        (tmp_dir / "in.bin").write_bytes(sk_raw + context + message)
+        in_path = tmp_dir / "in.bin"
+        in_path.write_bytes(sk_raw + context + message)
+        os.chmod(in_path, 0o600)
         in_chroot = f"/mnt/host/source/.cache/{tmp_dir.name}"
         sh_cmd = (
             f"x86_64-cros-linux-gnu-clang --sysroot=/build/amd64-titanium -O2 {in_chroot}/s.c -lcrypto -o {in_chroot}/s && "
@@ -114,6 +121,27 @@ int main(int argc, char** argv) {
         return base64.b64encode(sig_bytes).decode("ascii")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def sign_ed25519_openssl(ed25519_key_path: Path, message: bytes) -> str:
+    """Sign `message` with a PKCS#8 Ed25519 private key via the OpenSSL CLI (`-rawin`)."""
+    with tempfile.TemporaryDirectory(prefix="tios-ed25519-") as td:
+        os.chmod(td, 0o700)
+        msg_path = Path(td) / "msg.bin"
+        sig_path = Path(td) / "sig.bin"
+        msg_path.write_bytes(message)
+        subprocess.run(
+            [
+                "openssl", "pkeyutl", "-sign",
+                "-inkey", str(ed25519_key_path),
+                "-rawin",
+                "-in", str(msg_path),
+                "-out", str(sig_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return base64.b64encode(sig_path.read_bytes()).decode("ascii")
 
 
 def build_offutt_v2_pqc_message(
@@ -135,6 +163,152 @@ def build_offutt_v2_pqc_message(
         out.extend(struct.pack("<H", len(fb)))
         out.extend(fb)
     return bytes(out)
+
+
+def build_offutt_freshness_message(app_id: str, board: str, epoch: int, expires_at_unix: int) -> bytes:
+    """Build exact `"offutt-freshness-v1:" || fields || epoch_le(u64) || expires_le(i64)` bytes."""
+    out = bytearray(b"offutt-freshness-v1:")
+    for field in (app_id.strip().upper(), board.strip().lower()):
+        fb = field.encode("utf-8")
+        out.extend(struct.pack("<H", len(fb)))
+        out.extend(fb)
+    out.extend(struct.pack("<Q", int(epoch)))
+    out.extend(struct.pack("<q", int(expires_at_unix)))
+    return bytes(out)
+
+
+def parse_rfc3339_unix(ts: str) -> int:
+    return int(dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp())
+
+
+def mutate_relabelled_catalog(catalog: dict) -> dict:
+    """Move a beta-signed release entry onto the stable channel (keeping beta valid & empty)."""
+    cat = json.loads(json.dumps(catalog))
+    beta = cat["channels"]["beta"]
+    stable = dict(beta)
+    stable["name"] = "stable"
+    cat["channels"]["stable"] = stable
+    cat["channels"]["beta"] = {
+        "name": "beta",
+        "latest_version": None,
+        "min_allowed_version": None,
+        "releases": {},
+    }
+    return cat
+
+
+def mutate_bad_sha512_catalog(
+    catalog: dict,
+    version_n1: str,
+    sign_mldsa_fn,
+    *,
+    epoch: int = 3,
+) -> dict:
+    """Flip the ML-DSA-87-signed SHA-512 digest while keeping SHA-256 and payload bytes intact."""
+    cat = json.loads(json.dumps(catalog))
+    cat["epoch"] = int(epoch)
+    releases = cat["channels"]["stable"]["releases"]
+    if version_n1 not in releases:
+        raise KeyError(f"version {version_n1!r} not found in stable releases: {sorted(releases)}")
+    art = releases[version_n1]["full_payload"]
+    real_sha256 = bytes.fromhex(art["sha256_hex"])
+    real_sha512 = base64.b64decode(art["sha512_b64"])
+    wrong_sha512 = bytes([real_sha512[0] ^ 0xFF]) + real_sha512[1:]
+    pqc_msg = build_offutt_v2_pqc_message(
+        real_sha256,
+        wrong_sha512,
+        int(art["size"]),
+        cat.get("app_id", APP_ID),
+        cat.get("board", BOARD),
+        "stable",
+        version_n1,
+    )
+    art["sha512_b64"] = base64.b64encode(wrong_sha512).decode("ascii")
+    art["sha512_hex"] = wrong_sha512.hex()
+    art["payload_signature_ml_dsa_87"] = sign_mldsa_fn(pqc_msg, BOUND_PAYLOAD_MLDSA_CONTEXT)
+    return cat
+
+
+def resign_catalog_envelope(
+    envelope: dict,
+    catalog: dict,
+    sign_ed25519_fn,
+    sign_mldsa_fn,
+) -> dict:
+    """Re-sign a modified schema-3 catalog envelope (catalog JSON + freshness statement)."""
+    catalog_json = json.dumps(catalog, indent=2)
+    catalog_bytes = catalog_json.encode("utf-8")
+    expires_unix = parse_rfc3339_unix(catalog["expires_at"])
+    fresh_msg = build_offutt_freshness_message(
+        catalog["app_id"],
+        catalog["board"],
+        int(catalog["epoch"]),
+        expires_unix,
+    )
+    updated = dict(envelope)
+    updated["catalog_json"] = catalog_json
+    updated["signature_ed25519"] = sign_ed25519_fn(catalog_bytes)
+    updated["signature_ml_dsa_87"] = sign_mldsa_fn(catalog_bytes, CATALOG_MLDSA_CONTEXT)
+    updated["freshness_signature_ed25519"] = sign_ed25519_fn(fresh_msg)
+    updated["freshness_signature_ml_dsa_87"] = sign_mldsa_fn(fresh_msg, FRESHNESS_MLDSA_CONTEXT)
+    return updated
+
+
+def _prepare_offutt_keys(keys_dir: Path) -> tuple[dict[str, Path], Path | None]:
+    """Return usable Offutt key paths, decrypting encrypted Ed25519/RSA keys in tmpfs if needed."""
+    off = keys_dir / "offutt"
+    paths = {
+        "rsa_key": off / "update-payload-key.pem",
+        "rsa_pub": off / "update-payload-key.pub.pem",
+        "ed_key": off / "offutt-ed25519.key",
+        "ed_pub": off / "offutt-ed25519.pub",
+        "mldsa_key": off / "offutt-mldsa87.key",
+        "mldsa_pub": off / "offutt-mldsa87.pub",
+    }
+    encrypted = [
+        k for k in ("rsa_key", "ed_key")
+        if paths[k].is_file() and "BEGIN ENCRYPTED PRIVATE KEY" in paths[k].read_text(encoding="utf-8", errors="replace")
+    ]
+    if not encrypted:
+        return paths, None
+
+    fd_val = os.environ.get("TITANIUMOS_KEY_PASSPHRASE_FD", "").strip()
+    file_val = os.environ.get("TITANIUMOS_KEY_PASSPHRASE_FILE", "").strip()
+    if fd_val and file_val:
+        raise RuntimeError("Set only one of TITANIUMOS_KEY_PASSPHRASE_FD or TITANIUMOS_KEY_PASSPHRASE_FILE.")
+    if not fd_val and not file_val:
+        raise RuntimeError(f"Encrypted Offutt key(s) {encrypted} require TITANIUMOS_KEY_PASSPHRASE_FILE or _FD.")
+
+    shm_dir = Path(os.environ.get("TITANIUMOS_SHM_DIR", "/dev/shm"))
+    if shm_dir.is_dir() and os.access(shm_dir, os.W_OK):
+        tmp_dir = Path(tempfile.mkdtemp(prefix="tios-ota-keys-", dir=str(shm_dir)))
+    elif os.environ.get("TITANIUMOS_ALLOW_DISK_TMP", "false").lower() == "true":
+        tmp_dir = Path(tempfile.mkdtemp(prefix="tios-ota-keys-"))
+    else:
+        raise RuntimeError(f"{shm_dir} is not writable; refusing to decrypt Offutt signing keys onto disk.")
+    os.chmod(tmp_dir, 0o700)
+    try:
+        if fd_val:
+            pass_bytes = os.read(int(fd_val), 4096).splitlines()[0]
+            pass_file = tmp_dir / "passphrase"
+            pass_file.write_bytes(pass_bytes + b"\n")
+            os.chmod(pass_file, 0o600)
+            passin = f"file:{pass_file}"
+        else:
+            passin = f"file:{file_val}"
+        for k in encrypted:
+            out_path = tmp_dir / paths[k].name
+            subprocess.run(
+                ["openssl", "pkey", "-in", str(paths[k]), "-passin", passin, "-out", str(out_path)],
+                check=True,
+                capture_output=True,
+            )
+            os.chmod(out_path, 0o600)
+            paths[k] = out_path
+        return paths, tmp_dir
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
 
 class GuestSerialAgent:
@@ -266,9 +440,81 @@ class OffuttLocalServer:
             self._log_fh = None
 
 
+def build_init_catalog_cmd(
+    offutt_ctl: str,
+    key_paths: dict[str, Path],
+    catalog_path: Path,
+    ttl_hours: int = 48,
+) -> list[str]:
+    return [
+        offutt_ctl, "init-catalog",
+        "--out", str(catalog_path),
+        "--app-id", APP_ID,
+        "--board", BOARD,
+        "--ed25519-key", str(key_paths["ed_key"]),
+        "--mldsa87-key", str(key_paths["mldsa_key"]),
+        "--mldsa87-pubkey", str(key_paths["mldsa_pub"]),
+        "--rsa-pubkey", str(key_paths["rsa_pub"]),
+        "--ttl-hours", str(ttl_hours),
+    ]
+
+
+def build_publish_cmd(
+    offutt_ctl: str,
+    key_paths: dict[str, Path],
+    catalog_path: Path,
+    storage_dir: Path,
+    payload_path: Path,
+    version: str,
+    channel: str = "stable",
+    ttl_hours: int = 48,
+) -> list[str]:
+    return [
+        offutt_ctl, "publish",
+        "--catalog", str(catalog_path),
+        "--storage-dir", str(storage_dir),
+        "--file", str(payload_path),
+        "--version", version,
+        "--channel", channel,
+        "--rsa-key", str(key_paths["rsa_key"]),
+        "--ed25519-key", str(key_paths["ed_key"]),
+        "--mldsa87-key", str(key_paths["mldsa_key"]),
+        "--mldsa87-pubkey", str(key_paths["mldsa_pub"]),
+        "--ttl-hours", str(ttl_hours),
+    ]
+
+
+def build_refresh_cmd(
+    offutt_ctl: str,
+    key_paths: dict[str, Path],
+    catalog_path: Path,
+    ttl_hours: int = 48,
+) -> list[str]:
+    return [
+        offutt_ctl, "refresh-catalog",
+        "--catalog", str(catalog_path),
+        "--ed25519-key", str(key_paths["ed_key"]),
+        "--mldsa87-key", str(key_paths["mldsa_key"]),
+        "--mldsa87-pubkey", str(key_paths["mldsa_pub"]),
+        "--ttl-hours", str(ttl_hours),
+    ]
+
+
+def _offutt_verify_catalog(offutt_ctl: str, key_paths: dict[str, Path], catalog_path: Path) -> None:
+    subprocess.run(
+        [
+            offutt_ctl, "verify-catalog",
+            "--catalog", str(catalog_path),
+            "--pubkey", str(key_paths["ed_pub"]),
+            "--mldsa87-pubkey", str(key_paths["mldsa_pub"]),
+        ],
+        check=True,
+    )
+
+
 def _offutt_publish(
     offutt_ctl: str,
-    keys_dir: Path,
+    key_paths: dict[str, Path],
     catalog_path: Path,
     storage_dir: Path,
     payload_path: Path,
@@ -277,55 +523,33 @@ def _offutt_publish(
     ttl_hours: int = 48,
 ) -> None:
     if not catalog_path.exists():
-        subprocess.run(
-            [
-                offutt_ctl, "init-catalog",
-                "--out", str(catalog_path),
-                "--app-id", APP_ID,
-                "--board", BOARD,
-                "--ed25519-key", str(keys_dir / "offutt/offutt-ed25519.key"),
-                "--mldsa87-key", str(keys_dir / "offutt/offutt-mldsa87.key"),
-                "--ttl-hours", str(ttl_hours),
-            ],
-            check=True,
-        )
+        subprocess.run(build_init_catalog_cmd(offutt_ctl, key_paths, catalog_path, ttl_hours=ttl_hours), check=True)
     subprocess.run(
-        [
-            offutt_ctl, "publish",
-            "--catalog", str(catalog_path),
-            "--storage-dir", str(storage_dir),
-            "--payload", str(payload_path),
-            "--version", version,
-            "--channel", channel,
-            "--rsa-key", str(keys_dir / "offutt/update-payload-key.pem"),
-            "--ed25519-key", str(keys_dir / "offutt/offutt-ed25519.key"),
-            "--mldsa87-key", str(keys_dir / "offutt/offutt-mldsa87.key"),
-            "--ttl-hours", str(ttl_hours),
-        ],
+        build_publish_cmd(
+            offutt_ctl, key_paths, catalog_path, storage_dir, payload_path,
+            version, channel=channel, ttl_hours=ttl_hours,
+        ),
         check=True,
     )
 
 
-def _offutt_refresh(offutt_ctl: str, keys_dir: Path, catalog_path: Path, ttl_hours: int = 48) -> None:
-    subprocess.run(
-        [
-            offutt_ctl, "refresh-catalog",
-            "--catalog", str(catalog_path),
-            "--ed25519-key", str(keys_dir / "offutt/offutt-ed25519.key"),
-            "--mldsa87-key", str(keys_dir / "offutt/offutt-mldsa87.key"),
-            "--ttl-hours", str(ttl_hours),
-        ],
-        check=True,
-    )
+def _offutt_refresh(offutt_ctl: str, key_paths: dict[str, Path], catalog_path: Path, ttl_hours: int = 48) -> None:
+    subprocess.run(build_refresh_cmd(offutt_ctl, key_paths, catalog_path, ttl_hours=ttl_hours), check=True)
 
 
-def _bump_catalog_to_epoch(offutt_ctl: str, keys_dir: Path, catalog_path: Path, target_epoch: int, ttl_hours: int = 48) -> None:
+def _bump_catalog_to_epoch(
+    offutt_ctl: str,
+    key_paths: dict[str, Path],
+    catalog_path: Path,
+    target_epoch: int,
+    ttl_hours: int = 48,
+) -> None:
     while True:
         outer = json.loads(catalog_path.read_text(encoding="utf-8"))
         inner = json.loads(outer["catalog_json"])
         if int(inner["epoch"]) >= target_epoch:
             return
-        _offutt_refresh(offutt_ctl, keys_dir, catalog_path, ttl_hours=ttl_hours)
+        _offutt_refresh(offutt_ctl, key_paths, catalog_path, ttl_hours=ttl_hours)
 
 
 def _launch_ota_qemu(
@@ -424,11 +648,15 @@ def run_ota_e2e_stage(
 ) -> dict[str, object]:
     proxy_mod = _load_proxy_mod()
     keys_p = Path(keys_dir)
+    key_paths, decrypted_keys_dir = _prepare_offutt_keys(keys_p)
     pki_p = Path(pki_dir)
     work_p = Path(workdir) / "ota-e2e"
     work_p.mkdir(parents=True, exist_ok=True)
     storage_p = work_p / "payloads"
     storage_p.mkdir(parents=True, exist_ok=True)
+
+    sign_ed_fn = lambda msg: sign_ed25519_openssl(key_paths["ed_key"], msg)
+    sign_mldsa_fn = lambda msg, ctx: sign_mldsa87_raw_in_cros_sdk(cros_root, key_paths["mldsa_key"], msg, ctx)
 
     server = OffuttLocalServer(offutt_server, keys_p, storage_p, work_p)
     proxy = proxy_mod.OtaTlsProxy(
@@ -448,61 +676,51 @@ def run_ota_e2e_stage(
     tpm_dir = str(work_p / "swtpm")
     tpm_s = str(work_p / "swtpm/sock")
 
-    subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", image_n, disk_q], check=True)
-    shutil.copy2(ovmf_vars, vars_q)
-
-    # Pre-build the catalogs for all negative & positive checks!
-    cat_downgrade = work_p / "cat_downgrade.json"
-    _offutt_publish(offutt_ctl, keys_p, cat_downgrade, storage_p, Path(payload_n1), version_n, channel="stable", ttl_hours=24)
-
-    cat_relabel = work_p / "cat_relabel.json"
-    _offutt_publish(offutt_ctl, keys_p, cat_relabel, storage_p, Path(payload_n1), version_n1, channel="beta", ttl_hours=24)
-    rel_outer = json.loads(cat_relabel.read_text(encoding="utf-8"))
-    rel_inner = json.loads(rel_outer["catalog_json"])
-    rel_inner["channels"]["stable"] = rel_inner["channels"].pop("beta")
-    rel_inner["channels"]["stable"]["channel"] = "stable"
-    rel_outer["catalog_json"] = json.dumps(rel_inner)
-    cat_relabel.write_text(json.dumps(rel_outer), encoding="utf-8")
-    _offutt_refresh(offutt_ctl, keys_p, cat_relabel, ttl_hours=24)
-
-    cat_valid_n1 = work_p / "cat_valid_n1.json"
-    _offutt_publish(offutt_ctl, keys_p, cat_valid_n1, storage_p, Path(payload_n1), version_n1, channel="stable", ttl_hours=48)
-    _bump_catalog_to_epoch(offutt_ctl, keys_p, cat_valid_n1, target_epoch=5, ttl_hours=48)
-
-    # F6 SHA-512 mismatch catalog: keep real SHA-256 & payload bytes, sign a wrong 64-byte OffuttSha512 with ML-DSA-87!
-    cat_bad_sha512 = work_p / "cat_bad_sha512.json"
-    shutil.copy2(cat_valid_n1, cat_bad_sha512)
-    b512_outer = json.loads(cat_bad_sha512.read_text(encoding="utf-8"))
-    b512_inner = json.loads(b512_outer["catalog_json"])
-    # Reset epoch to 2 so pre-upgrade negative check does not raise device max_epoch above 5
-    b512_inner["epoch"] = 2
-    rel_entry = b512_inner["channels"]["stable"]["releases"][0]
-    art = rel_entry["full_payload"]
-    real_sha256 = bytes.fromhex(art["sha256_hex"])
-    real_sha512 = base64.b64decode(art["sha512_b64"])
-    wrong_sha512 = bytes([real_sha512[0] ^ 0xFF]) + real_sha512[1:]
-    pqc_msg = build_offutt_v2_pqc_message(
-        real_sha256, wrong_sha512, int(art["size"]), APP_ID, BOARD, "stable", version_n1
-    )
-    art["sha512_b64"] = base64.b64encode(wrong_sha512).decode("ascii")
-    art["sha512_hex"] = wrong_sha512.hex()
-    art["signature_ml_dsa_87"] = sign_mldsa87_raw_in_cros_sdk(
-        cros_root, keys_p / "offutt/offutt-mldsa87.key", pqc_msg, b"offutt-payload-pqc-v2"
-    )
-    b512_outer["catalog_json"] = json.dumps(b512_inner)
-    cat_bad_sha512.write_text(json.dumps(b512_outer), encoding="utf-8")
-    _offutt_refresh(offutt_ctl, keys_p, cat_bad_sha512, ttl_hours=48)  # signs envelope at epoch 3 (<= 5)
-
-    # Post-upgrade Epoch rollback catalog: valid N+2 signed at epoch 2 (< persisted epoch 5)!
-    cat_epoch_rollback = work_p / "cat_epoch_rollback.json"
-    _offutt_publish(offutt_ctl, keys_p, cat_epoch_rollback, storage_p, Path(payload_n1), version_n2, channel="stable", ttl_hours=48)
-
     results: dict[str, object] = {}
     tpm_proc = None
     proc = None
     sock = None
     agent = None
     try:
+        subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", image_n, disk_q], check=True)
+        shutil.copy2(ovmf_vars, vars_q)
+
+        # Pre-build and verify every catalog before booting QEMU
+        cat_downgrade = work_p / "cat_downgrade.json"
+        _offutt_publish(offutt_ctl, key_paths, cat_downgrade, storage_p, Path(payload_n1), version_n, channel="stable", ttl_hours=24)
+        _offutt_verify_catalog(offutt_ctl, key_paths, cat_downgrade)
+
+        cat_relabel = work_p / "cat_relabel.json"
+        _offutt_publish(offutt_ctl, key_paths, cat_relabel, storage_p, Path(payload_n1), version_n1, channel="beta", ttl_hours=24)
+        rel_outer = json.loads(cat_relabel.read_text(encoding="utf-8"))
+        rel_inner = mutate_relabelled_catalog(json.loads(rel_outer["catalog_json"]))
+        rel_signed = resign_catalog_envelope(rel_outer, rel_inner, sign_ed_fn, sign_mldsa_fn)
+        cat_relabel.write_text(json.dumps(rel_signed, indent=2) + "\n", encoding="utf-8")
+        _offutt_verify_catalog(offutt_ctl, key_paths, cat_relabel)
+
+        cat_valid_n1 = work_p / "cat_valid_n1.json"
+        _offutt_publish(offutt_ctl, key_paths, cat_valid_n1, storage_p, Path(payload_n1), version_n1, channel="stable", ttl_hours=48)
+        _bump_catalog_to_epoch(offutt_ctl, key_paths, cat_valid_n1, target_epoch=5, ttl_hours=48)
+        _offutt_verify_catalog(offutt_ctl, key_paths, cat_valid_n1)
+
+        # F6 SHA-512 mismatch catalog: keep real SHA-256 & payload bytes, sign a wrong 64-byte OffuttSha512 with ML-DSA-87!
+        cat_bad_sha512 = work_p / "cat_bad_sha512.json"
+        b512_outer = json.loads(cat_valid_n1.read_text(encoding="utf-8"))
+        b512_inner = mutate_bad_sha512_catalog(
+            json.loads(b512_outer["catalog_json"]),
+            version_n1,
+            sign_mldsa_fn,
+            epoch=3,
+        )
+        b512_signed = resign_catalog_envelope(b512_outer, b512_inner, sign_ed_fn, sign_mldsa_fn)
+        cat_bad_sha512.write_text(json.dumps(b512_signed, indent=2) + "\n", encoding="utf-8")
+        _offutt_verify_catalog(offutt_ctl, key_paths, cat_bad_sha512)
+
+        # Post-upgrade Epoch rollback catalog: valid N+2 signed at epoch 2 (< persisted epoch 5)!
+        cat_epoch_rollback = work_p / "cat_epoch_rollback.json"
+        _offutt_publish(offutt_ctl, key_paths, cat_epoch_rollback, storage_p, Path(payload_n1), version_n2, channel="stable", ttl_hours=48)
+        _offutt_verify_catalog(offutt_ctl, key_paths, cat_epoch_rollback)
+
         server.start(cat_downgrade)
         tpm_proc = start_swtpm_fn(tpm_dir, tpm_s)
         proc = _launch_ota_qemu(ovmf_code, vars_q, disk_q, qmp_s, ser_boot1, tty1_s, tpm_s, proxy.port)
@@ -642,3 +860,5 @@ def run_ota_e2e_stage(
         stop_swtpm_fn(tpm_proc)
         proxy.stop()
         server.stop()
+        if decrypted_keys_dir is not None:
+            shutil.rmtree(decrypted_keys_dir, ignore_errors=True)
