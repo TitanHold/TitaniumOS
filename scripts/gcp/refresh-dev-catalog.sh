@@ -71,8 +71,26 @@ for kf in "${OFF}/offutt-ed25519.key" "${OFF}/offutt-ed25519.pub" "${OFF}/offutt
 done
 
 PASS_TMPDIR=""
+wipe_tmp_file() {
+  local f="$1"
+  [[ -f "${f}" ]] || return 0
+  if command -v shred >/dev/null 2>&1; then
+    shred -u "${f}" 2>/dev/null || rm -f "${f}"
+  else
+    local size
+    size="$(wc -c < "${f}" 2>/dev/null | tr -d '[:space:]')"
+    if [[ "${size}" =~ ^[0-9]+$ && "${size}" -gt 0 ]]; then
+      dd if=/dev/urandom of="${f}" bs=65536 count=$(( (size + 65535) / 65536 )) conv=notrunc 2>/dev/null || true
+    fi
+    sync || true
+    rm -f "${f}"
+  fi
+}
+
 cleanup() {
-  if [[ -n "${PASS_TMPDIR}" ]]; then
+  if [[ -n "${PASS_TMPDIR}" && -d "${PASS_TMPDIR}" ]]; then
+    wipe_tmp_file "${PASS_TMPDIR}/offutt-ed25519.key"
+    wipe_tmp_file "${PASS_TMPDIR}/passphrase"
     rm -rf "${PASS_TMPDIR}"
   fi
 }

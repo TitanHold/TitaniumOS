@@ -28,6 +28,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 TEST_CA_COMMON_NAME = "TitaniumOS OTA Test CA"
@@ -94,17 +95,21 @@ def make_test_pki(out_dir: Path, days: int = 2) -> dict[str, Path]:
     return {"ca_cert": ca_crt, "ca_key": ca_key, "leaf_cert": leaf_crt, "leaf_key": leaf_key}
 
 
-def _pump(a: socket.socket, b: socket.socket, idle_timeout: float) -> None:
+def _pump(a: socket.socket, b: socket.socket, idle_timeout: float, max_lifetime: float = 900.0) -> None:
     sockets = [a, b]
+    deadline = time.monotonic() + max_lifetime
     try:
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
             # Drain any TLS socket that already holds decrypted bytes in OpenSSL's buffer
             # before blocking in select(), which only watches the raw kernel socket.
             pending_ready = [s for s in sockets if isinstance(s, ssl.SSLSocket) and s.pending() > 0]
             if pending_ready:
                 readable = pending_ready
             else:
-                readable, _, errored = select.select(sockets, [], sockets, idle_timeout)
+                readable, _, errored = select.select(sockets, [], sockets, min(idle_timeout, remaining))
                 if errored or not readable:
                     return
             for src in readable:
@@ -145,9 +150,10 @@ class OtaTlsProxy:
     """TLS listener that forwards each connection to a plain TCP upstream. Loopback only."""
 
     def __init__(self, listen: tuple[str, int], upstream: tuple[str, int], cert: Path, key: Path,
-                 idle_timeout: float = 120.0, max_connections: int = 32) -> None:
+                 idle_timeout: float = 120.0, max_connections: int = 32, max_lifetime: float = 900.0) -> None:
         self.upstream = upstream
         self.idle_timeout = idle_timeout
+        self.max_lifetime = max_lifetime
         self._slots = threading.BoundedSemaphore(max_connections)
         self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self._ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -156,7 +162,7 @@ class OtaTlsProxy:
         self._sock = socket.socket(family, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind(listen)
-        self._sock.listen(16)
+        self._sock.listen(max(32, max_connections * 2))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -169,7 +175,7 @@ class OtaTlsProxy:
             raw.settimeout(self.idle_timeout)
             with self._ctx.wrap_socket(raw, server_side=True) as tls:
                 with socket.create_connection(self.upstream, timeout=self.idle_timeout) as up:
-                    _pump(tls, up, self.idle_timeout)
+                    _pump(tls, up, self.idle_timeout, max_lifetime=self.max_lifetime)
         except (OSError, ssl.SSLError):
             pass
         finally:
