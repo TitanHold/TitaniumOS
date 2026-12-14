@@ -223,6 +223,12 @@ class OtaE2eStageTests(unittest.TestCase):
         self.assertIn('if args.profile != "dev-autologin":', src)
         self.assertIn("SECURITY ERROR: --ota-e2e is restricted to --profile dev-autologin.", src)
 
+    def test_qemu_launch_avoids_unread_stderr_pipe_and_caches_mldsa_signer(self) -> None:
+        src = STAGE_PY.read_text(encoding="utf-8")
+        self.assertNotIn("stderr=subprocess.PIPE", src)
+        self.assertIn("with MlDsa87CrosSdkSigner(", src)
+        self.assertIn("files_pos = nss_out.find(", src)
+
 
 if __name__ == "__main__":
     unittest.main()

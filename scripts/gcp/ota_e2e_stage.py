@@ -52,11 +52,7 @@ def free_loopback_port() -> int:
         return int(s.getsockname()[1])
 
 
-def sign_mldsa87_raw_in_cros_sdk(cros_root: str, mldsa_key_path: Path, message: bytes, context: bytes) -> str:
-    """Sign `message` with FIPS 204 ML-DSA-87 (`context`) using OpenSSL 3.5 inside cros_sdk."""
-    lines = [ln.strip() for ln in mldsa_key_path.read_text(encoding="utf-8").splitlines() if not ln.startswith("-----")]
-    sk_raw = base64.b64decode("".join(lines))
-    c_src = r"""
+_MLDSA87_SIGNER_C = r"""
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
 #include <openssl/params.h>
@@ -100,27 +96,72 @@ int main(int argc, char** argv) {
   return 0;
 }
 """
-    cache_dir = Path(cros_root) / ".cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    tmp_dir = Path(tempfile.mkdtemp(prefix="tios-mldsa-", dir=str(cache_dir)))
-    os.chmod(tmp_dir, 0o700)
-    try:
-        (tmp_dir / "s.c").write_text(c_src, encoding="utf-8")
-        in_path = tmp_dir / "in.bin"
-        in_path.write_bytes(sk_raw + context + message)
+
+
+class MlDsa87CrosSdkSigner:
+    """Compile the tiny OpenSSL 3.5 ML-DSA-87 signer binary once inside cros_sdk and reuse it."""
+
+    def __init__(self, cros_root: str, mldsa_key_path: Path) -> None:
+        self.cros_root = cros_root
+        lines = [ln.strip() for ln in mldsa_key_path.read_text(encoding="utf-8").splitlines() if not ln.startswith("-----")]
+        self._sk_raw = base64.b64decode("".join(lines))
+        self._tmp_dir: Path | None = None
+        self._compiled = False
+
+    def __enter__(self) -> MlDsa87CrosSdkSigner:
+        cache_dir = Path(self.cros_root) / ".cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        self._tmp_dir = Path(tempfile.mkdtemp(prefix="tios-mldsa-", dir=str(cache_dir)))
+        os.chmod(self._tmp_dir, 0o700)
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._tmp_dir is not None:
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            self._tmp_dir = None
+        self._compiled = False
+
+    def _ensure_compiled(self) -> str:
+        assert self._tmp_dir is not None
+        in_chroot = f"/mnt/host/source/.cache/{self._tmp_dir.name}"
+        if not self._compiled:
+            (self._tmp_dir / "s.c").write_text(_MLDSA87_SIGNER_C, encoding="utf-8")
+            compile_cmd = (
+                f"x86_64-cros-linux-gnu-clang --sysroot=/build/amd64-titanium "
+                f"-O2 {in_chroot}/s.c -lcrypto -o {in_chroot}/s"
+            )
+            subprocess.run(["cros_sdk", "--", "bash", "-c", compile_cmd], cwd=self.cros_root, check=True, capture_output=True)
+            self._compiled = True
+        return in_chroot
+
+    def sign(self, message: bytes, context: bytes) -> str:
+        assert self._tmp_dir is not None
+        in_chroot = self._ensure_compiled()
+        in_path = self._tmp_dir / "in.bin"
+        sig_path = self._tmp_dir / "sig.bin"
+        in_path.write_bytes(self._sk_raw + context + message)
         os.chmod(in_path, 0o600)
-        in_chroot = f"/mnt/host/source/.cache/{tmp_dir.name}"
-        sh_cmd = (
-            f"x86_64-cros-linux-gnu-clang --sysroot=/build/amd64-titanium -O2 {in_chroot}/s.c -lcrypto -o {in_chroot}/s && "
-            f"/build/amd64-titanium/lib64/ld-linux-x86-64.so.2 "
-            f"--library-path /build/amd64-titanium/usr/lib64:/build/amd64-titanium/lib64 "
-            f"{in_chroot}/s {len(sk_raw)} {len(context)} {len(message)} < {in_chroot}/in.bin > {in_chroot}/sig.bin"
-        )
-        subprocess.run(["cros_sdk", "--", "bash", "-c", sh_cmd], cwd=cros_root, check=True, capture_output=True)
-        sig_bytes = (tmp_dir / "sig.bin").read_bytes()
-        return base64.b64encode(sig_bytes).decode("ascii")
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        try:
+            run_cmd = (
+                f"/build/amd64-titanium/lib64/ld-linux-x86-64.so.2 "
+                f"--library-path /build/amd64-titanium/usr/lib64:/build/amd64-titanium/lib64 "
+                f"{in_chroot}/s {len(self._sk_raw)} {len(context)} {len(message)} "
+                f"< {in_chroot}/in.bin > {in_chroot}/sig.bin"
+            )
+            subprocess.run(["cros_sdk", "--", "bash", "-c", run_cmd], cwd=self.cros_root, check=True, capture_output=True)
+            return base64.b64encode(sig_path.read_bytes()).decode("ascii")
+        finally:
+            in_path.unlink(missing_ok=True)
+            sig_path.unlink(missing_ok=True)
+
+
+def sign_mldsa87_raw_in_cros_sdk(cros_root: str, mldsa_key_path: Path, message: bytes, context: bytes) -> str:
+    """Sign `message` with FIPS 204 ML-DSA-87 (`context`) using OpenSSL 3.5 inside cros_sdk."""
+    with MlDsa87CrosSdkSigner(cros_root, mldsa_key_path) as signer:
+        return signer.sign(message, context)
 
 
 def sign_ed25519_openssl(ed25519_key_path: Path, message: bytes) -> str:
@@ -289,7 +330,10 @@ def _prepare_offutt_keys(keys_dir: Path) -> tuple[dict[str, Path], Path | None]:
     os.chmod(tmp_dir, 0o700)
     try:
         if fd_val:
-            pass_bytes = os.read(int(fd_val), 4096).splitlines()[0]
+            pass_lines = os.read(int(fd_val), 4096).splitlines()
+            if not pass_lines or not pass_lines[0]:
+                raise RuntimeError(f"TITANIUMOS_KEY_PASSPHRASE_FD={fd_val} supplied an empty passphrase.")
+            pass_bytes = pass_lines[0]
             pass_file = tmp_dir / "passphrase"
             pass_file.write_bytes(pass_bytes + b"\n")
             os.chmod(pass_file, 0o600)
@@ -561,7 +605,8 @@ def _launch_ota_qemu(
     tty1_sock: str,
     tpm_sock: str,
     tls_port: int,
-) -> subprocess.Popen:
+    stderr_log: str,
+) -> tuple[subprocess.Popen, object]:
     use_kvm = os.path.exists("/dev/kvm")
     for sp in (qmp_sock, tty1_sock):
         if os.path.exists(sp):
@@ -586,7 +631,13 @@ def _launch_ota_qemu(
         "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
         "-device", "tpm-tis,tpmdev=tpm0",
     ]
-    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    stderr_fh = open(stderr_log, "ab")
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_fh)
+    except Exception:
+        stderr_fh.close()
+        raise
+    return proc, stderr_fh
 
 
 def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, timeout: float = 300.0) -> tuple[str, str]:
@@ -656,7 +707,6 @@ def run_ota_e2e_stage(
     storage_p.mkdir(parents=True, exist_ok=True)
 
     sign_ed_fn = lambda msg: sign_ed25519_openssl(key_paths["ed_key"], msg)
-    sign_mldsa_fn = lambda msg, ctx: sign_mldsa87_raw_in_cros_sdk(cros_root, key_paths["mldsa_key"], msg, ctx)
 
     server = OffuttLocalServer(offutt_server, keys_p, storage_p, work_p)
     proxy = proxy_mod.OtaTlsProxy(
@@ -673,57 +723,62 @@ def run_ota_e2e_stage(
     tty1_s = str(work_p / "ota_tty1.sock")
     ser_boot1 = str(Path(out_dir) / "serial-ota-boot1.log")
     ser_boot2 = str(Path(out_dir) / "serial-ota-boot2.log")
+    qemu_err_log = str(Path(out_dir) / "qemu-ota-stderr.log")
     tpm_dir = str(work_p / "swtpm")
     tpm_s = str(work_p / "swtpm/sock")
 
     results: dict[str, object] = {}
     tpm_proc = None
     proc = None
+    qemu_err_fh = None
     sock = None
     agent = None
     try:
         subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", image_n, disk_q], check=True)
         shutil.copy2(ovmf_vars, vars_q)
 
-        # Pre-build and verify every catalog before booting QEMU
-        cat_downgrade = work_p / "cat_downgrade.json"
-        _offutt_publish(offutt_ctl, key_paths, cat_downgrade, storage_p, Path(payload_n1), version_n, channel="stable", ttl_hours=24)
-        _offutt_verify_catalog(offutt_ctl, key_paths, cat_downgrade)
+        # Pre-build and verify every catalog before booting QEMU (compile ML-DSA-87 signer once)
+        with MlDsa87CrosSdkSigner(cros_root, key_paths["mldsa_key"]) as mldsa_signer:
+            sign_mldsa_fn = mldsa_signer.sign
 
-        cat_relabel = work_p / "cat_relabel.json"
-        _offutt_publish(offutt_ctl, key_paths, cat_relabel, storage_p, Path(payload_n1), version_n1, channel="beta", ttl_hours=24)
-        rel_outer = json.loads(cat_relabel.read_text(encoding="utf-8"))
-        rel_inner = mutate_relabelled_catalog(json.loads(rel_outer["catalog_json"]))
-        rel_signed = resign_catalog_envelope(rel_outer, rel_inner, sign_ed_fn, sign_mldsa_fn)
-        cat_relabel.write_text(json.dumps(rel_signed, indent=2) + "\n", encoding="utf-8")
-        _offutt_verify_catalog(offutt_ctl, key_paths, cat_relabel)
+            cat_downgrade = work_p / "cat_downgrade.json"
+            _offutt_publish(offutt_ctl, key_paths, cat_downgrade, storage_p, Path(payload_n1), version_n, channel="stable", ttl_hours=24)
+            _offutt_verify_catalog(offutt_ctl, key_paths, cat_downgrade)
 
-        cat_valid_n1 = work_p / "cat_valid_n1.json"
-        _offutt_publish(offutt_ctl, key_paths, cat_valid_n1, storage_p, Path(payload_n1), version_n1, channel="stable", ttl_hours=48)
-        _bump_catalog_to_epoch(offutt_ctl, key_paths, cat_valid_n1, target_epoch=5, ttl_hours=48)
-        _offutt_verify_catalog(offutt_ctl, key_paths, cat_valid_n1)
+            cat_relabel = work_p / "cat_relabel.json"
+            _offutt_publish(offutt_ctl, key_paths, cat_relabel, storage_p, Path(payload_n1), version_n1, channel="beta", ttl_hours=24)
+            rel_outer = json.loads(cat_relabel.read_text(encoding="utf-8"))
+            rel_inner = mutate_relabelled_catalog(json.loads(rel_outer["catalog_json"]))
+            rel_signed = resign_catalog_envelope(rel_outer, rel_inner, sign_ed_fn, sign_mldsa_fn)
+            cat_relabel.write_text(json.dumps(rel_signed, indent=2) + "\n", encoding="utf-8")
+            _offutt_verify_catalog(offutt_ctl, key_paths, cat_relabel)
 
-        # F6 SHA-512 mismatch catalog: keep real SHA-256 & payload bytes, sign a wrong 64-byte OffuttSha512 with ML-DSA-87!
-        cat_bad_sha512 = work_p / "cat_bad_sha512.json"
-        b512_outer = json.loads(cat_valid_n1.read_text(encoding="utf-8"))
-        b512_inner = mutate_bad_sha512_catalog(
-            json.loads(b512_outer["catalog_json"]),
-            version_n1,
-            sign_mldsa_fn,
-            epoch=3,
-        )
-        b512_signed = resign_catalog_envelope(b512_outer, b512_inner, sign_ed_fn, sign_mldsa_fn)
-        cat_bad_sha512.write_text(json.dumps(b512_signed, indent=2) + "\n", encoding="utf-8")
-        _offutt_verify_catalog(offutt_ctl, key_paths, cat_bad_sha512)
+            cat_valid_n1 = work_p / "cat_valid_n1.json"
+            _offutt_publish(offutt_ctl, key_paths, cat_valid_n1, storage_p, Path(payload_n1), version_n1, channel="stable", ttl_hours=48)
+            _bump_catalog_to_epoch(offutt_ctl, key_paths, cat_valid_n1, target_epoch=5, ttl_hours=48)
+            _offutt_verify_catalog(offutt_ctl, key_paths, cat_valid_n1)
 
-        # Post-upgrade Epoch rollback catalog: valid N+2 signed at epoch 2 (< persisted epoch 5)!
-        cat_epoch_rollback = work_p / "cat_epoch_rollback.json"
-        _offutt_publish(offutt_ctl, key_paths, cat_epoch_rollback, storage_p, Path(payload_n1), version_n2, channel="stable", ttl_hours=48)
-        _offutt_verify_catalog(offutt_ctl, key_paths, cat_epoch_rollback)
+            # F6 SHA-512 mismatch catalog: keep real SHA-256 & payload bytes, sign a wrong 64-byte OffuttSha512 with ML-DSA-87!
+            cat_bad_sha512 = work_p / "cat_bad_sha512.json"
+            b512_outer = json.loads(cat_valid_n1.read_text(encoding="utf-8"))
+            b512_inner = mutate_bad_sha512_catalog(
+                json.loads(b512_outer["catalog_json"]),
+                version_n1,
+                sign_mldsa_fn,
+                epoch=3,
+            )
+            b512_signed = resign_catalog_envelope(b512_outer, b512_inner, sign_ed_fn, sign_mldsa_fn)
+            cat_bad_sha512.write_text(json.dumps(b512_signed, indent=2) + "\n", encoding="utf-8")
+            _offutt_verify_catalog(offutt_ctl, key_paths, cat_bad_sha512)
+
+            # Post-upgrade Epoch rollback catalog: valid N+2 signed at epoch 2 (< persisted epoch 5)!
+            cat_epoch_rollback = work_p / "cat_epoch_rollback.json"
+            _offutt_publish(offutt_ctl, key_paths, cat_epoch_rollback, storage_p, Path(payload_n1), version_n2, channel="stable", ttl_hours=48)
+            _offutt_verify_catalog(offutt_ctl, key_paths, cat_epoch_rollback)
 
         server.start(cat_downgrade)
         tpm_proc = start_swtpm_fn(tpm_dir, tpm_s)
-        proc = _launch_ota_qemu(ovmf_code, vars_q, disk_q, qmp_s, ser_boot1, tty1_s, tpm_s, proxy.port)
+        proc, qemu_err_fh = _launch_ota_qemu(ovmf_code, vars_q, disk_q, qmp_s, ser_boot1, tty1_s, tpm_s, proxy.port, qemu_err_log)
         sock = connect_qmp_fn(qmp_s, proc=proc)
         agent = GuestSerialAgent(tty1_s, timeout=120.0)
         agent.wait_ready(timeout=120.0)
@@ -740,7 +795,9 @@ def run_ota_e2e_stage(
 
         # Section 3 & 4.3 baseline checks
         _, nss_out = agent.run("grep -E '^hosts:' /etc/nsswitch.conf")
-        if nss_out.index("files") >= nss_out.index("dns"):
+        files_pos = nss_out.find("files")
+        dns_pos = nss_out.find("dns")
+        if files_pos < 0 or dns_pos < 0 or files_pos >= dns_pos:
             raise AssertionError(f"/etc/nsswitch.conf must list files before dns: {nss_out}")
         _, slot_before = agent.run("rootdev -s")
         slot_before = slot_before.strip()
@@ -762,7 +819,10 @@ def run_ota_e2e_stage(
 
         # Negative 2: Expired freshness (advance guest wallclock +72h past 24h TTL, then restore)
         now_host = int(time.time())
-        agent.run(f"stop chronyd >/dev/null 2>&1 || true; date -s '@{now_host + 72 * 3600}' >/dev/null")
+        target_ts = now_host + 72 * 3600
+        rc_date, date_out = agent.run(f"stop chronyd >/dev/null 2>&1 || true; date -s '@{target_ts}' >/dev/null && date +%s")
+        if rc_date != 0 or not date_out.strip().isdigit() or int(date_out.strip()) < target_ts - 60:
+            raise AssertionError(f"Failed to advance guest clock for expired-freshness check (rc={rc_date}): {date_out}")
         try:
             _, log_exp = _trigger_and_wait_result(agent, expect_success=False)
         finally:
@@ -803,9 +863,12 @@ def run_ota_e2e_stage(
         agent = None
         shutdown_qemu_fn(proc, sock)
         sock = None
+        if qemu_err_fh is not None:
+            qemu_err_fh.close()
+            qemu_err_fh = None
         stop_swtpm_fn(tpm_proc)
         tpm_proc = start_swtpm_fn(tpm_dir, tpm_s)
-        proc = _launch_ota_qemu(ovmf_code, vars_q, disk_q, qmp_s, ser_boot2, tty1_s, tpm_s, proxy.port)
+        proc, qemu_err_fh = _launch_ota_qemu(ovmf_code, vars_q, disk_q, qmp_s, ser_boot2, tty1_s, tpm_s, proxy.port, qemu_err_log)
         sock = connect_qmp_fn(qmp_s, proc=proc)
         agent = GuestSerialAgent(tty1_s, timeout=120.0)
         agent.wait_ready(timeout=120.0)
@@ -857,6 +920,11 @@ def run_ota_e2e_stage(
         elif proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait()
+        if qemu_err_fh is not None:
+            try:
+                qemu_err_fh.close()
+            except OSError:
+                pass
         stop_swtpm_fn(tpm_proc)
         proxy.stop()
         server.stop()
