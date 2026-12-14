@@ -1120,6 +1120,14 @@ def main() -> int:
     ap.add_argument("--skip-corners", action="store_true")
     ap.add_argument("--test-verity-tamper", action="store_true")
     ap.add_argument("--keep-work", action="store_true")
+    ap.add_argument("--ota-e2e", action="store_true", help="Run dev-only N -> N+1 OTA end-to-end KVM test stage")
+    ap.add_argument("--ota-payload-n1", default="", help="Signed N+1 full CrAU payload for --ota-e2e")
+    ap.add_argument("--ota-version-n", default="", help="Running version V_N of --image for --ota-e2e")
+    ap.add_argument("--ota-version-n1", default="", help="Target version V_{N+1} of --ota-payload-n1")
+    ap.add_argument("--ota-version-n2", default="", help="Optional V_{N+2} version string for epoch-rollback negative check")
+    ap.add_argument("--ota-pki-dir", default="", help="Directory holding leaf.pem and leaf.key from ota_tls_proxy.py make-pki")
+    ap.add_argument("--offutt-ctl", default="/opt/titaniumos-build/offutt/target/release/offutt-ctl")
+    ap.add_argument("--offutt-server", default="/opt/titaniumos-build/offutt/target/release/offutt-server")
     args = ap.parse_args()
 
     base_img = args.image or find_latest_image(args.cros_root)
@@ -1133,6 +1141,54 @@ def main() -> int:
         workdir = f"{out_dir}/work"
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(workdir, exist_ok=True)
+
+    if args.ota_e2e:
+        if args.profile != "dev-autologin":
+            raise SystemExit("SECURITY ERROR: --ota-e2e is restricted to --profile dev-autologin.")
+        for req_name, req_val in (
+            ("--ota-payload-n1", args.ota_payload_n1),
+            ("--ota-version-n", args.ota_version_n),
+            ("--ota-version-n1", args.ota_version_n1),
+            ("--ota-pki-dir", args.ota_pki_dir),
+        ):
+            if not req_val:
+                raise SystemExit(f"ERROR: --ota-e2e requires {req_name}")
+        version_n2 = args.ota_version_n2
+        if not version_n2:
+            parts = args.ota_version_n1.split(".")
+            parts[-1] = str(int(parts[-1]) + 1)
+            version_n2 = ".".join(parts)
+        import importlib.util as _ilu
+        _spec = _ilu.spec_from_file_location("ota_e2e_stage", str(pathlib.Path(__file__).resolve().parent / "ota_e2e_stage.py"))
+        assert _spec and _spec.loader
+        _ota_mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_ota_mod)
+        try:
+            _ota_mod.run_ota_e2e_stage(
+                cros_root=args.cros_root,
+                image_n=base_img,
+                payload_n1=args.ota_payload_n1,
+                version_n=args.ota_version_n,
+                version_n1=args.ota_version_n1,
+                version_n2=version_n2,
+                keys_dir=args.keys_dir,
+                pki_dir=args.ota_pki_dir,
+                offutt_ctl=args.offutt_ctl,
+                offutt_server=args.offutt_server,
+                ovmf_code=ovmf_code,
+                ovmf_vars=ovmf_vars,
+                workdir=workdir,
+                out_dir=out_dir,
+                start_swtpm_fn=start_swtpm,
+                stop_swtpm_fn=stop_swtpm,
+                connect_qmp_fn=connect_qmp,
+                shutdown_qemu_fn=shutdown_qemu,
+            )
+            return 0
+        finally:
+            if not args.keep_work and os.path.isdir(workdir):
+                shutil.rmtree(workdir, ignore_errors=True)
+
     daemons = load_daemons_list(args.daemons_file)
 
     disk12 = f"{workdir}/boot12.qcow2"

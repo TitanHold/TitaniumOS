@@ -166,10 +166,19 @@ def scan_hosts(root: Path) -> list[str]:
     return problems
 
 
+def scan_test_helpers(root: Path) -> list[str]:
+    problems: list[str] = []
+    for rel_str in ("etc/init/titaniumos-ota-e2e-serial.conf",):
+        target = resolve_in_root(root, PurePosixPath(rel_str))
+        if target is not None and target.exists():
+            problems.append(f"{rel_str}: dev-only OTA test serial helper is present")
+    return problems
+
+
 def scan_rootfs(root: Path, fingerprints: set[str] | None = None) -> list[str]:
     """Return every OTA test override found under `root` (empty list means clean)."""
     fps = {fp.lower().replace(":", "") for fp in (fingerprints or set())}
-    return scan_ca_store(root, fps) + scan_hosts(root)
+    return scan_ca_store(root, fps) + scan_hosts(root) + scan_test_helpers(root)
 
 
 def main(argv: list[str] | None = None) -> int:

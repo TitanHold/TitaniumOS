@@ -1120,14 +1120,43 @@ diff --git a/update_engine/payload_consumer/install_plan.cc b/update_engine/payl
 index 44c9d438..0bbc328b 100644
 --- a/update_engine/payload_consumer/install_plan.cc
 +++ b/update_engine/payload_consumer/install_plan.cc
-@@ -132,6 +132,7 @@ string InstallPlan::ToString() const {
-             {"metadata_size", base::NumberToString(payload.metadata_size)},
-             {"metadata_signature", payload.metadata_signature},
-             {"hash", base::HexEncode(payload.hash)},
-+            {"offutt_sha512", base::HexEncode(payload.offutt_sha512)},
-             {"type", InstallPayloadTypeToString(payload.type)},
-             {"fingerprint", payload.fp},
-             {"app_id", payload.app_id},
+@@ -124,18 +124,22 @@ string InstallPlan::ToString() const {
+ 
+   for (unsigned int i = 0; i < payloads.size(); ++i) {
+     const auto& payload = payloads[i];
+-    result_str.emplace_back(VectorToString(
+-        {
+-            {"Payload", base::NumberToString(i)},
+-            {"urls", PayloadUrlsToString(payload.payload_urls)},
+-            {"size", base::NumberToString(payload.size)},
+-            {"metadata_size", base::NumberToString(payload.metadata_size)},
+-            {"metadata_signature", payload.metadata_signature},
+-            {"hash", base::HexEncode(payload.hash)},
+-            {"type", InstallPayloadTypeToString(payload.type)},
+-            {"fingerprint", payload.fp},
+-            {"app_id", payload.app_id},
+-            {"already_applied", utils::ToString(payload.already_applied)},
+-        },
+-        "\n  "));
++    std::vector<std::pair<string, string>> payload_fields = {
++        {"Payload", base::NumberToString(i)},
++        {"urls", PayloadUrlsToString(payload.payload_urls)},
++        {"size", base::NumberToString(payload.size)},
++        {"metadata_size", base::NumberToString(payload.metadata_size)},
++        {"metadata_signature", payload.metadata_signature},
++        {"hash", base::HexEncode(payload.hash)},
++    };
++    if (!payload.offutt_sha512.empty()) {
++      payload_fields.emplace_back("offutt_sha512",
++                                  base::HexEncode(payload.offutt_sha512));
++    }
++    payload_fields.emplace_back("type", InstallPayloadTypeToString(payload.type));
++    payload_fields.emplace_back("fingerprint", payload.fp);
++    payload_fields.emplace_back("app_id", payload.app_id);
++    payload_fields.emplace_back("already_applied",
++                                utils::ToString(payload.already_applied));
++    result_str.emplace_back(VectorToString(payload_fields, "\n  "));
+   }
 diff --git a/update_engine/payload_consumer/install_plan.h b/update_engine/payload_consumer/install_plan.h
 index f71421a5..2c18730e 100644
 --- a/update_engine/payload_consumer/install_plan.h
