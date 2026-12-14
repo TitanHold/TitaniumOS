@@ -178,6 +178,13 @@ class RootfsCheckTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as empty:
             self.assertEqual(check.main(["--rootfs", empty]), 2)
 
+    def test_dev_ota_serial_helper_in_rootfs_fails(self) -> None:
+        init_dir = self.root / "etc/init"
+        init_dir.mkdir(parents=True)
+        (init_dir / "titaniumos-ota-e2e-serial.conf").write_text("start on started system-services\n", encoding="utf-8")
+        findings = check.scan_rootfs(self.root)
+        self.assertTrue(any("titaniumos-ota-e2e-serial.conf" in f for f in findings), findings)
+
 
 class VerifyRepoGuardTests(unittest.TestCase):
     def test_repo_overlay_has_no_ota_test_overrides(self) -> None:
@@ -266,6 +273,21 @@ class VerifyKvmSnippetTests(unittest.TestCase):
         self.assertEqual(out["rootfs_ota_test_overrides"], "UNCHECKED")
         src = (REPO_ROOT / "scripts/gcp/verify-kvm.py").read_text(encoding="utf-8")
         self.assertIn('disk_boot.get("rootfs_ota_test_overrides") != "NONE"', src)
+
+    def test_build_image_ota_test_ca_triple_gate(self) -> None:
+        build_sh = REPO_ROOT / "scripts/build-image.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            ca_file = Path(tmp) / "ca.pem"
+            ca_file.write_bytes(pem(fake_der(check.TEST_CA_COMMON_NAME)))
+            for bad_args in (
+                ["--profile", "base", "--withdebug", "--ota-test-ca", str(ca_file)],
+                ["--profile", "appliance", "--withdebug", "--ota-test-ca", str(ca_file)],
+                ["--profile", "dev-autologin", "--ota-test-ca", str(ca_file)],
+                ["--profile", "dev-autologin", "--withdebug", "--no-debug", "--ota-test-ca", str(ca_file)],
+            ):
+                res = subprocess.run(["bash", str(build_sh), *bad_args], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 1, f"Expected exit 1 for {bad_args}, got {res.returncode}: {res.stderr}")
+                self.assertIn("SECURITY ERROR", res.stderr)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Andrew D. Paolucci
+"""Dev-profile-only end-to-end OTA KVM test stage (docs/OTA-E2E-TEST-DESIGN.md section 4).
+
+Exercises the full offutt-ctl -> offutt-server -> ota_tls_proxy -> QEMU guestfwd (offutt.ca:443)
+-> patched update_engine -> A/B slot switch -> reboot path, plus all five required negative checks:
+  1. Downgrade (target == V_N refused on device)
+  2. Expired freshness statement (expires_at <= guest wallclock refused on device)
+  3. Relabelled payload (beta-signed v2 payload moved to stable channel refused on device)
+  4. SHA-512 mismatch (gap-list F6: SHA-256 matches downloaded bytes, ML-DSA-87-signed SHA-512 wrong)
+  5. Epoch rollback (valid N+2 catalog with epoch < persisted offutt-max-catalog-epoch refused)
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+APP_ID = "{717A4105-A3D6-46E2-9E41-717A41050001}"
+BOARD = "amd64-titanium"
+
+
+def _load_proxy_mod():
+    spec = importlib.util.spec_from_file_location("ota_tls_proxy", str(SCRIPT_DIR / "ota_tls_proxy.py"))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["ota_tls_proxy"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def sign_mldsa87_raw_in_cros_sdk(cros_root: str, mldsa_key_path: Path, message: bytes, context: bytes) -> str:
+    """Sign `message` with FIPS 204 ML-DSA-87 (`context`) using OpenSSL 3.5 inside cros_sdk."""
+    lines = [ln.strip() for ln in mldsa_key_path.read_text(encoding="utf-8").splitlines() if not ln.startswith("-----")]
+    sk_raw = base64.b64decode("".join(lines))
+    c_src = r"""
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/params.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int read_exact(FILE* f, uint8_t* buf, size_t n) {
+  size_t off = 0;
+  while (off < n) {
+    size_t r = fread(buf + off, 1, n - off, f);
+    if (r == 0) return 0;
+    off += r;
+  }
+  return 1;
+}
+
+int main(int argc, char** argv) {
+  if (argc != 4) return 2;
+  size_t sk_len = (size_t)strtoull(argv[1], NULL, 10);
+  size_t ctx_len = (size_t)strtoull(argv[2], NULL, 10);
+  size_t msg_len = (size_t)strtoull(argv[3], NULL, 10);
+  uint8_t* sk = malloc(sk_len);
+  uint8_t* ctx = malloc(ctx_len + 1);
+  uint8_t* msg = malloc(msg_len ? msg_len : 1);
+  if (!read_exact(stdin, sk, sk_len) || !read_exact(stdin, ctx, ctx_len) || !read_exact(stdin, msg, msg_len)) return 3;
+  EVP_PKEY* pkey = EVP_PKEY_new_raw_private_key_ex(NULL, "ML-DSA-87", NULL, sk, sk_len);
+  if (!pkey) return 4;
+  EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_from_pkey(NULL, pkey, NULL);
+  EVP_SIGNATURE* alg = EVP_SIGNATURE_fetch(NULL, "ML-DSA-87", NULL);
+  if (!pctx || !alg) return 5;
+  OSSL_PARAM params[2];
+  params[0] = OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_CONTEXT_STRING, ctx, ctx_len);
+  params[1] = OSSL_PARAM_construct_end();
+  size_t sig_len = 0;
+  if (EVP_PKEY_sign_message_init(pctx, alg, params) <= 0) return 6;
+  if (EVP_PKEY_sign(pctx, NULL, &sig_len, msg, msg_len) <= 0) return 7;
+  uint8_t* sig = malloc(sig_len);
+  if (EVP_PKEY_sign(pctx, sig, &sig_len, msg, msg_len) <= 0) return 8;
+  fwrite(sig, 1, sig_len, stdout);
+  return 0;
+}
+"""
+    cache_dir = Path(cros_root) / ".cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tios-mldsa-", dir=str(cache_dir)))
+    try:
+        (tmp_dir / "s.c").write_text(c_src, encoding="utf-8")
+        (tmp_dir / "in.bin").write_bytes(sk_raw + context + message)
+        in_chroot = f"/mnt/host/source/.cache/{tmp_dir.name}"
+        sh_cmd = (
+            f"x86_64-cros-linux-gnu-clang --sysroot=/build/amd64-titanium -O2 {in_chroot}/s.c -lcrypto -o {in_chroot}/s && "
+            f"/build/amd64-titanium/lib64/ld-linux-x86-64.so.2 "
+            f"--library-path /build/amd64-titanium/usr/lib64:/build/amd64-titanium/lib64 "
+            f"{in_chroot}/s {len(sk_raw)} {len(context)} {len(message)} < {in_chroot}/in.bin > {in_chroot}/sig.bin"
+        )
+        subprocess.run(["cros_sdk", "--", "bash", "-c", sh_cmd], cwd=cros_root, check=True, capture_output=True)
+        sig_bytes = (tmp_dir / "sig.bin").read_bytes()
+        return base64.b64encode(sig_bytes).decode("ascii")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def build_offutt_v2_pqc_message(
+    sha256_bytes: bytes,
+    sha512_bytes: bytes,
+    size: int,
+    app_id: str,
+    board: str,
+    channel: str,
+    target_version: str,
+    source_version: str = "",
+) -> bytes:
+    out = bytearray(b"offutt-payload-pqc-v2:")
+    out.extend(sha256_bytes)
+    out.extend(sha512_bytes)
+    out.extend(struct.pack("<Q", size))
+    for field in (app_id.upper(), board.lower(), channel.lower(), target_version, source_version):
+        fb = field.encode("utf-8")
+        out.extend(struct.pack("<H", len(fb)))
+        out.extend(fb)
+    return bytes(out)
+
+
+class GuestSerialAgent:
+    """Client for `/etc/init/titaniumos-ota-e2e-serial.conf` over QEMU's `/dev/ttyS1` UNIX socket."""
+
+    def __init__(self, sock_path: str, timeout: float = 120.0) -> None:
+        deadline = time.time() + timeout
+        self.sock: socket.socket | None = None
+        while time.time() < deadline:
+            if os.path.exists(sock_path):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(5.0)
+                try:
+                    s.connect(sock_path)
+                    self.sock = s
+                    break
+                except OSError:
+                    s.close()
+            time.sleep(0.25)
+        if self.sock is None:
+            raise RuntimeError(f"Timed out waiting for guest ttyS1 socket {sock_path}")
+        self._buf = b""
+
+    def wait_ready(self, timeout: float = 120.0) -> None:
+        assert self.sock is not None
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                rc, out = self.run("echo READY", timeout=6.0)
+                if rc == 0 and out.strip() == "READY":
+                    return
+            except TimeoutError:
+                pass
+            time.sleep(1.0)
+        raise RuntimeError("Timed out waiting for guest serial agent on /dev/ttyS1")
+
+    def run(self, cmd: str, timeout: float = 180.0) -> tuple[int, str]:
+        assert self.sock is not None
+        b64 = base64.b64encode(cmd.encode("utf-8")).decode("ascii")
+        self.sock.sendall(f"TIOS_CMD {b64}\n".encode("ascii"))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            while b"\n" in self._buf:
+                raw_line, self._buf = self._buf.split(b"\n", 1)
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("TIOS_OUT "):
+                    parts = line.split(" ", 2)
+                    rc = int(parts[1])
+                    body = base64.b64decode(parts[2]).decode("utf-8", errors="replace") if len(parts) > 2 and parts[2] else ""
+                    return rc, body
+            self.sock.settimeout(max(0.5, min(5.0, deadline - time.time())))
+            try:
+                chunk = self.sock.recv(8192)
+                if not chunk:
+                    raise TimeoutError("ttyS1 socket closed")
+                self._buf += chunk
+            except socket.timeout:
+                continue
+        raise TimeoutError(f"Timed out waiting for guest command: {cmd}")
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+
+class OffuttLocalServer:
+    """Manages an ephemeral loopback offutt-server instance for a single catalog."""
+
+    def __init__(self, offutt_server_bin: str, keys_dir: Path, storage_dir: Path, work_dir: Path) -> None:
+        self.bin = offutt_server_bin
+        self.keys_dir = keys_dir
+        self.storage_dir = storage_dir
+        self.work_dir = work_dir
+        self.port = free_loopback_port()
+        self.proc: subprocess.Popen | None = None
+        self._log_fh = None
+        self.cfg_path = work_dir / "offutt-test.toml"
+        self.log_path = work_dir / "offutt-server.log"
+
+    def start(self, catalog_path: Path, enforce_expiry: bool = True) -> None:
+        self.stop()
+        toml_txt = (
+            "[server]\n"
+            f'bind_addr = "127.0.0.1:{self.port}"\n'
+            'public_base_url = "https://offutt.ca"\n\n'
+            "[catalog]\n"
+            f'path = "{catalog_path.as_posix()}"\n'
+            f'ed25519_pubkey_path = "{(self.keys_dir / "offutt/offutt-ed25519.pub").as_posix()}"\n'
+            f'ml_dsa_87_pubkey_path = "{(self.keys_dir / "offutt/offutt-mldsa87.pub").as_posix()}"\n\n'
+            "[storage]\n"
+            'backend = "local"\n'
+            f'local_dir = "{self.storage_dir.as_posix()}"\n\n'
+            "[security]\n"
+            f"enforce_catalog_expiry = {'true' if enforce_expiry else 'false'}\n"
+        )
+        self.cfg_path.write_text(toml_txt, encoding="utf-8")
+        self._log_fh = self.log_path.open("ab")
+        self.proc = subprocess.Popen([self.bin, str(self.cfg_path)], stdout=self._log_fh, stderr=subprocess.STDOUT)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"offutt-server exited ({self.proc.returncode}): {self.log_path.read_text(errors='replace')[-800:]}")
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.5):
+                    return
+            except OSError:
+                time.sleep(0.1)
+        self.stop()
+        raise RuntimeError("Timed out waiting for offutt-server listener")
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        self.proc = None
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except OSError:
+                pass
+            self._log_fh = None
+
+
+def _offutt_publish(
+    offutt_ctl: str,
+    keys_dir: Path,
+    catalog_path: Path,
+    storage_dir: Path,
+    payload_path: Path,
+    version: str,
+    channel: str = "stable",
+    ttl_hours: int = 48,
+) -> None:
+    if not catalog_path.exists():
+        subprocess.run(
+            [
+                offutt_ctl, "init-catalog",
+                "--out", str(catalog_path),
+                "--app-id", APP_ID,
+                "--board", BOARD,
+                "--ed25519-key", str(keys_dir / "offutt/offutt-ed25519.key"),
+                "--mldsa87-key", str(keys_dir / "offutt/offutt-mldsa87.key"),
+                "--ttl-hours", str(ttl_hours),
+            ],
+            check=True,
+        )
+    subprocess.run(
+        [
+            offutt_ctl, "publish",
+            "--catalog", str(catalog_path),
+            "--storage-dir", str(storage_dir),
+            "--payload", str(payload_path),
+            "--version", version,
+            "--channel", channel,
+            "--rsa-key", str(keys_dir / "offutt/update-payload-key.pem"),
+            "--ed25519-key", str(keys_dir / "offutt/offutt-ed25519.key"),
+            "--mldsa87-key", str(keys_dir / "offutt/offutt-mldsa87.key"),
+            "--ttl-hours", str(ttl_hours),
+        ],
+        check=True,
+    )
+
+
+def _offutt_refresh(offutt_ctl: str, keys_dir: Path, catalog_path: Path, ttl_hours: int = 48) -> None:
+    subprocess.run(
+        [
+            offutt_ctl, "refresh-catalog",
+            "--catalog", str(catalog_path),
+            "--ed25519-key", str(keys_dir / "offutt/offutt-ed25519.key"),
+            "--mldsa87-key", str(keys_dir / "offutt/offutt-mldsa87.key"),
+            "--ttl-hours", str(ttl_hours),
+        ],
+        check=True,
+    )
+
+
+def _bump_catalog_to_epoch(offutt_ctl: str, keys_dir: Path, catalog_path: Path, target_epoch: int, ttl_hours: int = 48) -> None:
+    while True:
+        outer = json.loads(catalog_path.read_text(encoding="utf-8"))
+        inner = json.loads(outer["catalog_json"])
+        if int(inner["epoch"]) >= target_epoch:
+            return
+        _offutt_refresh(offutt_ctl, keys_dir, catalog_path, ttl_hours=ttl_hours)
+
+
+def _launch_ota_qemu(
+    ovmf_code: str,
+    vars_fd: str,
+    disk_path: str,
+    qmp_sock: str,
+    serial0_log: str,
+    tty1_sock: str,
+    tpm_sock: str,
+    tls_port: int,
+) -> subprocess.Popen:
+    use_kvm = os.path.exists("/dev/kvm")
+    for sp in (qmp_sock, tty1_sock):
+        if os.path.exists(sp):
+            os.remove(sp)
+    cmd = [
+        "qemu-system-x86_64",
+        *(["-enable-kvm", "-cpu", "host"] if use_kvm else ["-cpu", "max"]),
+        "-machine", "q35",
+        "-smp", "4",
+        "-m", "4096",
+        "-vga", "std",
+        "-netdev", f"user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:443-tcp:127.0.0.1:{tls_port}",
+        "-device", "virtio-net-pci,netdev=n0",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+        "-drive", f"if=pflash,format=raw,file={vars_fd}",
+        "-drive", f"if=virtio,format=qcow2,file={disk_path}",
+        "-display", "none",
+        "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+        "-serial", f"file:{serial0_log}",
+        "-serial", f"unix:{tty1_sock},server=on,wait=off",
+        "-chardev", f"socket,id=chrtpm,path={tpm_sock}",
+        "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
+        "-device", "tpm-tis,tpmdev=tpm0",
+    ]
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, timeout: float = 300.0) -> tuple[str, str]:
+    """Trigger an update check/apply and poll update_engine_client --status until terminal state."""
+    _, log_len_str = agent.run("wc -c </var/log/update_engine.log 2>/dev/null || echo 0")
+    log_offset = int(log_len_str.strip() or "0")
+    agent.run("update_engine_client --reset_status >/dev/null 2>&1 || true")
+    rc, trigger_out = agent.run("update_engine_client --check_for_update --update 2>&1 || true")
+    deadline = time.time() + timeout
+    saw_active = False
+    last_status = ""
+    while time.time() < deadline:
+        _, st = agent.run("update_engine_client --status 2>&1 || true")
+        last_status = st
+        op_line = next((ln for ln in st.splitlines() if ln.startswith("CURRENT_OP=")), "")
+        op = op_line.split("=", 1)[1].strip() if "=" in op_line else ""
+        if op not in ("", "UPDATE_STATUS_IDLE"):
+            saw_active = True
+        if op == "UPDATE_STATUS_UPDATED_NEED_REBOOT":
+            _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
+            if not expect_success:
+                raise AssertionError(f"Expected update refusal, but update succeeded!\nStatus:\n{st}\nLog:\n{tail_log}")
+            return op, tail_log
+        if op in ("UPDATE_STATUS_REPORTING_ERROR_EVENT", "UPDATE_STATUS_IDLE"):
+            _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
+            # Wait until update_engine actually logged an attempt outcome after our trigger
+            if saw_active or "ActionProcessor::ActionComplete" in tail_log or "OmahaRequestAction" in tail_log:
+                if op == "UPDATE_STATUS_REPORTING_ERROR_EVENT":
+                    time.sleep(1.0)
+                    _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
+                if expect_success:
+                    raise AssertionError(f"Expected update success, but ended in {op}!\nTrigger:{trigger_out}\nStatus:\n{st}\nLog:\n{tail_log[-3000:]}")
+                return op, tail_log
+        time.sleep(1.5)
+    _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
+    raise TimeoutError(f"Timed out waiting for update_engine terminal state (last={last_status}):\n{tail_log[-3000:]}")
+
+
+def run_ota_e2e_stage(
+    *,
+    cros_root: str,
+    image_n: str,
+    payload_n1: str,
+    version_n: str,
+    version_n1: str,
+    version_n2: str,
+    keys_dir: str,
+    pki_dir: str,
+    offutt_ctl: str,
+    offutt_server: str,
+    ovmf_code: str,
+    ovmf_vars: str,
+    workdir: str,
+    out_dir: str,
+    start_swtpm_fn,
+    stop_swtpm_fn,
+    connect_qmp_fn,
+    shutdown_qemu_fn,
+) -> dict[str, object]:
+    proxy_mod = _load_proxy_mod()
+    keys_p = Path(keys_dir)
+    pki_p = Path(pki_dir)
+    work_p = Path(workdir) / "ota-e2e"
+    work_p.mkdir(parents=True, exist_ok=True)
+    storage_p = work_p / "payloads"
+    storage_p.mkdir(parents=True, exist_ok=True)
+
+    server = OffuttLocalServer(offutt_server, keys_p, storage_p, work_p)
+    proxy = proxy_mod.OtaTlsProxy(
+        ("127.0.0.1", 0),
+        ("127.0.0.1", server.port),
+        pki_p / "leaf.pem",
+        pki_p / "leaf.key",
+        idle_timeout=180.0,
+    ).start()
+
+    disk_q = str(work_p / "ota_guest.qcow2")
+    vars_q = str(work_p / "ota_vars.fd")
+    qmp_s = str(work_p / "ota_qmp.sock")
+    tty1_s = str(work_p / "ota_tty1.sock")
+    ser_boot1 = str(Path(out_dir) / "serial-ota-boot1.log")
+    ser_boot2 = str(Path(out_dir) / "serial-ota-boot2.log")
+    tpm_dir = str(work_p / "swtpm")
+    tpm_s = str(work_p / "swtpm/sock")
+
+    subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", image_n, disk_q], check=True)
+    shutil.copy2(ovmf_vars, vars_q)
+
+    # Pre-build the catalogs for all negative & positive checks!
+    cat_downgrade = work_p / "cat_downgrade.json"
+    _offutt_publish(offutt_ctl, keys_p, cat_downgrade, storage_p, Path(payload_n1), version_n, channel="stable", ttl_hours=24)
+
+    cat_relabel = work_p / "cat_relabel.json"
+    _offutt_publish(offutt_ctl, keys_p, cat_relabel, storage_p, Path(payload_n1), version_n1, channel="beta", ttl_hours=24)
+    rel_outer = json.loads(cat_relabel.read_text(encoding="utf-8"))
+    rel_inner = json.loads(rel_outer["catalog_json"])
+    rel_inner["channels"]["stable"] = rel_inner["channels"].pop("beta")
+    rel_inner["channels"]["stable"]["channel"] = "stable"
+    rel_outer["catalog_json"] = json.dumps(rel_inner)
+    cat_relabel.write_text(json.dumps(rel_outer), encoding="utf-8")
+    _offutt_refresh(offutt_ctl, keys_p, cat_relabel, ttl_hours=24)
+
+    cat_valid_n1 = work_p / "cat_valid_n1.json"
+    _offutt_publish(offutt_ctl, keys_p, cat_valid_n1, storage_p, Path(payload_n1), version_n1, channel="stable", ttl_hours=48)
+    _bump_catalog_to_epoch(offutt_ctl, keys_p, cat_valid_n1, target_epoch=5, ttl_hours=48)
+
+    # F6 SHA-512 mismatch catalog: keep real SHA-256 & payload bytes, sign a wrong 64-byte OffuttSha512 with ML-DSA-87!
+    cat_bad_sha512 = work_p / "cat_bad_sha512.json"
+    shutil.copy2(cat_valid_n1, cat_bad_sha512)
+    b512_outer = json.loads(cat_bad_sha512.read_text(encoding="utf-8"))
+    b512_inner = json.loads(b512_outer["catalog_json"])
+    # Reset epoch to 2 so pre-upgrade negative check does not raise device max_epoch above 5
+    b512_inner["epoch"] = 2
+    rel_entry = b512_inner["channels"]["stable"]["releases"][0]
+    art = rel_entry["full_payload"]
+    real_sha256 = bytes.fromhex(art["sha256_hex"])
+    real_sha512 = base64.b64decode(art["sha512_b64"])
+    wrong_sha512 = bytes([real_sha512[0] ^ 0xFF]) + real_sha512[1:]
+    pqc_msg = build_offutt_v2_pqc_message(
+        real_sha256, wrong_sha512, int(art["size"]), APP_ID, BOARD, "stable", version_n1
+    )
+    art["sha512_b64"] = base64.b64encode(wrong_sha512).decode("ascii")
+    art["sha512_hex"] = wrong_sha512.hex()
+    art["signature_ml_dsa_87"] = sign_mldsa87_raw_in_cros_sdk(
+        cros_root, keys_p / "offutt/offutt-mldsa87.key", pqc_msg, b"offutt-payload-pqc-v2"
+    )
+    b512_outer["catalog_json"] = json.dumps(b512_inner)
+    cat_bad_sha512.write_text(json.dumps(b512_outer), encoding="utf-8")
+    _offutt_refresh(offutt_ctl, keys_p, cat_bad_sha512, ttl_hours=48)  # signs envelope at epoch 3 (<= 5)
+
+    # Post-upgrade Epoch rollback catalog: valid N+2 signed at epoch 2 (< persisted epoch 5)!
+    cat_epoch_rollback = work_p / "cat_epoch_rollback.json"
+    _offutt_publish(offutt_ctl, keys_p, cat_epoch_rollback, storage_p, Path(payload_n1), version_n2, channel="stable", ttl_hours=48)
+
+    results: dict[str, object] = {}
+    tpm_proc = None
+    proc = None
+    sock = None
+    agent = None
+    try:
+        server.start(cat_downgrade)
+        tpm_proc = start_swtpm_fn(tpm_dir, tpm_s)
+        proc = _launch_ota_qemu(ovmf_code, vars_q, disk_q, qmp_s, ser_boot1, tty1_s, tpm_s, proxy.port)
+        sock = connect_qmp_fn(qmp_s, proc=proc)
+        agent = GuestSerialAgent(tty1_s, timeout=120.0)
+        agent.wait_ready(timeout=120.0)
+
+        # Wait for shill DHCP on eth0 + update_engine D-Bus readiness
+        deadline_net = time.time() + 60.0
+        while time.time() < deadline_net:
+            rc_ip, ip_out = agent.run("ip -4 addr show scope global && update_engine_client --status")
+            if rc_ip == 0 and "10.0.2." in ip_out and "CURRENT_OP=" in ip_out:
+                break
+            time.sleep(1.5)
+        else:
+            raise RuntimeError("Guest network or update_engine failed to become ready")
+
+        # Section 3 & 4.3 baseline checks
+        _, nss_out = agent.run("grep -E '^hosts:' /etc/nsswitch.conf")
+        if nss_out.index("files") >= nss_out.index("dns"):
+            raise AssertionError(f"/etc/nsswitch.conf must list files before dns: {nss_out}")
+        _, slot_before = agent.run("rootdev -s")
+        slot_before = slot_before.strip()
+        _, ver_before = agent.run("sed -n 's/^CHROMEOS_RELEASE_VERSION=//p' /etc/lsb-release")
+        ver_before = ver_before.strip()
+        if ver_before != version_n:
+            raise AssertionError(f"Expected guest N version {version_n}, got {ver_before}")
+        results["slot_before"] = slot_before
+        results["version_before"] = ver_before
+        print(f"[OTA-E2E] Booted N: slot={slot_before} version={ver_before}", flush=True)
+
+        # Negative 1: Downgrade (target == V_N)
+        server.start(cat_downgrade)
+        _, log_down = _trigger_and_wait_result(agent, expect_success=False)
+        if "not newer than the running version" not in log_down:
+            raise AssertionError(f"Downgrade negative check missing expected refusal log:\n{log_down[-1500:]}")
+        results["neg_downgrade"] = "REFUSED_AS_EXPECTED"
+        print("[OTA-E2E] Negative 1 (Downgrade V_N -> V_N): PASS (refused)", flush=True)
+
+        # Negative 2: Expired freshness (advance guest wallclock +72h past 24h TTL, then restore)
+        now_host = int(time.time())
+        agent.run(f"stop chronyd >/dev/null 2>&1 || true; date -s '@{now_host + 72 * 3600}' >/dev/null")
+        try:
+            _, log_exp = _trigger_and_wait_result(agent, expect_success=False)
+        finally:
+            agent.run(f"date -s '@{int(time.time())}' >/dev/null")
+        if "Offutt freshness statement expired" not in log_exp:
+            raise AssertionError(f"Expired-freshness negative check missing expected refusal log:\n{log_exp[-1500:]}")
+        results["neg_expired_freshness"] = "REFUSED_AS_EXPECTED"
+        print("[OTA-E2E] Negative 2 (Expired freshness): PASS (refused)", flush=True)
+
+        # Negative 3: Relabelled payload (beta -> stable)
+        server.start(cat_relabel)
+        _, log_rel = _trigger_and_wait_result(agent, expect_success=False)
+        if "signature verification failed" not in log_rel and "PQC verification failed" not in log_rel:
+            raise AssertionError(f"Relabelled-payload negative check missing expected refusal log:\n{log_rel[-1500:]}")
+        results["neg_relabelled_payload"] = "REFUSED_AS_EXPECTED"
+        print("[OTA-E2E] Negative 3 (Relabelled v2 payload): PASS (refused)", flush=True)
+
+        # Negative 4: Gap-list F6 SHA-512 mismatch (SHA-256 valid, signed OffuttSha512 mismatched!)
+        server.start(cat_bad_sha512)
+        _, log_sha512 = _trigger_and_wait_result(agent, expect_success=False, timeout=420.0)
+        if "offutt_sha512_calculator_.raw_hash() == payload_->offutt_sha512" not in log_sha512 and "kPayloadHashMismatchError" not in log_sha512:
+            raise AssertionError(f"F6 SHA-512 mismatch check did not hit DeltaPerformer SHA-512 failure:\n{log_sha512[-2000:]}")
+        _, slot_mid = agent.run("rootdev -s")
+        if slot_mid.strip() != slot_before:
+            raise AssertionError(f"Active slot changed after SHA-512 mismatch: {slot_mid}")
+        results["neg_sha512_mismatch"] = "REFUSED_AS_EXPECTED"
+        print("[OTA-E2E] Negative 4 (F6 SHA-512 mismatch with valid SHA-256): PASS (refused in DeltaPerformer::VerifyPayload)", flush=True)
+
+        # Positive N -> N+1 Upgrade (epoch = 5)
+        server.start(cat_valid_n1)
+        op_ok, log_up = _trigger_and_wait_result(agent, expect_success=True, timeout=420.0)
+        if "Payload SHA-512 matches the Offutt-signed digest." not in log_up:
+            raise AssertionError(f"Positive N->N+1 log missing F6 SHA-512 confirmation:\n{log_up[-2000:]}")
+        print(f"[OTA-E2E] N -> N+1 downloaded, verified (Ed25519+ML-DSA-87+RSA-4096+SHA-256+SHA-512), status={op_ok}; rebooting...", flush=True)
+
+        # Clean reboot across swtpm reset into slot B (V_{N+1})
+        agent.close()
+        agent = None
+        shutdown_qemu_fn(proc, sock)
+        sock = None
+        stop_swtpm_fn(tpm_proc)
+        tpm_proc = start_swtpm_fn(tpm_dir, tpm_s)
+        proc = _launch_ota_qemu(ovmf_code, vars_q, disk_q, qmp_s, ser_boot2, tty1_s, tpm_s, proxy.port)
+        sock = connect_qmp_fn(qmp_s, proc=proc)
+        agent = GuestSerialAgent(tty1_s, timeout=120.0)
+        agent.wait_ready(timeout=120.0)
+
+        deadline_net2 = time.time() + 60.0
+        while time.time() < deadline_net2:
+            rc_ip2, ip_out2 = agent.run("ip -4 addr show scope global && update_engine_client --status")
+            if rc_ip2 == 0 and "10.0.2." in ip_out2 and "CURRENT_OP=" in ip_out2:
+                break
+            time.sleep(1.5)
+
+        _, slot_after = agent.run("rootdev -s")
+        slot_after = slot_after.strip()
+        _, ver_after = agent.run("sed -n 's/^CHROMEOS_RELEASE_VERSION=//p' /etc/lsb-release")
+        ver_after = ver_after.strip()
+        _, max_ep = agent.run("cat /var/lib/update_engine/prefs/offutt-max-catalog-epoch")
+        max_ep = max_ep.strip()
+        _, dm_st = agent.run("dmsetup status vroot 2>/dev/null || rootdev")
+
+        if slot_after == slot_before:
+            raise AssertionError(f"Slot failed to switch across OTA reboot (stayed on {slot_after})")
+        if ver_after != version_n1:
+            raise AssertionError(f"Expected post-reboot version {version_n1}, got {ver_after}")
+        if max_ep != "5":
+            raise AssertionError(f"Expected offutt-max-catalog-epoch == '5' after reboot, got {max_ep!r}")
+        results["slot_after"] = slot_after
+        results["version_after"] = ver_after
+        results["persisted_max_epoch"] = max_ep
+        results["dm_verity_post_reboot"] = dm_st.strip()
+        print(f"[OTA-E2E] Rebooted into N+1: slot={slot_before}->{slot_after}, version={ver_after}, max_epoch={max_ep}!", flush=True)
+
+        # Negative 5: Epoch rollback (valid N+2 catalog signed at epoch 2 < persisted epoch 5)
+        server.start(cat_epoch_rollback)
+        _, log_rb = _trigger_and_wait_result(agent, expect_success=False)
+        if "older than the highest seen epoch 5" not in log_rb:
+            raise AssertionError(f"Epoch-rollback negative check missing expected refusal log:\n{log_rb[-1500:]}")
+        results["neg_epoch_rollback"] = "REFUSED_AS_EXPECTED"
+        print("[OTA-E2E] Negative 5 (Epoch rollback 2 < 5): PASS (refused)", flush=True)
+
+        results["status"] = "OTA_E2E_ALL_GATES_PASS"
+        (Path(out_dir) / "ota-e2e-report.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        print("OTA_E2E_ALL_GATES_PASS", flush=True)
+        return results
+    finally:
+        if agent is not None:
+            agent.close()
+        if proc is not None and sock is not None:
+            shutdown_qemu_fn(proc, sock)
+        elif proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        stop_swtpm_fn(tpm_proc)
+        proxy.stop()
+        server.stop()

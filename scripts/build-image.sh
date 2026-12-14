@@ -20,6 +20,8 @@ REUSE_EXISTING_IMAGE="false"
 RELEASE_IDENTITY="release@titaniumos.org"
 ENABLE_HYPERV="false"
 PROFILE="base"
+OTA_TEST_CA=""
+NO_DEBUG_EXPLICIT="false"
 
 usage() {
   cat <<'EOF'
@@ -41,6 +43,7 @@ Options:
   --profile <name>          Portage board profile: base|appliance|dev-autologin (default: base)
   --dev-autologin           Shortcut for --profile dev-autologin (headless VM/CI testing only)
   --hyperv                  Enable Hyper-V guest drivers + SimpleDRM/serial console for VM testing
+  --ota-test-ca <pem>       Dev-only KVM OTA test CA PEM (requires --profile dev-autologin and --withdebug)
 
 Environment:
   TITANIUMOS_KEY_PASSPHRASE_FD    File descriptor supplying passphrase for encrypted signing keys
@@ -60,11 +63,13 @@ while [[ $# -gt 0 ]]; do
     --offutt-ctl) OFFUTT_CTL="${2:?}"; shift 2 ;;
     --jobs) JOBS="${2:?}"; shift 2 ;;
     --withdebug) WITH_DEBUG="true"; shift ;;
+    --no-debug|--no-withdebug) WITH_DEBUG="false"; NO_DEBUG_EXPLICIT="true"; shift ;;
     --reuse-existing-image) REUSE_EXISTING_IMAGE="true"; shift ;;
     --release-identity) RELEASE_IDENTITY="${2:?}"; shift 2 ;;
     --profile) PROFILE="${2:?}"; shift 2 ;;
     --dev-autologin) PROFILE="dev-autologin"; shift ;;
     --hyperv) ENABLE_HYPERV="true"; shift ;;
+    --ota-test-ca) OTA_TEST_CA="${2:?}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *)
       if [[ "$1" == *"noenable_rootfs_verification"* || "$1" == *"no-enable-rootfs-verification"* ]]; then
@@ -77,6 +82,17 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "${OTA_TEST_CA}" ]]; then
+  if [[ "${PROFILE}" != "dev-autologin" || "${WITH_DEBUG}" != "true" || "${NO_DEBUG_EXPLICIT}" == "true" ]]; then
+    echo "SECURITY ERROR: --ota-test-ca is strictly restricted to '--profile dev-autologin --withdebug' (never base, appliance, or non-debug builds)." >&2
+    exit 1
+  fi
+  if [[ ! -f "${OTA_TEST_CA}" ]]; then
+    echo "Error: --ota-test-ca file does not exist: ${OTA_TEST_CA}" >&2
+    exit 1
+  fi
+fi
 
 if [[ -z "${CROS_ROOT}" || -z "${KEYS_DIR}" ]]; then
   usage >&2
@@ -159,17 +175,26 @@ if [[ -n "${PUBLISH_CATALOG}" ]]; then
 fi
 
 SIGNING_STAGE_DIR="${CROS_ROOT}/.cache/titaniumos-signing"
+OTA_TEST_CA_STAGE="${CROS_ROOT}/.cache/titaniumos-ota-test-ca.pem"
 PASS_TMPDIR=""
 HAS_KEY_PASSPHRASE="false"
 OPENSSL_PASSIN_ARGS=()
 
 cleanup_staging() {
-  rm -rf "${SIGNING_STAGE_DIR}"
+  rm -rf "${SIGNING_STAGE_DIR}" "${OTA_TEST_CA_STAGE}"
   if [[ -n "${PASS_TMPDIR:-}" ]]; then
     rm -rf "${PASS_TMPDIR}"
   fi
 }
 trap cleanup_staging EXIT
+
+rm -f "${OTA_TEST_CA_STAGE}"
+OTA_CHROOT_ENV_VAL=""
+if [[ -n "${OTA_TEST_CA}" ]]; then
+  mkdir -p "${CROS_ROOT}/.cache"
+  install -m 0644 "${OTA_TEST_CA}" "${OTA_TEST_CA_STAGE}"
+  OTA_CHROOT_ENV_VAL="/mnt/host/source/.cache/titaniumos-ota-test-ca.pem"
+fi
 
 init_key_passphrase() {
   local fd_val="${TITANIUMOS_KEY_PASSPHRASE_FD:-}"
@@ -640,6 +665,7 @@ PY
       CHROMEOS_VERSION_AUSERVER="https://offutt.ca/service/update2" \
       CHROMEOS_VERSION_DEVSERVER="" \
       CHROMEOS_VERSION_TRACK="${CHANNEL}-channel" \
+      TITANIUMOS_OTA_TEST_CA_IN_CHROOT="${OTA_CHROOT_ENV_VAL}" \
       cros build-image "${build_image_args[@]}" base
   )
 fi
@@ -647,6 +673,31 @@ fi
 IMAGE_DIR="${CROS_ROOT}/src/build/images/${BOARD}/latest"
 RAW_IMAGE="${IMAGE_DIR}/chromiumos_base_image.bin"
 OUT_IMAGE="${IMAGE_DIR}/titaniumos-${VERSION}-${BOARD}.bin"
+
+# Fail-closed OTA override check (docs/OTA-E2E-TEST-DESIGN.md section 2.2): verify ROOT-A carries
+# zero OTA test overrides on every normal build (and carries them only when --ota-test-ca was requested).
+if [[ -f "${RAW_IMAGE}" ]]; then
+  (
+    CHK_WORK="$(mktemp -d)"
+    CHK_LOOP="$(sudo losetup --show -f -P -r "${RAW_IMAGE}")"
+    cleanup_ota_chk() {
+      sudo umount "${CHK_WORK}" 2>/dev/null || true
+      if [[ -n "${CHK_LOOP:-}" ]]; then sudo losetup -d "${CHK_LOOP}" 2>/dev/null || true; fi
+      rm -rf "${CHK_WORK}"
+    }
+    trap cleanup_ota_chk EXIT
+    sudo mount -o ro "${CHK_LOOP}p3" "${CHK_WORK}"
+    if [[ -z "${OTA_TEST_CA}" ]]; then
+      python3 "${SCRIPT_DIR}/check-ota-test-ca.py" --rootfs "${CHK_WORK}"
+    else
+      if python3 "${SCRIPT_DIR}/check-ota-test-ca.py" --rootfs "${CHK_WORK}" >/dev/null 2>&1; then
+        echo "Error: --ota-test-ca was requested, but check-ota-test-ca.py found no test CA in ROOT-A." >&2
+        exit 1
+      fi
+      echo "[OK] Dev-only OTA test overrides staged in ROOT-A (will fail release check-ota-test-ca.py gate as designed)."
+    fi
+  )
+fi
 
 echo "[5/6] Signing UEFI bootloader, vboot kernels, image, and generating Offutt OTA payload..."
 if [[ -f "${RAW_IMAGE}" ]]; then

@@ -21,4 +21,55 @@ board_finalize_base_image() {
 	if [[ -x "${hardening_script}" ]]; then
 		sudo "${hardening_script}" "${root_fs_dir}" || die "TitaniumOS rootfs init hardening failed"
 	fi
+
+	# Dev-only OTA end-to-end KVM test trust & serial command channel (docs/OTA-E2E-TEST-DESIGN.md).
+	# Triple-gated in build-image.sh and re-checked here against the dev-autologin package directory
+	# so this block can never run on a base, appliance or release image.
+	if [[ -n "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT:-}" ]]; then
+		if [[ ! -d "${root_fs_dir}/usr/share/titaniumos/autologin" ]]; then
+			die "SECURITY ERROR: TITANIUMOS_OTA_TEST_CA_IN_CHROOT set on a non-dev-autologin rootfs"
+		fi
+		if [[ ! -f "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT}" ]]; then
+			die "board_finalize_base_image: missing staged OTA test CA: ${TITANIUMOS_OTA_TEST_CA_IN_CHROOT}"
+		fi
+		local ca_dir="${root_fs_dir}/usr/share/chromeos-ca-certificates"
+		local ca_file="titaniumos-ota-test-ca.pem"
+		sudo mkdir -p "${ca_dir}" || die
+		sudo install -m 0644 "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT}" "${ca_dir}/${ca_file}" || die
+		local h
+		for h in \
+			"$(openssl x509 -noout -subject_hash -in "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT}")" \
+			"$(openssl x509 -noout -subject_hash_old -in "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT}")"; do
+			[[ -n "${h}" ]] || continue
+			sudo ln -sfn "${ca_file}" "${ca_dir}/${h}.0" || die
+		done
+		printf '\n10.0.2.100 offutt.ca\n' | sudo tee -a "${root_fs_dir}/etc/hosts" >/dev/null || die
+		sudo tee "${root_fs_dir}/etc/init/titaniumos-ota-e2e-serial.conf" >/dev/null <<'OTASER' || die
+description "Dev-only OTA E2E KVM serial command agent on /dev/ttyS1"
+start on started system-services
+stop on stopping system-services
+oom score 0
+respawn
+
+script
+  [ -c /dev/ttyS1 ] || { sleep 3600; exit 0; }
+  stty -F /dev/ttyS1 115200 raw -echo 2>/dev/null || true
+  exec </dev/ttyS1 >/dev/ttyS1 2>/dev/null
+  printf 'TIOS_OTA_READY\n'
+  while IFS=' ' read -r tag payload; do
+    tag="${tag%$'\r'}"
+    payload="${payload%$'\r'}"
+    [ "${tag}" = "TIOS_CMD" ] || continue
+    cmd="$(printf '%s' "${payload}" | base64 -d 2>/dev/null || true)"
+    out_file="$(mktemp /tmp/tios-ota-cmd.XXXXXX)"
+    rc=0
+    /bin/bash -c "${cmd}" >"${out_file}" 2>&1 || rc=$?
+    b64="$(base64 -w0 <"${out_file}" 2>/dev/null || base64 <"${out_file}" | tr -d '\r\n')"
+    rm -f "${out_file}"
+    printf 'TIOS_OUT %d %s\n' "${rc}" "${b64}"
+  done
+end script
+OTASER
+		sudo chmod 0644 "${root_fs_dir}/etc/init/titaniumos-ota-e2e-serial.conf" || die
+	fi
 }
