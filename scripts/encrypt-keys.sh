@@ -43,9 +43,9 @@ wipe_tmp_file() {
     local size
     size="$(wc -c < "${f}" 2>/dev/null | tr -d '[:space:]')"
     if [[ "${size}" =~ ^[0-9]+$ && "${size}" -gt 0 ]]; then
-      dd if=/dev/urandom of="${f}" bs=1 count="${size}" conv=notrunc 2>/dev/null || true
+      dd if=/dev/urandom of="${f}" bs=65536 count=$(( (size + 65535) / 65536 )) conv=notrunc 2>/dev/null || true
     fi
-    sync "${f}" 2>/dev/null || sync || true
+    sync || true
     rm -f "${f}"
   fi
 }
@@ -74,12 +74,10 @@ cleanup_tmp() {
     rm -f "${active_tmp_target}" || true
   fi
   if [[ -n "${tmp:-}" && -d "${tmp}" ]]; then
-    if [[ "${used_shm:-false}" != "true" ]]; then
-      (
-        shopt -s nullglob dotglob
-        shred_tmp_tree "${tmp}"
-      )
-    fi
+    (
+      shopt -s nullglob dotglob
+      shred_tmp_tree "${tmp}"
+    )
     rm -rf "${tmp}"
   fi
   return "${rc}"
@@ -205,9 +203,9 @@ wipe_plaintext_file() {
     local size
     size="$(wc -c < "${target}" | tr -d '[:space:]')"
     if [[ "${size}" =~ ^[0-9]+$ && "${size}" -gt 0 ]]; then
-      dd if=/dev/urandom of="${target}" bs=1 count="${size}" conv=notrunc 2>/dev/null
+      dd if=/dev/urandom of="${target}" bs=65536 count=$(( (size + 65535) / 65536 )) conv=notrunc 2>/dev/null
     fi
-    sync "${target}" 2>/dev/null || sync
+    sync
     rm -f "${target}"
   fi
 }
@@ -217,7 +215,7 @@ for rel in "${pkcs8_keys[@]}" "offutt/offutt-ed25519.key" "release/id_ecdsa"; do
   staged="${tmp}/${rel}"
   if [[ -f "${staged}" ]]; then
     target="${KEYS_DIR}/${rel}"
-    tmp_target="${target}.enc.tmp.$$"
+    tmp_target="$(mktemp "${target}.enc.tmp.XXXXXXXXXX")"
     active_tmp_target="${tmp_target}"
     if ! (
       cp -f "${staged}" "${tmp_target}" &&

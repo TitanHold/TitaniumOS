@@ -203,6 +203,11 @@ def main(argv: list[str] | None = None) -> int:
     if not has_ca_dir and (etc_dir is None or not etc_dir.is_dir()):
         print(f"ERROR: {root} does not look like a root filesystem (no etc/ or CA store)", file=sys.stderr)
         return 2
+    for raw_fp in args.fingerprint:
+        cleaned = raw_fp.strip().replace(":", "")
+        if len(cleaned) != 64 or not all(ch in "0123456789abcdefABCDEF" for ch in cleaned):
+            print(f"ERROR: invalid SHA-256 --fingerprint {raw_fp!r} (expected 64 hex chars, colons allowed)", file=sys.stderr)
+            return 2
     problems = scan_rootfs(root, set(args.fingerprint))
     if problems:
         for problem in problems:

@@ -221,6 +221,13 @@ class VerifyRepoGuardTests(unittest.TestCase):
             res = subprocess.run([sys.executable, str(CHECK_SCRIPT), "--rootfs", str(root)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 1, res.stderr)
             self.assertIn("SECURITY ERROR", res.stderr)
+            bad_fp = subprocess.run(
+                [sys.executable, str(CHECK_SCRIPT), "--rootfs", str(root), "--fingerprint", "not-a-valid-sha256"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_fp.returncode, 2, bad_fp.stderr)
+            self.assertIn("invalid SHA-256 --fingerprint", bad_fp.stderr)
 
 
 
