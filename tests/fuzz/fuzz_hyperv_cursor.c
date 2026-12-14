@@ -126,17 +126,25 @@ static void hyperv_cursor_draw_locked(struct hyperv_cursor_sim *hv,
         hv->cursor_w > HYPERV_CURSOR_MAX_DIM || hv->cursor_h > HYPERV_CURSOR_MAX_DIM)
         return;
 
-    x0 = max_i(0, hv->cursor_x);
-    y0 = max_i(0, hv->cursor_y);
-    x1 = min_i((int)hv->fb_width, hv->cursor_x + (int)hv->cursor_w);
-    y1 = min_i((int)hv->fb_height, hv->cursor_y + (int)hv->cursor_h);
+    int64_t cx = (int64_t)hv->cursor_x;
+    int64_t cy = (int64_t)hv->cursor_y;
+    int64_t x0_s = cx > 0 ? cx : 0;
+    int64_t y0_s = cy > 0 ? cy : 0;
+    int64_t x1_s = cx + (int64_t)hv->cursor_w;
+    int64_t y1_s = cy + (int64_t)hv->cursor_h;
+    if (x1_s > (int64_t)hv->fb_width) x1_s = (int64_t)hv->fb_width;
+    if (y1_s > (int64_t)hv->fb_height) y1_s = (int64_t)hv->fb_height;
+    if (x1_s <= x0_s || y1_s <= y0_s)
+        return;
+    x0 = (int)x0_s;
+    y0 = (int)y0_s;
+    x1 = (int)x1_s;
+    y1 = (int)y1_s;
     w = x1 - x0;
     h = y1 - y0;
-    if (w <= 0 || h <= 0)
-        return;
 
-    src_x0 = (u32)(x0 - hv->cursor_x);
-    src_y0 = (u32)(y0 - hv->cursor_y);
+    src_x0 = (u32)(x0_s - cx);
+    src_y0 = (u32)(y0_s - cy);
 
     for (row = 0; row < (u32)h; row++) {
         size_t off = (size_t)(y0 + (int)row) * hv->fb_pitch + (size_t)x0 * 4U;

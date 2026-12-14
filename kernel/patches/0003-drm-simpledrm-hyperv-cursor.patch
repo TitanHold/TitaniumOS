@@ -229,17 +229,17 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
 +	    hv->cursor_w == 0 || hv->cursor_h == 0)
 +		return;
 +
-+	x0 = max(0, hv->cursor_x);
-+	y0 = max(0, hv->cursor_y);
-+	x1 = min((int)hv->fb_width, hv->cursor_x + (int)hv->cursor_w);
-+	y1 = min((int)hv->fb_height, hv->cursor_y + (int)hv->cursor_h);
-+	w = x1 - x0;
-+	h = y1 - y0;
-+	if (w <= 0 || h <= 0)
++	s64 cx = hv->cursor_x, cy = hv->cursor_y;
++	s64 x0_s = max_t(s64, 0, cx), y0_s = max_t(s64, 0, cy);
++	s64 x1_s = min_t(s64, (s64)hv->fb_width, cx + (s64)hv->cursor_w);
++	s64 y1_s = min_t(s64, (s64)hv->fb_height, cy + (s64)hv->cursor_h);
++	if (x1_s <= x0_s || y1_s <= y0_s)
 +		return;
++	x0 = (int)x0_s; y0 = (int)y0_s; x1 = (int)x1_s; y1 = (int)y1_s;
++	w = x1 - x0; h = y1 - y0;
 +
-+	src_x0 = (u32)(x0 - hv->cursor_x);
-+	src_y0 = (u32)(y0 - hv->cursor_y);
++	src_x0 = (u32)(x0_s - cx);
++	src_y0 = (u32)(y0_s - cy);
 +
 +	for (row = 0; row < (u32)h; row++) {
 +		size_t off = (size_t)(y0 + (int)row) * hv->fb_pitch + (size_t)x0 * 4U;
@@ -836,17 +836,17 @@ diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
 +	    sdev->format->cpp[0] != 4 || sdev->cursor_w == 0 || sdev->cursor_h == 0)
 +		return;
 +
-+	x0 = max(0, sdev->cursor_x);
-+	y0 = max(0, sdev->cursor_y);
-+	x1 = min(fb_w, sdev->cursor_x + (int)sdev->cursor_w);
-+	y1 = min(fb_h, sdev->cursor_y + (int)sdev->cursor_h);
-+	w = x1 - x0;
-+	h = y1 - y0;
-+	if (w <= 0 || h <= 0)
++	s64 cx = sdev->cursor_x, cy = sdev->cursor_y;
++	s64 x0_s = max_t(s64, 0, cx), y0_s = max_t(s64, 0, cy);
++	s64 x1_s = min_t(s64, (s64)fb_w, cx + (s64)sdev->cursor_w);
++	s64 y1_s = min_t(s64, (s64)fb_h, cy + (s64)sdev->cursor_h);
++	if (x1_s <= x0_s || y1_s <= y0_s)
 +		return;
++	x0 = (int)x0_s; y0 = (int)y0_s; x1 = (int)x1_s; y1 = (int)y1_s;
++	w = x1 - x0; h = y1 - y0;
 +
-+	src_x0 = (u32)(x0 - sdev->cursor_x);
-+	src_y0 = (u32)(y0 - sdev->cursor_y);
++	src_x0 = (u32)(x0_s - cx);
++	src_y0 = (u32)(y0_s - cy);
 +
 +	for (row = 0; row < (u32)h; row++) {
 +		size_t off = (size_t)(y0 + (int)row) * sdev->pitch + (size_t)x0 * 4U;

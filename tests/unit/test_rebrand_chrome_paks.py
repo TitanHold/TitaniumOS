@@ -176,6 +176,24 @@ class RebrandTextRulesTests(unittest.TestCase):
             # Re-running is idempotent (0 strings changed)
             self.assertEqual(MOD.rebrand_en_us_pak(pak_path), 0)
 
+    def test_replace_svg_group_by_id_handles_nested_g_and_is_idempotent(self) -> None:
+        svg = (
+            '<iron-iconset-svg><svg><defs>'
+            '<g id="keep-me"><g><circle cx="1" cy="1" r="1"/></g></g>'
+            '<g id="google-g"><g transform="scale(0.5)"><path d="M0 0z"/></g></g>'
+            '<g id="after"><rect width="1" height="1"/></g>'
+            '</defs></svg></iron-iconset-svg>'
+        )
+        first, count1 = MOD.replace_svg_group_by_id(svg, "google-g", MOD.TITANIUM_ICONSET_GOOGLE_G)
+        self.assertEqual(count1, 1)
+        self.assertEqual(first.count("<g"), first.count("</g>"), first)
+        self.assertIn('<g id="keep-me"><g><circle cx="1" cy="1" r="1"/></g></g>', first)
+        self.assertIn('<g id="after"><rect width="1" height="1"/></g>', first)
+        # Re-running over TITANIUM_ICONSET_GOOGLE_G (which itself contains nested <g>) must be strictly idempotent
+        second, count2 = MOD.replace_svg_group_by_id(first, "google-g", MOD.TITANIUM_ICONSET_GOOGLE_G)
+        self.assertEqual(count2, 1)
+        self.assertEqual(second, first)
+
     @unittest.skipUnless(HAS_PIL and shutil.which("zstd"), "requires Pillow and zstd CLI")
     def test_rebrand_resources_pak_surgical_iconset_and_svgs(self) -> None:
         from PIL import Image

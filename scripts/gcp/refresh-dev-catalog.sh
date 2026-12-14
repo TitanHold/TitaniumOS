@@ -90,10 +90,15 @@ if grep -q "BEGIN ENCRYPTED PRIVATE KEY" "${ED_KEY}"; then
     echo "Error: ${ED_KEY} is encrypted; set TITANIUMOS_KEY_PASSPHRASE_FD or TITANIUMOS_KEY_PASSPHRASE_FILE." >&2
     exit 1
   fi
-  if [[ -d /dev/shm && -w /dev/shm ]]; then
-    PASS_TMPDIR="$(mktemp -d /dev/shm/titaniumos-refresh.XXXXXXXXXX)"
-  else
+  shm_dir="${TITANIUMOS_SHM_DIR:-/dev/shm}"
+  if [[ -d "${shm_dir}" && -w "${shm_dir}" ]]; then
+    PASS_TMPDIR="$(mktemp -d "${shm_dir%/}/titaniumos-refresh.XXXXXXXXXX")"
+  elif [[ "${TITANIUMOS_ALLOW_DISK_TMP:-false}" == "true" ]]; then
     PASS_TMPDIR="$(mktemp -d)"
+    echo "Warning: ${shm_dir} unavailable; using disk-backed temp dir ${PASS_TMPDIR} (TITANIUMOS_ALLOW_DISK_TMP=true)." >&2
+  else
+    echo "Error: ${shm_dir} is not writable; refusing to decrypt signing key onto disk (set TITANIUMOS_ALLOW_DISK_TMP=true to override)." >&2
+    exit 1
   fi
   chmod 0700 "${PASS_TMPDIR}"
   if [[ -n "${fd_val}" ]]; then

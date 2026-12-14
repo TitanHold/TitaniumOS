@@ -379,6 +379,44 @@ def zstd_compress_chrome_frame(payload: bytes) -> bytes:
     return frame
 
 
+def replace_svg_group_by_id(svg_text: str, group_id: str, replacement: str) -> tuple[str, int]:
+    """Replace every `<g ... id="<group_id>" ...>...</g>` balancing nested `<g>` tags."""
+    open_re = re.compile(rf'<g\b[^>]*\bid="{re.escape(group_id)}"[^>]*>', re.DOTALL)
+    token_re = re.compile(r"<(/?)g\b([^>]*?)(/?)>", re.DOTALL)
+    out: list[str] = []
+    pos = 0
+    matches = 0
+    while True:
+        m = open_re.search(svg_text, pos)
+        if m is None:
+            out.append(svg_text[pos:])
+            break
+        start = m.start()
+        if m.group(0).rstrip().endswith("/>"):
+            end = m.end()
+        else:
+            depth = 1
+            scan = m.end()
+            end = -1
+            for tok in token_re.finditer(svg_text, scan):
+                is_close = bool(tok.group(1))
+                is_self_closing = bool(tok.group(3))
+                if is_close:
+                    depth -= 1
+                elif not is_self_closing:
+                    depth += 1
+                if depth == 0:
+                    end = tok.end()
+                    break
+            if end < 0:
+                raise ValueError(f'Unclosed <g id="{group_id}"> element in SVG iconset')
+        out.append(svg_text[pos:start])
+        out.append(replacement)
+        pos = end
+        matches += 1
+    return "".join(out), matches
+
+
 def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
     """Replace targeted product logo PNGs and zstd-compressed SVGs in resources.pak."""
     data = pak_path.read_bytes()
@@ -432,12 +470,8 @@ def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
         ).stdout.decode("utf-8")
     else:
         iconset_text = iconset_payload.decode("utf-8")
-    updated_iconset, g_matches = re.subn(
-        r'<g\b[^>]*\bid="google-g"[^>]*>.*?</g>',
-        TITANIUM_ICONSET_GOOGLE_G,
-        iconset_text,
-        count=0,
-        flags=re.DOTALL,
+    updated_iconset, g_matches = replace_svg_group_by_id(
+        iconset_text, "google-g", TITANIUM_ICONSET_GOOGLE_G
     )
     if g_matches != 1:
         raise ValueError(
