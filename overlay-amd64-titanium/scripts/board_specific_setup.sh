@@ -23,10 +23,10 @@ board_finalize_base_image() {
 	fi
 
 	# Dev-only OTA end-to-end KVM test trust & serial command channel (docs/OTA-E2E-TEST-DESIGN.md).
-	# Triple-gated in build-image.sh and re-checked here against the dev-autologin package directory
+	# Triple-gated in build-image.sh and re-checked here against the dev-autologin autologin-prepare binary
 	# so this block can never run on a base, appliance or release image.
 	if [[ -n "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT:-}" ]]; then
-		if [[ ! -d "${root_fs_dir}/usr/share/titaniumos/autologin" ]]; then
+		if [[ ! -x "${root_fs_dir}/usr/libexec/titaniumos/autologin-prepare" ]]; then
 			die "SECURITY ERROR: TITANIUMOS_OTA_TEST_CA_IN_CHROOT set on a non-dev-autologin rootfs"
 		fi
 		if [[ ! -f "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT}" ]]; then

@@ -296,5 +296,16 @@ class VerifyKvmSnippetTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 1, f"Expected exit 1 for {bad_args}, got {res.returncode}: {res.stderr}")
                 self.assertIn("SECURITY ERROR", res.stderr)
 
+    def test_board_specific_setup_checks_autologin_prepare(self) -> None:
+        bss = (REPO_ROOT / "overlay-amd64-titanium/scripts/board_specific_setup.sh").read_text(encoding="utf-8")
+        ebuild_dir = REPO_ROOT / "overlay-amd64-titanium/chromeos-base/titaniumos-autologin"
+        ebuilds = sorted(ebuild_dir.glob("*.ebuild"))
+        self.assertTrue(ebuilds, "Missing titaniumos-autologin ebuild")
+        ebuild_txt = ebuilds[-1].read_text(encoding="utf-8")
+        self.assertIn("/usr/libexec/titaniumos", ebuild_txt)
+        self.assertIn("autologin-prepare", ebuild_txt)
+        self.assertIn("/usr/libexec/titaniumos/autologin-prepare", bss)
+        self.assertNotIn("/usr/share/titaniumos/autologin", bss)
+
 if __name__ == "__main__":
     unittest.main()
