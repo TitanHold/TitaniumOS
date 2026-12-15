@@ -752,8 +752,8 @@ def run_ota_e2e_stage(
     ser_boot1 = str(Path(out_dir) / "serial-ota-boot1.log")
     ser_boot2 = str(Path(out_dir) / "serial-ota-boot2.log")
     qemu_err_log = str(Path(out_dir) / "qemu-ota-stderr.log")
-    tpm_dir = str(work_p / "swtpm")
-    tpm_s = str(work_p / "swtpm/sock")
+    tpm_dir = f"/tmp/tios-ota-swtpm-{os.getpid()}"
+    tpm_s = f"{tpm_dir}/sock"
 
     results: dict[str, object] = {}
     tpm_proc = None
@@ -954,6 +954,7 @@ def run_ota_e2e_stage(
             except OSError:
                 pass
         stop_swtpm_fn(tpm_proc)
+        shutil.rmtree(tpm_dir, ignore_errors=True)
         proxy.stop()
         server.stop()
         if decrypted_keys_dir is not None:
