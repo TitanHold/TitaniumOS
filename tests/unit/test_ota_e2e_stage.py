@@ -328,6 +328,28 @@ class OtaE2eStageTests(unittest.TestCase):
         self.assertLess(wait_idx, wc_idx)
         self.assertIn('agent.run("sync")', src)
 
+    def test_ensure_guest_offutt_hosts_clears_crosdns_overlay(self) -> None:
+        mod = _load_stage()
+
+        class _OkAgent:
+            def run(self, _cmd: str, timeout: float = 180.0) -> tuple[int, str]:
+                return 0, "10.0.2.100      offutt.ca\n"
+
+        mod._ensure_guest_offutt_hosts(_OkAgent())
+
+        class _BadAgent:
+            def run(self, cmd: str, timeout: float = 180.0) -> tuple[int, str]:
+                if "getent hosts offutt.ca" in cmd:
+                    return 2, ""
+                return 0, "127.0.0.1 localhost\n"
+
+        with self.assertRaises(RuntimeError) as ctx:
+            mod._ensure_guest_offutt_hosts(_BadAgent())
+        self.assertIn("failed to resolve offutt.ca", str(ctx.exception))
+
+        src = STAGE_PY.read_text(encoding="utf-8")
+        self.assertIn("_ensure_guest_offutt_hosts(agent)", src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -765,6 +765,32 @@ def _parse_current_op(status_text: str) -> str:
     return op_line.split("=", 1)[1].strip() if "=" in op_line else ""
 
 
+def _guest_net_diag(agent: GuestSerialAgent) -> str:
+    _, diag = agent.run(
+        "echo '--- getent ---'; getent hosts offutt.ca 2>&1 || true; "
+        "echo '--- mounts ---'; grep hosts /proc/mounts 2>&1 || true; "
+        "echo '--- ip ---'; ip -4 addr show scope global 2>&1 || true; ip route 2>&1 || true"
+    )
+    return diag
+
+
+def _ensure_guest_offutt_hosts(agent: GuestSerialAgent) -> None:
+    """Stop crosdns and unmount its /etc/hosts overlay if it hid 10.0.2.100 offutt.ca."""
+    rc, out = agent.run(
+        "if ! grep -qE '^10\\.0\\.2\\.100[[:space:]]+offutt\\.ca([[:space:]]|$)' /etc/hosts 2>/dev/null; then "
+        "  stop crosdns >/dev/null 2>&1 || true; "
+        "  umount /etc/hosts >/dev/null 2>&1 || umount -l /etc/hosts >/dev/null 2>&1 || true; "
+        "  if ! grep -qE '^10\\.0\\.2\\.100[[:space:]]+offutt\\.ca([[:space:]]|$)' /etc/hosts 2>/dev/null; then "
+        "    printf '\\n10.0.2.100 offutt.ca\\n' >> /etc/hosts 2>/dev/null || true; "
+        "  fi; "
+        "fi; "
+        "getent hosts offutt.ca"
+    )
+    if rc != 0 or "10.0.2.100" not in out:
+        _, extra = agent.run("cat /etc/hosts 2>&1 || true; mount | grep hosts 2>&1 || true; ip -4 addr 2>&1 || true")
+        raise RuntimeError(f"Guest failed to resolve offutt.ca -> 10.0.2.100 (rc={rc}): {out}\n{extra}")
+
+
 def _wait_update_engine_idle(agent: GuestSerialAgent, timeout: float = 15.0) -> None:
     """Wait until update_engine reaches UPDATE_STATUS_IDLE, restarting it if stuck in a post-attempt state."""
     deadline = time.time() + timeout
@@ -789,8 +815,10 @@ def _wait_update_engine_idle(agent: GuestSerialAgent, timeout: float = 15.0) -> 
 
 
 def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, timeout: float = 300.0) -> tuple[str, str]:
-    """Wait for IDLE, trigger an update check/apply non-blockingly, and poll until terminal state."""
+    """Wait for IDLE, ensure offutt.ca hosts mapping, trigger non-blockingly, and poll until terminal state."""
+    _ensure_guest_offutt_hosts(agent)
     _wait_update_engine_idle(agent)
+    _ensure_guest_offutt_hosts(agent)
     _, log_len_str = agent.run("wc -c </var/log/update_engine.log 2>/dev/null || echo 0")
     log_offset = int(log_len_str.strip() or "0")
     _, trigger_out = agent.run(
@@ -822,11 +850,19 @@ def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, time
                     time.sleep(0.5)
                     _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
                 if expect_success:
-                    raise AssertionError(f"Expected update success, but ended in {op}!\nTrigger:{trigger_out}\nStatus:\n{st}\nLog:\n{tail_log[-8000:]}")
+                    diag = f"\nNetDiag:\n{_guest_net_diag(agent)}" if "HTTPResponseCode=0" in tail_log else ""
+                    raise AssertionError(
+                        f"Expected update success, but ended in {op}!\nTrigger:{trigger_out}\nStatus:\n{st}\nLog:\n{tail_log[-8000:]}{diag}"
+                    )
                 return op, tail_log
         time.sleep(1.5)
     _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
     raise TimeoutError(f"Timed out waiting for update_engine terminal state (last={last_status}):\n{tail_log[-8000:]}")
+
+
+def _raise_refusal_missing(agent: GuestSerialAgent, label: str, log_text: str) -> None:
+    diag = f"\nNetDiag:\n{_guest_net_diag(agent)}" if "HTTPResponseCode=0" in log_text else ""
+    raise AssertionError(f"{label} missing expected refusal log:\n{log_text[-8000:]}{diag}")
 
 
 def run_ota_e2e_stage(
@@ -951,6 +987,8 @@ def run_ota_e2e_stage(
             time.sleep(1.5)
         else:
             raise RuntimeError("Guest network or update_engine failed to become ready")
+        agent.run("stop crosdns >/dev/null 2>&1 || true; umount /etc/hosts >/dev/null 2>&1 || umount -l /etc/hosts >/dev/null 2>&1 || true")
+        _ensure_guest_offutt_hosts(agent)
 
         # Section 3 & 4.3 baseline checks
         _, nss_out = agent.run("grep -E '^hosts:' /etc/nsswitch.conf")
@@ -979,7 +1017,7 @@ def run_ota_e2e_stage(
         server.start_static_xml(downgrade_xml)
         _, log_down = _trigger_and_wait_result(agent, expect_success=False)
         if "not newer than the running version" not in log_down:
-            raise AssertionError(f"Downgrade negative check missing expected refusal log:\n{log_down[-8000:]}")
+            _raise_refusal_missing(agent, "Downgrade negative check", log_down)
         results["neg_downgrade"] = "REFUSED_AS_EXPECTED"
         print("[OTA-E2E] Negative 1 (Downgrade V_N -> V_N): PASS (refused)", flush=True)
 
@@ -987,7 +1025,7 @@ def run_ota_e2e_stage(
         server.start(cat_expired, enforce_expiry=False)
         _, log_exp = _trigger_and_wait_result(agent, expect_success=False)
         if "Offutt freshness statement expired" not in log_exp:
-            raise AssertionError(f"Expired-freshness negative check missing expected refusal log:\n{log_exp[-8000:]}")
+            _raise_refusal_missing(agent, "Expired-freshness negative check", log_exp)
         results["neg_expired_freshness"] = "REFUSED_AS_EXPECTED"
         print("[OTA-E2E] Negative 2 (Expired freshness): PASS (refused)", flush=True)
 
@@ -995,7 +1033,7 @@ def run_ota_e2e_stage(
         server.start(cat_relabel)
         _, log_rel = _trigger_and_wait_result(agent, expect_success=False)
         if "signature verification failed" not in log_rel and "PQC verification failed" not in log_rel:
-            raise AssertionError(f"Relabelled-payload negative check missing expected refusal log:\n{log_rel[-8000:]}")
+            _raise_refusal_missing(agent, "Relabelled-payload negative check", log_rel)
         results["neg_relabelled_payload"] = "REFUSED_AS_EXPECTED"
         print("[OTA-E2E] Negative 3 (Relabelled v2 payload): PASS (refused)", flush=True)
 
@@ -1003,7 +1041,7 @@ def run_ota_e2e_stage(
         server.start(cat_bad_sha512)
         _, log_sha512 = _trigger_and_wait_result(agent, expect_success=False, timeout=420.0)
         if "offutt_sha512_calculator_.raw_hash() == payload_->offutt_sha512" not in log_sha512 and "kPayloadHashMismatchError" not in log_sha512:
-            raise AssertionError(f"F6 SHA-512 mismatch check did not hit DeltaPerformer SHA-512 failure:\n{log_sha512[-8000:]}")
+            _raise_refusal_missing(agent, "F6 SHA-512 mismatch check", log_sha512)
         _, slot_mid = agent.run("rootdev -s")
         if slot_mid.strip() != slot_before:
             raise AssertionError(f"Active slot changed after SHA-512 mismatch: {slot_mid}")
@@ -1041,6 +1079,8 @@ def run_ota_e2e_stage(
             if rc_ip2 == 0 and "10.0.2." in ip_out2 and "CURRENT_OP=" in ip_out2:
                 break
             time.sleep(1.5)
+        agent.run("stop crosdns >/dev/null 2>&1 || true; umount /etc/hosts >/dev/null 2>&1 || umount -l /etc/hosts >/dev/null 2>&1 || true")
+        _ensure_guest_offutt_hosts(agent)
 
         _, slot_after = agent.run("rootdev -s")
         slot_after = slot_after.strip()
@@ -1066,7 +1106,7 @@ def run_ota_e2e_stage(
         server.start(cat_epoch_rollback)
         _, log_rb = _trigger_and_wait_result(agent, expect_success=False)
         if "older than the highest seen epoch 5" not in log_rb:
-            raise AssertionError(f"Epoch-rollback negative check missing expected refusal log:\n{log_rb[-8000:]}")
+            _raise_refusal_missing(agent, "Epoch-rollback negative check", log_rb)
         results["neg_epoch_rollback"] = "REFUSED_AS_EXPECTED"
         print("[OTA-E2E] Negative 5 (Epoch rollback 2 < 5): PASS (refused)", flush=True)
 
