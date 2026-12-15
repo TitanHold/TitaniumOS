@@ -716,6 +716,14 @@ def _bump_catalog_to_epoch(
         _offutt_refresh(offutt_ctl, key_paths, catalog_path, ttl_hours=ttl_hours)
 
 
+def _build_guestfwd_netdev(tls_port: int) -> str:
+    """Build QEMU -netdev user arg using per-connection `cmd:` forwarding (not single-shot `-tcp:`)."""
+    proxy_script = str(SCRIPT_DIR / "ota_tls_proxy.py")
+    pipe_cmd = f"{sys.executable} {proxy_script} pipe --upstream 127.0.0.1:{tls_port}"
+    escaped_cmd = pipe_cmd.replace(",", ",,")
+    return f"user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:443-cmd:{escaped_cmd}"
+
+
 def _launch_ota_qemu(
     ovmf_code: str,
     vars_fd: str,
@@ -738,7 +746,7 @@ def _launch_ota_qemu(
         "-smp", "4",
         "-m", "4096",
         "-vga", "std",
-        "-netdev", f"user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:443-tcp:127.0.0.1:{tls_port}",
+        "-netdev", _build_guestfwd_netdev(tls_port),
         "-device", "virtio-net-pci,netdev=n0",
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
         "-drive", f"if=pflash,format=raw,file={vars_fd}",

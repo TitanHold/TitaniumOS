@@ -95,6 +95,72 @@ def make_test_pki(out_dir: Path, days: int = 2) -> dict[str, Path]:
     return {"ca_cert": ca_crt, "ca_key": ca_key, "leaf_cert": leaf_crt, "leaf_key": leaf_key}
 
 
+def _write_all_fd(fd: int, data: bytes, timeout: float) -> None:
+    """Write every byte in `data` to `fd`, waiting on select() if `fd` is non-blocking."""
+    view = memoryview(data)
+    total = 0
+    while total < len(view):
+        try:
+            written = os.write(fd, view[total:])
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            _, writable, errored = select.select([], [fd], [fd], timeout)
+            if errored or not writable:
+                raise OSError("timed out waiting for fd to become writable")
+            continue
+        if written <= 0:
+            raise OSError(f"short write to fd {fd}: {written}")
+        total += written
+
+
+def pipe_fds_to_tcp(
+    in_fd: int,
+    out_fd: int,
+    upstream: tuple[str, int],
+    idle_timeout: float = 180.0,
+    max_lifetime: float = 900.0,
+) -> None:
+    """Bridge `in_fd`/`out_fd` (stdin/stdout from QEMU guestfwd cmd:) to a loopback TCP upstream."""
+    deadline = time.monotonic() + max_lifetime
+    try:
+        with socket.create_connection(upstream, timeout=idle_timeout) as sock:
+            sock.settimeout(idle_timeout)
+            read_fds: list[object] = [in_fd, sock]
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                readable, _, errored = select.select(read_fds, [], read_fds, min(idle_timeout, remaining))
+                if errored or not readable:
+                    return
+                for src in readable:
+                    if src == in_fd:
+                        try:
+                            data = os.read(in_fd, BUFFER_SIZE)
+                        except (InterruptedError, BlockingIOError):
+                            continue
+                        if not data:
+                            read_fds.remove(in_fd)
+                            try:
+                                sock.shutdown(socket.SHUT_WR)
+                            except OSError:
+                                pass
+                            continue
+                        sock.sendall(data)
+                    else:
+                        try:
+                            data = sock.recv(BUFFER_SIZE)
+                        except (InterruptedError, BlockingIOError):
+                            continue
+                        if not data:
+                            return
+                        write_timeout = min(idle_timeout, max(1.0, deadline - time.monotonic()))
+                        _write_all_fd(out_fd, data, write_timeout)
+    except OSError:
+        return
+
+
 def _pump(a: socket.socket, b: socket.socket, idle_timeout: float, max_lifetime: float = 900.0) -> None:
     sockets = [a, b]
     deadline = time.monotonic() + max_lifetime
@@ -227,12 +293,32 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--key", required=True, type=Path)
     serve.add_argument("--idle-timeout", type=float, default=120.0)
     serve.add_argument("--max-connections", type=int, default=32)
+    pipe = sub.add_parser("pipe", help="bridge stdin/stdout to a loopback TCP upstream (for QEMU guestfwd cmd:)")
+    pipe.add_argument("--upstream", required=True, help="loopback HOST:PORT of OtaTlsProxy")
+    pipe.add_argument("--idle-timeout", type=float, default=180.0)
+    pipe.add_argument("--max-lifetime", type=float, default=900.0)
     args = parser.parse_args(argv)
 
     if args.cmd == "make-pki":
         paths = make_test_pki(args.out_dir, args.days)
         for name, path in paths.items():
             print(f"{name}={path}")
+        return 0
+
+    if args.cmd == "pipe":
+        try:
+            upstream = parse_loopback_endpoint(args.upstream)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        # libslirp's fork_exec dups the guest socketpair onto fd 0, 1, and 2, so silence stderr
+        # before bridging bytes to avoid corrupting the guest TLS stream.
+        with open(os.devnull, "wb") as dn:
+            os.dup2(dn.fileno(), 2)
+        try:
+            pipe_fds_to_tcp(0, 1, upstream, idle_timeout=args.idle_timeout, max_lifetime=args.max_lifetime)
+        except (OSError, KeyboardInterrupt):
+            pass
         return 0
 
     try:

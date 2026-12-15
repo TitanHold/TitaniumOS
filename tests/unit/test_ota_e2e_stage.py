@@ -351,6 +351,17 @@ class OtaE2eStageTests(unittest.TestCase):
         self.assertIn("_ensure_guest_offutt_hosts(agent)", src)
         self.assertNotIn("getent", src)
 
+    def test_guestfwd_uses_per_connection_cmd_pipe(self) -> None:
+        mod = _load_stage()
+        netdev = mod._build_guestfwd_netdev(44443)
+        self.assertIn("user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:443-cmd:", netdev)
+        self.assertIn("ota_tls_proxy.py pipe --upstream 127.0.0.1:44443", netdev)
+        self.assertNotIn("-tcp:127.0.0.1:", netdev)
+
+        src = STAGE_PY.read_text(encoding="utf-8")
+        self.assertIn("_build_guestfwd_netdev(tls_port)", src)
+        self.assertNotIn("-tcp:127.0.0.1:", src)
+
 
 if __name__ == "__main__":
     unittest.main()

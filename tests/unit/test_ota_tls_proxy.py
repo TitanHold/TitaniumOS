@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import http.server
 import importlib.util
+import os
 import shutil
 import socket
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -54,6 +56,10 @@ class EndpointTests(unittest.TestCase):
         rc = proxy_mod.main(["serve", "--listen", "0.0.0.0:8443", "--upstream", "127.0.0.1:1",
                              "--cert", "x", "--key", "y"])
         self.assertEqual(rc, 2)
+
+    def test_pipe_refuses_non_loopback_upstream(self) -> None:
+        self.assertEqual(proxy_mod.main(["pipe", "--upstream", "0.0.0.0:443"]), 2)
+        self.assertEqual(proxy_mod.main(["pipe", "--upstream", "10.0.2.2:443"]), 2)
 
 
 @unittest.skipUnless(shutil.which("openssl"), "requires the openssl CLI")
@@ -129,6 +135,34 @@ class ProxyTests(unittest.TestCase):
             (root / "etc").mkdir()
             shutil.copy(self.pki["ca_cert"], store / "ota-test.pem")
             self.assertTrue(guard_mod.scan_rootfs(root))
+
+    @unittest.skipIf(os.name == "nt", "POSIX socketpair/fd select test")
+    def test_pipe_subcommand_handles_multiple_sequential_tls_connections(self) -> None:
+        ctx = self._client_ctx()
+        ctx.options &= ~getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+        script = str(REPO_ROOT / "scripts/gcp/ota_tls_proxy.py")
+        for idx in range(3):
+            sp_client, sp_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, script, "pipe", "--upstream", f"127.0.0.1:{self.proxy.port}"],
+                    stdin=sp_child,
+                    stdout=sp_child,
+                    stderr=sp_child,
+                )
+                sp_child.close()
+                with ctx.wrap_socket(sp_client, server_hostname="offutt.ca") as tls:
+                    path = f"/service/update2/{idx}"
+                    req = f"GET {path} HTTP/1.1\r\nHost: offutt.ca\r\nConnection: close\r\n\r\n".encode("ascii")
+                    tls.sendall(req)
+                    data = b""
+                    while chunk := tls.recv(4096):
+                        data += chunk
+                self.assertIn(b"200", data.split(b"\r\n", 1)[0])
+                self.assertIn(f'"path":"{path}"'.encode("ascii"), data)
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                sp_client.close()
 
 
 if __name__ == "__main__":
