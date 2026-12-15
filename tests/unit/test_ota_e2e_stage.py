@@ -373,6 +373,16 @@ class OtaE2eStageTests(unittest.TestCase):
         self.assertIn("_build_guestfwd_netdev(tls_port)", src)
         self.assertNotIn("-tcp:127.0.0.1:", src)
 
+    def test_compact_ue_log_collapses_large_pqc_signatures(self) -> None:
+        mod = _load_stage()
+        big_sig = "A" * 6000
+        raw = f'ERROR line\n<response><app><updatecheck status="noupdate" OffuttFreshnessMlDsa87="{big_sig}"/></app></response>\nProcessing Done.\n'
+        compacted = mod._compact_ue_log(raw)
+        self.assertIn('OffuttFreshnessMlDsa87="<b64:6000>"', compacted)
+        self.assertIn("ERROR line", compacted)
+        self.assertIn("Processing Done.", compacted)
+        self.assertLess(len(compacted), 250)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import struct
@@ -845,6 +846,15 @@ def _wait_update_engine_idle(agent: GuestSerialAgent, timeout: float = 25.0) -> 
     raise RuntimeError(f"update_engine failed to reach UPDATE_STATUS_IDLE:\n{last_status}")
 
 
+def _compact_ue_log(log_text: str) -> str:
+    """Collapse multi-KB base64 XML signature attributes so assertion tails show actual log lines."""
+    return re.sub(
+        r'(Offutt(?:Freshness|Signature)(?:Ed25519|MlDsa87)|MetadataSignatureRsa)="[^"]{80,}"',
+        lambda m: f'{m.group(1)}="<b64:{len(m.group(0)) - len(m.group(1)) - 3}>"',
+        log_text,
+    )
+
+
 def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, timeout: float = 300.0) -> tuple[str, str]:
     """Wait for IDLE, ensure offutt.ca hosts mapping, trigger non-blockingly, and poll until terminal state."""
     _ensure_guest_offutt_hosts(agent)
@@ -874,11 +884,13 @@ def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, time
         if op == "UPDATE_STATUS_UPDATED_NEED_REBOOT":
             _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
             if not expect_success:
-                raise AssertionError(f"Expected update refusal, but update succeeded!\nStatus:\n{st}\nLog:\n{tail_log[-8000:]}")
+                raise AssertionError(
+                    f"Expected update refusal, but update succeeded!\nStatus:\n{st}\nLog:\n{_compact_ue_log(tail_log)[-12000:]}"
+                )
             return op, tail_log
         if op in ("", "UPDATE_STATUS_IDLE", "UPDATE_STATUS_REPORTING_ERROR_EVENT"):
             _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
-            if "<updatecheck" in tail_log or "UpdateCheckAllowed" in tail_log:
+            if "<updatecheck/>" in tail_log or "<updatecheck>" in tail_log or "UpdateCheckAllowed" in tail_log:
                 saw_check = True
             check_finished = (
                 "Processing Done." in tail_log
@@ -890,7 +902,7 @@ def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, time
                 if expect_success:
                     diag = f"\nNetDiag:\n{_guest_net_diag(agent)}" if "HTTPResponseCode=0" in tail_log else ""
                     raise AssertionError(
-                        f"Expected update success, but ended in {op}!\nTrigger:{trigger_out}\nStatus:\n{st}\nLog:\n{tail_log[-8000:]}{diag}"
+                        f"Expected update success, but ended in {op}!\nTrigger:{trigger_out}\nStatus:\n{st}\nLog:\n{_compact_ue_log(tail_log)[-12000:]}{diag}"
                     )
                 return op, tail_log
             if not saw_check and not retriggered and op == "UPDATE_STATUS_IDLE" and (time.time() - start_t) > 12.0:
@@ -898,12 +910,14 @@ def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, time
                 retriggered = True
         time.sleep(1.5)
     _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
-    raise TimeoutError(f"Timed out waiting for update_engine terminal state (last={last_status}):\n{tail_log[-8000:]}")
+    raise TimeoutError(
+        f"Timed out waiting for update_engine terminal state (last={last_status}):\n{_compact_ue_log(tail_log)[-12000:]}"
+    )
 
 
 def _raise_refusal_missing(agent: GuestSerialAgent, label: str, log_text: str) -> None:
     diag = f"\nNetDiag:\n{_guest_net_diag(agent)}" if "HTTPResponseCode=0" in log_text else ""
-    raise AssertionError(f"{label} missing expected refusal log:\n{log_text[-8000:]}{diag}")
+    raise AssertionError(f"{label} missing expected refusal log:\n{_compact_ue_log(log_text)[-12000:]}{diag}")
 
 
 def run_ota_e2e_stage(
@@ -1093,7 +1107,7 @@ def run_ota_e2e_stage(
         server.start(cat_valid_n1)
         op_ok, log_up = _trigger_and_wait_result(agent, expect_success=True, timeout=420.0)
         if "Payload SHA-512 matches the Offutt-signed digest." not in log_up:
-            raise AssertionError(f"Positive N->N+1 log missing F6 SHA-512 confirmation:\n{log_up[-8000:]}")
+            raise AssertionError(f"Positive N->N+1 log missing F6 SHA-512 confirmation:\n{_compact_ue_log(log_up)[-12000:]}")
         print(f"[OTA-E2E] N -> N+1 downloaded, verified (Ed25519+ML-DSA-87+RSA-4096+SHA-256+SHA-512), status={op_ok}; rebooting...", flush=True)
 
         # Flush GPT slot B priority and persisted prefs before ACPI shutdown.
