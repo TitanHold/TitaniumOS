@@ -646,6 +646,9 @@ PY
 
     build_image_args=(
       --board="${BOARD}"
+      # ChromiumOS defaults `cros build-image base` to the "usb" layout (2 MiB ROOT-B);
+      # direct-boot .bin/.vhdx images require a full 2 GiB ROOT-B for A/B OTAs.
+      --disk-layout=base
       --enable-rootfs-verification
       --version="${VERSION}"
       --replace

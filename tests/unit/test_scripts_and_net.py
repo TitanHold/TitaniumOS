@@ -575,6 +575,17 @@ class ScriptsAndNetTests(unittest.TestCase):
                 capture_output=True,
             )
 
+    def test_disk_layout_and_build_image_allocate_full_root_b(self):
+        layout_path = REPO_ROOT / "overlay-amd64-titanium/scripts/disk_layout.json"
+        layout = json.loads(layout_path.read_text(encoding="utf-8"))
+        for variant in ("base", "usb", "usb-updatable"):
+            parts = {p["num"]: p for p in layout["layouts"][variant]}
+            self.assertIn(5, parts, f"partition 5 (ROOT-B) missing in layout {variant!r}")
+            self.assertEqual(parts[5].get("size"), "2 GiB", f"ROOT-B must be 2 GiB in {variant!r}")
+
+        build_sh = (REPO_ROOT / "scripts/build-image.sh").read_text(encoding="utf-8")
+        self.assertIn("--disk-layout=base", build_sh)
+
 
 if __name__ == "__main__":
     unittest.main()
