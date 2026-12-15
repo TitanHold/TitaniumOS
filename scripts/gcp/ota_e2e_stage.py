@@ -253,6 +253,19 @@ def parse_rfc3339_unix(ts: str) -> int:
     return int(dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp())
 
 
+def mutate_expired_catalog(catalog: dict, now_utc: dt.datetime | None = None) -> dict:
+    """Return a copy of `catalog` whose freshness window expired 2h ago while keeping expires_at > generated_at."""
+    cat = json.loads(json.dumps(catalog))
+    ref = now_utc or dt.datetime.now(dt.timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=dt.timezone.utc)
+    else:
+        ref = ref.astimezone(dt.timezone.utc)
+    cat["generated_at"] = (ref - dt.timedelta(hours=26)).isoformat().replace("+00:00", "Z")
+    cat["expires_at"] = (ref - dt.timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    return cat
+
+
 def mutate_relabelled_catalog(catalog: dict) -> dict:
     """Move a beta-signed release entry onto the stable channel (keeping beta valid & empty)."""
     cat = json.loads(json.dumps(catalog))
@@ -885,6 +898,12 @@ def run_ota_e2e_stage(
             _offutt_publish(offutt_ctl, key_paths, cat_downgrade, storage_p, Path(payload_n1), version_n, channel="stable", ttl_hours=24)
             _offutt_verify_catalog(offutt_ctl, key_paths, cat_downgrade)
 
+            cat_expired = work_p / "cat_expired.json"
+            exp_outer = json.loads(cat_downgrade.read_text(encoding="utf-8"))
+            exp_inner = mutate_expired_catalog(json.loads(exp_outer["catalog_json"]))
+            exp_signed = resign_catalog_envelope(exp_outer, exp_inner, sign_ed_fn, sign_mldsa_fn)
+            cat_expired.write_text(json.dumps(exp_signed, indent=2) + "\n", encoding="utf-8")
+
             cat_relabel = work_p / "cat_relabel.json"
             _offutt_publish(offutt_ctl, key_paths, cat_relabel, storage_p, Path(payload_n1), version_n1, channel="beta", ttl_hours=24)
             rel_outer = json.loads(cat_relabel.read_text(encoding="utf-8"))
@@ -964,17 +983,9 @@ def run_ota_e2e_stage(
         results["neg_downgrade"] = "REFUSED_AS_EXPECTED"
         print("[OTA-E2E] Negative 1 (Downgrade V_N -> V_N): PASS (refused)", flush=True)
 
-        # Negative 2: Expired freshness (advance guest wallclock +30h past 24h TTL while keeping <48h TLS cert valid, then restore)
-        server.start(cat_downgrade)
-        now_host = int(time.time())
-        target_ts = now_host + 30 * 3600
-        rc_date, date_out = agent.run(f"stop chronyd >/dev/null 2>&1 || true; date -s '@{target_ts}' >/dev/null && date +%s")
-        if rc_date != 0 or not date_out.strip().isdigit() or int(date_out.strip()) < target_ts - 60:
-            raise AssertionError(f"Failed to advance guest clock for expired-freshness check (rc={rc_date}): {date_out}")
-        try:
-            _, log_exp = _trigger_and_wait_result(agent, expect_success=False)
-        finally:
-            agent.run(f"date -s '@{int(time.time())}' >/dev/null")
+        # Negative 2: Expired freshness (authentically signed catalog with expires_at 2h in the past; server allows serving it so device VerifyOffuttFreshness refuses it)
+        server.start(cat_expired, enforce_expiry=False)
+        _, log_exp = _trigger_and_wait_result(agent, expect_success=False)
         if "Offutt freshness statement expired" not in log_exp:
             raise AssertionError(f"Expired-freshness negative check missing expected refusal log:\n{log_exp[-8000:]}")
         results["neg_expired_freshness"] = "REFUSED_AS_EXPECTED"
@@ -1080,5 +1091,11 @@ def run_ota_e2e_stage(
         shutil.rmtree(tpm_dir, ignore_errors=True)
         proxy.stop()
         server.stop()
+        srv_log = work_p / "offutt-server.log"
+        if srv_log.is_file():
+            try:
+                shutil.copy2(srv_log, Path(out_dir) / "offutt-server.log")
+            except OSError:
+                pass
         if decrypted_keys_dir is not None:
             shutil.rmtree(decrypted_keys_dir, ignore_errors=True)

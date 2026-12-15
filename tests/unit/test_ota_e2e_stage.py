@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import importlib.util
 import json
@@ -249,7 +250,7 @@ class OtaE2eStageTests(unittest.TestCase):
         self.assertIn('tpm_dir = f"/tmp/tios-ota-swtpm-{os.getpid()}"', src)
         self.assertNotIn('work_p / "swtpm"', src)
 
-    def test_static_xml_replay_server_and_expiry_within_tls_ttl(self) -> None:
+    def test_static_xml_replay_server_and_signed_expired_catalog(self) -> None:
         mod = _load_stage()
         sample_xml = b'<?xml version="1.0"?><response protocol="3.0"><app status="ok"/></response>'
         with tempfile.TemporaryDirectory() as td:
@@ -269,10 +270,17 @@ class OtaE2eStageTests(unittest.TestCase):
             finally:
                 srv.stop()
 
+        now = dt.datetime(2026, 12, 15, 6, 0, 0, tzinfo=dt.timezone.utc)
+        exp = mod.mutate_expired_catalog(_sample_catalog("2026.12.15.1"), now_utc=now)
+        gen_ts = mod.parse_rfc3339_unix(exp["generated_at"])
+        exp_ts = mod.parse_rfc3339_unix(exp["expires_at"])
+        self.assertLess(gen_ts, exp_ts)
+        self.assertLess(exp_ts, int(now.timestamp()))
+
         src = STAGE_PY.read_text(encoding="utf-8")
         self.assertIn("server.start_static_xml(downgrade_xml)", src)
-        self.assertIn("target_ts = now_host + 30 * 3600", src)
-        self.assertNotIn("72 * 3600", src)
+        self.assertIn("server.start(cat_expired, enforce_expiry=False)", src)
+        self.assertNotIn("date -s", src)
 
     def test_wait_update_engine_idle_restart_and_sync_before_reboot(self) -> None:
         mod = _load_stage()
