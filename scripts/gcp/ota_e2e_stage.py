@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import hashlib
+import http.server
 import importlib.util
 import json
 import os
@@ -26,7 +27,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.request
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -461,8 +464,74 @@ class OffuttLocalServer:
         self.port = free_loopback_port()
         self.proc: subprocess.Popen | None = None
         self._log_fh = None
+        self._http_server: http.server.ThreadingHTTPServer | None = None
+        self._http_thread: threading.Thread | None = None
         self.cfg_path = work_dir / "offutt-test.toml"
         self.log_path = work_dir / "offutt-server.log"
+
+    def capture_update_xml(self, app_id: str, board: str, channel: str, client_version: str) -> bytes:
+        """Query the live offutt-server with a synthetic older version to capture an authentic signed <updatecheck> XML."""
+        req_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<request protocol="3.0" version="ChromeOSUpdateEngine-0.1.0.0" '
+            'updaterversion="ChromeOSUpdateEngine-0.1.0.0" ismachine="1">'
+            '<os version="Indy" platform="Chrome OS" sp="x86_64"/>'
+            f'<app appid="{app_id}" version="{client_version}" track="{channel}-channel" board="{board}">'
+            '<updatecheck/>'
+            '</app></request>\n'
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/service/update2",
+            data=req_xml,
+            headers={"Content-Type": "application/xml; charset=utf-8"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            return resp.read()
+
+    def start_static_xml(self, xml_bytes: bytes) -> None:
+        """Serve a pre-captured signed Omaha XML response on loopback (e.g. compromised-server downgrade replay)."""
+        self.stop()
+
+        class _StaticOmahaHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml; charset=utf-8")
+                self.send_header("Content-Length", str(len(xml_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(xml_bytes)
+
+            def log_message(self, _format: str, *_args) -> None:
+                return
+
+        class _ReusableHttpServer(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        srv = _ReusableHttpServer(("127.0.0.1", self.port), _StaticOmahaHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", self.port), timeout=0.5):
+                        self._http_server = srv
+                        self._http_thread = th
+                        return
+                except OSError:
+                    time.sleep(0.05)
+            raise RuntimeError("Timed out waiting for static XML replay server listener")
+        except Exception:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
+            raise
 
     def start(self, catalog_path: Path, enforce_expiry: bool = True) -> None:
         self.stop()
@@ -496,6 +565,16 @@ class OffuttLocalServer:
         raise RuntimeError("Timed out waiting for offutt-server listener")
 
     def stop(self) -> None:
+        if self._http_server is not None:
+            try:
+                self._http_server.shutdown()
+                self._http_server.server_close()
+            except OSError:
+                pass
+            self._http_server = None
+        if self._http_thread is not None:
+            self._http_thread.join(timeout=5)
+            self._http_thread = None
         if self.proc is not None and self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -669,11 +748,14 @@ def _launch_ota_qemu(
 
 
 def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, timeout: float = 300.0) -> tuple[str, str]:
-    """Trigger an update check/apply and poll update_engine_client --status until terminal state."""
+    """Trigger an update check/apply non-blockingly and poll update_engine_client --status until terminal state."""
     _, log_len_str = agent.run("wc -c </var/log/update_engine.log 2>/dev/null || echo 0")
     log_offset = int(log_len_str.strip() or "0")
     agent.run("update_engine_client --reset_status >/dev/null 2>&1 || true")
-    rc, trigger_out = agent.run("update_engine_client --check_for_update --update 2>&1 || true")
+    _, trigger_out = agent.run(
+        "rm -f /tmp/tios-ue-trigger.log; "
+        "update_engine_client --check_for_update --update >/tmp/tios-ue-trigger.log 2>&1 </dev/null &"
+    )
     deadline = time.time() + timeout
     saw_active = False
     last_status = ""
@@ -687,21 +769,24 @@ def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, time
         if op == "UPDATE_STATUS_UPDATED_NEED_REBOOT":
             _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
             if not expect_success:
-                raise AssertionError(f"Expected update refusal, but update succeeded!\nStatus:\n{st}\nLog:\n{tail_log}")
+                raise AssertionError(f"Expected update refusal, but update succeeded!\nStatus:\n{st}\nLog:\n{tail_log[-8000:]}")
             return op, tail_log
         if op in ("UPDATE_STATUS_REPORTING_ERROR_EVENT", "UPDATE_STATUS_IDLE"):
             _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
-            # Wait until update_engine actually logged an attempt outcome after our trigger
-            if saw_active or "ActionProcessor::ActionComplete" in tail_log or "OmahaRequestAction" in tail_log:
+            # Wait until the triggered attempt actually completed before reading terminal logs.
+            if saw_active or "ActionProcessor::ActionComplete" in tail_log:
                 if op == "UPDATE_STATUS_REPORTING_ERROR_EVENT":
                     time.sleep(1.0)
                     _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
+                elif saw_active:
+                    time.sleep(0.5)
+                    _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
                 if expect_success:
-                    raise AssertionError(f"Expected update success, but ended in {op}!\nTrigger:{trigger_out}\nStatus:\n{st}\nLog:\n{tail_log[-3000:]}")
+                    raise AssertionError(f"Expected update success, but ended in {op}!\nTrigger:{trigger_out}\nStatus:\n{st}\nLog:\n{tail_log[-8000:]}")
                 return op, tail_log
         time.sleep(1.5)
     _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
-    raise TimeoutError(f"Timed out waiting for update_engine terminal state (last={last_status}):\n{tail_log[-3000:]}")
+    raise TimeoutError(f"Timed out waiting for update_engine terminal state (last={last_status}):\n{tail_log[-8000:]}")
 
 
 def run_ota_e2e_stage(
@@ -837,17 +922,25 @@ def run_ota_e2e_stage(
         results["version_before"] = ver_before
         print(f"[OTA-E2E] Booted N: slot={slot_before} version={ver_before}", flush=True)
 
-        # Negative 1: Downgrade (target == V_N)
+        # Negative 1: Downgrade (target == V_N replayed via signed XML as if by a compromised server)
         server.start(cat_downgrade)
+        downgrade_xml = server.capture_update_xml(APP_ID, BOARD, "stable", "2000.01.01.0")
+        if b'status="ok"' not in downgrade_xml or version_n.encode("ascii") not in downgrade_xml:
+            raise AssertionError(
+                f"Expected captured downgrade catalog response to offer {version_n} with status=\"ok\", "
+                f"got:\n{downgrade_xml.decode('utf-8', errors='replace')[-2000:]}"
+            )
+        server.start_static_xml(downgrade_xml)
         _, log_down = _trigger_and_wait_result(agent, expect_success=False)
         if "not newer than the running version" not in log_down:
-            raise AssertionError(f"Downgrade negative check missing expected refusal log:\n{log_down[-1500:]}")
+            raise AssertionError(f"Downgrade negative check missing expected refusal log:\n{log_down[-8000:]}")
         results["neg_downgrade"] = "REFUSED_AS_EXPECTED"
         print("[OTA-E2E] Negative 1 (Downgrade V_N -> V_N): PASS (refused)", flush=True)
 
-        # Negative 2: Expired freshness (advance guest wallclock +72h past 24h TTL, then restore)
+        # Negative 2: Expired freshness (advance guest wallclock +30h past 24h TTL while keeping <48h TLS cert valid, then restore)
+        server.start(cat_downgrade)
         now_host = int(time.time())
-        target_ts = now_host + 72 * 3600
+        target_ts = now_host + 30 * 3600
         rc_date, date_out = agent.run(f"stop chronyd >/dev/null 2>&1 || true; date -s '@{target_ts}' >/dev/null && date +%s")
         if rc_date != 0 or not date_out.strip().isdigit() or int(date_out.strip()) < target_ts - 60:
             raise AssertionError(f"Failed to advance guest clock for expired-freshness check (rc={rc_date}): {date_out}")
@@ -856,7 +949,7 @@ def run_ota_e2e_stage(
         finally:
             agent.run(f"date -s '@{int(time.time())}' >/dev/null")
         if "Offutt freshness statement expired" not in log_exp:
-            raise AssertionError(f"Expired-freshness negative check missing expected refusal log:\n{log_exp[-1500:]}")
+            raise AssertionError(f"Expired-freshness negative check missing expected refusal log:\n{log_exp[-8000:]}")
         results["neg_expired_freshness"] = "REFUSED_AS_EXPECTED"
         print("[OTA-E2E] Negative 2 (Expired freshness): PASS (refused)", flush=True)
 
@@ -864,7 +957,7 @@ def run_ota_e2e_stage(
         server.start(cat_relabel)
         _, log_rel = _trigger_and_wait_result(agent, expect_success=False)
         if "signature verification failed" not in log_rel and "PQC verification failed" not in log_rel:
-            raise AssertionError(f"Relabelled-payload negative check missing expected refusal log:\n{log_rel[-1500:]}")
+            raise AssertionError(f"Relabelled-payload negative check missing expected refusal log:\n{log_rel[-8000:]}")
         results["neg_relabelled_payload"] = "REFUSED_AS_EXPECTED"
         print("[OTA-E2E] Negative 3 (Relabelled v2 payload): PASS (refused)", flush=True)
 
@@ -872,7 +965,7 @@ def run_ota_e2e_stage(
         server.start(cat_bad_sha512)
         _, log_sha512 = _trigger_and_wait_result(agent, expect_success=False, timeout=420.0)
         if "offutt_sha512_calculator_.raw_hash() == payload_->offutt_sha512" not in log_sha512 and "kPayloadHashMismatchError" not in log_sha512:
-            raise AssertionError(f"F6 SHA-512 mismatch check did not hit DeltaPerformer SHA-512 failure:\n{log_sha512[-2000:]}")
+            raise AssertionError(f"F6 SHA-512 mismatch check did not hit DeltaPerformer SHA-512 failure:\n{log_sha512[-8000:]}")
         _, slot_mid = agent.run("rootdev -s")
         if slot_mid.strip() != slot_before:
             raise AssertionError(f"Active slot changed after SHA-512 mismatch: {slot_mid}")
@@ -883,7 +976,7 @@ def run_ota_e2e_stage(
         server.start(cat_valid_n1)
         op_ok, log_up = _trigger_and_wait_result(agent, expect_success=True, timeout=420.0)
         if "Payload SHA-512 matches the Offutt-signed digest." not in log_up:
-            raise AssertionError(f"Positive N->N+1 log missing F6 SHA-512 confirmation:\n{log_up[-2000:]}")
+            raise AssertionError(f"Positive N->N+1 log missing F6 SHA-512 confirmation:\n{log_up[-8000:]}")
         print(f"[OTA-E2E] N -> N+1 downloaded, verified (Ed25519+ML-DSA-87+RSA-4096+SHA-256+SHA-512), status={op_ok}; rebooting...", flush=True)
 
         # Clean reboot across swtpm reset into slot B (V_{N+1})
@@ -932,7 +1025,7 @@ def run_ota_e2e_stage(
         server.start(cat_epoch_rollback)
         _, log_rb = _trigger_and_wait_result(agent, expect_success=False)
         if "older than the highest seen epoch 5" not in log_rb:
-            raise AssertionError(f"Epoch-rollback negative check missing expected refusal log:\n{log_rb[-1500:]}")
+            raise AssertionError(f"Epoch-rollback negative check missing expected refusal log:\n{log_rb[-8000:]}")
         results["neg_epoch_rollback"] = "REFUSED_AS_EXPECTED"
         print("[OTA-E2E] Negative 5 (Epoch rollback 2 < 5): PASS (refused)", flush=True)
 

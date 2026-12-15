@@ -13,6 +13,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -247,6 +248,31 @@ class OtaE2eStageTests(unittest.TestCase):
         self.assertIn("files_pos = nss_out.find(", src)
         self.assertIn('tpm_dir = f"/tmp/tios-ota-swtpm-{os.getpid()}"', src)
         self.assertNotIn('work_p / "swtpm"', src)
+
+    def test_static_xml_replay_server_and_expiry_within_tls_ttl(self) -> None:
+        mod = _load_stage()
+        sample_xml = b'<?xml version="1.0"?><response protocol="3.0"><app status="ok"/></response>'
+        with tempfile.TemporaryDirectory() as td:
+            srv = mod.OffuttLocalServer("/bin/false", Path("/nonexistent"), Path("/nonexistent"), Path(td))
+            srv.start_static_xml(sample_xml)
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{srv.port}/service/update2",
+                    data=b"<request/>",
+                    headers={"Content-Type": "application/xml"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "application/xml; charset=utf-8")
+                    self.assertEqual(resp.read(), sample_xml)
+            finally:
+                srv.stop()
+
+        src = STAGE_PY.read_text(encoding="utf-8")
+        self.assertIn("server.start_static_xml(downgrade_xml)", src)
+        self.assertIn("target_ts = now_host + 30 * 3600", src)
+        self.assertNotIn("72 * 3600", src)
 
 
 if __name__ == "__main__":
