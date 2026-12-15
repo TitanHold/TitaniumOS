@@ -274,6 +274,52 @@ class OtaE2eStageTests(unittest.TestCase):
         self.assertIn("target_ts = now_host + 30 * 3600", src)
         self.assertNotIn("72 * 3600", src)
 
+    def test_wait_update_engine_idle_restart_and_sync_before_reboot(self) -> None:
+        mod = _load_stage()
+        orig_sleep = mod.time.sleep
+        mod.time.sleep = lambda _s: None
+        try:
+            cmds: list[str] = []
+            statuses = iter([
+                "CURRENT_OP=UPDATE_STATUS_REPORTING_ERROR_EVENT\n",
+                "CURRENT_OP=UPDATE_STATUS_IDLE\n",
+            ])
+
+            class _FakeAgent:
+                def run(self, cmd: str, timeout: float = 180.0) -> tuple[int, str]:
+                    cmds.append(cmd)
+                    if "--status" in cmd:
+                        return 0, next(statuses)
+                    return 0, ""
+
+            mod._wait_update_engine_idle(_FakeAgent(), timeout=5.0)
+            self.assertEqual(len(cmds), 2)
+
+            stuck_cmds: list[str] = []
+            restarted = False
+
+            class _StuckAgent:
+                def run(self, cmd: str, timeout: float = 180.0) -> tuple[int, str]:
+                    nonlocal restarted
+                    stuck_cmds.append(cmd)
+                    if "restart update-engine" in cmd:
+                        restarted = True
+                        return 0, ""
+                    if "--status" in cmd:
+                        return 0, "CURRENT_OP=UPDATE_STATUS_IDLE\n" if restarted else "CURRENT_OP=UPDATE_STATUS_REPORTING_ERROR_EVENT\n"
+                    return 0, ""
+
+            mod._wait_update_engine_idle(_StuckAgent(), timeout=0.0)
+            self.assertTrue(any("restart update-engine" in c for c in stuck_cmds))
+        finally:
+            mod.time.sleep = orig_sleep
+
+        src = STAGE_PY.read_text(encoding="utf-8")
+        wait_idx = src.index("_wait_update_engine_idle(agent)")
+        wc_idx = src.index('wc -c </var/log/update_engine.log')
+        self.assertLess(wait_idx, wc_idx)
+        self.assertIn('agent.run("sync")', src)
+
 
 if __name__ == "__main__":
     unittest.main()

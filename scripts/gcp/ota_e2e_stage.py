@@ -747,11 +747,39 @@ def _launch_ota_qemu(
     return proc, stderr_fh
 
 
+def _parse_current_op(status_text: str) -> str:
+    op_line = next((ln for ln in status_text.splitlines() if ln.startswith("CURRENT_OP=")), "")
+    return op_line.split("=", 1)[1].strip() if "=" in op_line else ""
+
+
+def _wait_update_engine_idle(agent: GuestSerialAgent, timeout: float = 15.0) -> None:
+    """Wait until update_engine reaches UPDATE_STATUS_IDLE, restarting it if stuck in a post-attempt state."""
+    deadline = time.time() + timeout
+    last_status = ""
+    while time.time() < deadline:
+        _, last_status = agent.run("update_engine_client --status 2>&1 || true")
+        op = _parse_current_op(last_status)
+        if op == "UPDATE_STATUS_IDLE":
+            return
+        if op == "UPDATE_STATUS_UPDATED_NEED_REBOOT":
+            agent.run("update_engine_client --reset_status >/dev/null 2>&1 || true")
+        time.sleep(0.5)
+
+    agent.run("restart update-engine >/dev/null 2>&1 || true")
+    restart_deadline = time.time() + 20.0
+    while time.time() < restart_deadline:
+        _, last_status = agent.run("update_engine_client --status 2>&1 || true")
+        if _parse_current_op(last_status) == "UPDATE_STATUS_IDLE":
+            return
+        time.sleep(0.5)
+    raise RuntimeError(f"update_engine failed to reach UPDATE_STATUS_IDLE:\n{last_status}")
+
+
 def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, timeout: float = 300.0) -> tuple[str, str]:
-    """Trigger an update check/apply non-blockingly and poll update_engine_client --status until terminal state."""
+    """Wait for IDLE, trigger an update check/apply non-blockingly, and poll until terminal state."""
+    _wait_update_engine_idle(agent)
     _, log_len_str = agent.run("wc -c </var/log/update_engine.log 2>/dev/null || echo 0")
     log_offset = int(log_len_str.strip() or "0")
-    agent.run("update_engine_client --reset_status >/dev/null 2>&1 || true")
     _, trigger_out = agent.run(
         "rm -f /tmp/tios-ue-trigger.log; "
         "update_engine_client --check_for_update --update >/tmp/tios-ue-trigger.log 2>&1 </dev/null &"
@@ -762,8 +790,7 @@ def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, time
     while time.time() < deadline:
         _, st = agent.run("update_engine_client --status 2>&1 || true")
         last_status = st
-        op_line = next((ln for ln in st.splitlines() if ln.startswith("CURRENT_OP=")), "")
-        op = op_line.split("=", 1)[1].strip() if "=" in op_line else ""
+        op = _parse_current_op(st)
         if op not in ("", "UPDATE_STATUS_IDLE"):
             saw_active = True
         if op == "UPDATE_STATUS_UPDATED_NEED_REBOOT":
@@ -773,7 +800,7 @@ def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, time
             return op, tail_log
         if op in ("UPDATE_STATUS_REPORTING_ERROR_EVENT", "UPDATE_STATUS_IDLE"):
             _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
-            # Wait until the triggered attempt actually completed before reading terminal logs.
+            # Wait until the triggered attempt actually left IDLE or logged ActionComplete.
             if saw_active or "ActionProcessor::ActionComplete" in tail_log:
                 if op == "UPDATE_STATUS_REPORTING_ERROR_EVENT":
                     time.sleep(1.0)
@@ -978,6 +1005,9 @@ def run_ota_e2e_stage(
         if "Payload SHA-512 matches the Offutt-signed digest." not in log_up:
             raise AssertionError(f"Positive N->N+1 log missing F6 SHA-512 confirmation:\n{log_up[-8000:]}")
         print(f"[OTA-E2E] N -> N+1 downloaded, verified (Ed25519+ML-DSA-87+RSA-4096+SHA-256+SHA-512), status={op_ok}; rebooting...", flush=True)
+
+        # Flush GPT slot B priority and persisted prefs before ACPI shutdown.
+        agent.run("sync")
 
         # Clean reboot across swtpm reset into slot B (V_{N+1})
         agent.close()
