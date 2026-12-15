@@ -66,7 +66,7 @@ ssh-keygen -Y verify -f ./titaniumos-keys/release/allowed_signers \
 
 ## 4. Remote GCP Builder & KVM 3-Boot Verification (`scripts/gcp/`)
 
-From a Windows workstation, `scripts/gcp/titaniumos-gcp.ps1` orchestrates the GCP builder VM (`titaniumos-builder-1`, `guap-ai` / `northamerica-northeast1-b`) over IAP (`gcloud.cmd --quiet --tunnel-through-iap`):
+From a Windows workstation, `scripts/gcp/titaniumos-gcp.ps1` orchestrates a dedicated GCP builder VM (`<BUILDER_INSTANCE>`, `<GCP_PROJECT_ID>` / `<GCP_ZONE>`) over IAP (`gcloud.cmd --quiet --tunnel-through-iap`):
 
 ```powershell
 # Sync local repo, build with -Jobs 8 and -Hyperv, verify in KVM, pull + extract VHDX, and shut down

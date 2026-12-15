@@ -1,6 +1,6 @@
 # End-to-End OTA Update Test Design (Dev-Profile KVM Harness)
 
-> **Status:** Proposed design, revision 2 (2026-12-11). Awaiting owner sign-off before implementation. Tracks the `Phoebe` handoff `2026-12-10-design-ota-end-to-end-test.md`. Revision 2 addresses review `reviews/2026/2026-12-11-ota-e2e-test-design.md`: the CA trust store path, TLS termination, port 443, and the gate logic.
+> **Status:** Implemented (`--ota-e2e` dev-profile harness, revision 2). Covers the CA trust store path, loopback TLS termination on port 443, and fail-closed release-profile isolation gates.
 
 ## 1. Problem & Goal
 
@@ -61,5 +61,5 @@ Builder: offutt-server (plain HTTP) on 127.0.0.1:<http_port>
 
 ## 5. Out of Scope
 
-- No production keys, no `offutt.ca` DNS changes and no public payloads (see Phoebe `knowledge/decisions/nothing-public-until-the-end.md`).
+- No production keys, no `offutt.ca` DNS changes, and no public payloads during Alpha development.
 - Delta payloads. The first version tests full payloads only; delta comes after the stage is stable.
