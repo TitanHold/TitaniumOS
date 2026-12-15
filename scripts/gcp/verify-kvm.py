@@ -641,17 +641,26 @@ if [ -f "$WORK/r/etc/lsb-release" ]; then
   devsrv="$(sed -n 's/^CHROMEOS_DEVSERVER=//p' "$WORK/r/etc/lsb-release" | head -n 1)"
   keyset="$(sed -n 's/^CHROMEOS_RELEASE_KEYSET=//p' "$WORK/r/etc/lsb-release" | head -n 1)"
   lsb_name="$(sed -n 's/^CHROMEOS_RELEASE_NAME=//p' "$WORK/r/etc/lsb-release" | head -n 1)"
+  lsb_ver="$(sed -n 's/^CHROMEOS_RELEASE_VERSION=//p' "$WORK/r/etc/lsb-release" | head -n 1)"
   echo "lsb_devserver=${devsrv:-EMPTY}"
   echo "lsb_keyset=${keyset:-EMPTY}"
+  echo "lsb_release_version=${lsb_ver:-EMPTY}"
   if [ "$lsb_name" = "Chromium OS" ]; then
     echo "lsb_release_name_ok=YES"
   else
     echo "lsb_release_name_ok=NO"
   fi
+  if printf '%s\n' "$lsb_ver" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo "lsb_release_version_offutt_ok=YES"
+  else
+    echo "lsb_release_version_offutt_ok=NO"
+  fi
 else
   echo "lsb_devserver=MISSING"
   echo "lsb_keyset=MISSING"
+  echo "lsb_release_version=MISSING"
   echo "lsb_release_name_ok=MISSING"
+  echo "lsb_release_version_offutt_ok=MISSING"
 fi
 if [ -f "$WORK/r/etc/os-release" ] && grep -qx 'NAME=TitaniumOS' "$WORK/r/etc/os-release" && grep -qx 'ID=chromiumos' "$WORK/r/etc/os-release"; then
   echo "os_release_ok=YES"
@@ -1528,6 +1537,10 @@ def main() -> int:
             failures.append(f"Expected kern_a_verity_behavior=eio, got {disk_boot.get('kern_a_verity_behavior')}")
         if disk_boot.get("lsb_release_name_ok") != "YES":
             failures.append(f"Expected lsb_release_name_ok=YES, got {disk_boot.get('lsb_release_name_ok')}")
+        if disk_boot.get("lsb_release_version_offutt_ok") != "YES":
+            failures.append(
+                f"Expected 4-part Offutt CHROMEOS_RELEASE_VERSION in /etc/lsb-release, got {disk_boot.get('lsb_release_version')}"
+            )
         if disk_boot.get("os_release_ok") != "YES":
             failures.append(f"Expected os_release_ok=YES, got {disk_boot.get('os_release_ok')}")
         if disk_boot.get("branding_policy_ddg") != "VERIFIED":

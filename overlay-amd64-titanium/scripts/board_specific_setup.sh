@@ -15,6 +15,31 @@ board_finalize_base_image() {
 		die "board_finalize_base_image: missing executable ${rebrand_script} (is chromeos-base/titaniumos-branding installed?)"
 	fi
 
+	# cros build-image --version sets the image dir (R161-<version>-a1), whereas
+	# cros_set_lsb_release and cros_generate_os_release fall back to ChromiumOS
+	# chromeos_version.sh (e.g. 16913.0.0). Stamp the 4-part Offutt/TitaniumOS
+	# release version before rebrand_rootfs.sh (and before cros_make_image_bootable
+	# hashes /etc/lsb-release) so update_engine sees the real running version.
+	if [[ -n "${TITANIUMOS_RELEASE_VERSION:-}" ]]; then
+		if [[ "${TITANIUMOS_RELEASE_VERSION}" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+			local lsb_file="${root_fs_dir}/etc/lsb-release"
+			if [[ ! -f "${lsb_file}" ]]; then
+				die "board_finalize_base_image: missing ${lsb_file}"
+			fi
+			if grep -q '^CHROMEOS_RELEASE_VERSION=' "${lsb_file}"; then
+				sudo sed -i -E "s|^CHROMEOS_RELEASE_VERSION=.*|CHROMEOS_RELEASE_VERSION=${TITANIUMOS_RELEASE_VERSION}|" "${lsb_file}" || die
+			else
+				printf 'CHROMEOS_RELEASE_VERSION=%s\n' "${TITANIUMOS_RELEASE_VERSION}" | sudo tee -a "${lsb_file}" >/dev/null || die
+			fi
+			local os_file="${root_fs_dir}/etc/os-release"
+			if [[ -f "${os_file}" ]] && grep -q '^BUILD_ID=' "${os_file}"; then
+				sudo sed -i -E "s|^BUILD_ID=.*|BUILD_ID=${TITANIUMOS_RELEASE_VERSION}|" "${os_file}" || die
+			fi
+		elif [[ "${TITANIUMOS_RELEASE_VERSION}" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+			die "board_finalize_base_image: numeric TITANIUMOS_RELEASE_VERSION='${TITANIUMOS_RELEASE_VERSION}' must have 4 dot-separated parts (YYYY.MM.DD.RR)"
+		fi
+	fi
+
 	sudo "${rebrand_script}" "${root_fs_dir}" || die "TitaniumOS rootfs branding failed"
 
 	local hardening_script="${root_fs_dir}/usr/share/titaniumos/hardening/harden_rootfs_inits.sh"

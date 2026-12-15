@@ -665,6 +665,7 @@ PY
       CHROMEOS_VERSION_AUSERVER="https://offutt.ca/service/update2" \
       CHROMEOS_VERSION_DEVSERVER="" \
       CHROMEOS_VERSION_TRACK="${CHANNEL}-channel" \
+      TITANIUMOS_RELEASE_VERSION="${VERSION}" \
       TITANIUMOS_OTA_TEST_CA_IN_CHROOT="${OTA_CHROOT_ENV_VAL}" \
       cros build-image "${build_image_args[@]}" base
   )

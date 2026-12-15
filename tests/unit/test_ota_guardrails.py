@@ -309,5 +309,61 @@ class VerifyKvmSnippetTests(unittest.TestCase):
         self.assertIn('[[ -L "${root_fs_dir}/etc/hosts" ]]', bss)
         self.assertNotIn("$'\\r'", bss)
 
+    def test_release_version_stamping_wired_before_rebrand(self) -> None:
+        build_sh = (REPO_ROOT / "scripts/build-image.sh").read_text(encoding="utf-8")
+        bss = (REPO_ROOT / "overlay-amd64-titanium/scripts/board_specific_setup.sh").read_text(encoding="utf-8")
+        self.assertIn('TITANIUMOS_RELEASE_VERSION="${VERSION}"', build_sh)
+        stamp_idx = bss.index("CHROMEOS_RELEASE_VERSION=")
+        rebrand_idx = bss.index('sudo "${rebrand_script}" "${root_fs_dir}"')
+        self.assertLess(stamp_idx, rebrand_idx)
+
+        if STRICT or _have_host_bash_and_python3():
+            bss_path = REPO_ROOT / "overlay-amd64-titanium/scripts/board_specific_setup.sh"
+            with tempfile.TemporaryDirectory() as tmp:
+                rootfs = Path(tmp) / "rootfs"
+                (rootfs / "etc").mkdir(parents=True)
+                (rootfs / "usr/share/titaniumos/branding").mkdir(parents=True)
+                rebrand = rootfs / "usr/share/titaniumos/branding/rebrand_rootfs.sh"
+                rebrand.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    "grep -qx 'CHROMEOS_RELEASE_VERSION=2026.12.15.1' \"$1/etc/lsb-release\"\n"
+                    "grep -qx 'BUILD_ID=2026.12.15.1' \"$1/etc/os-release\"\n",
+                    encoding="utf-8",
+                )
+                os.chmod(rebrand, 0o755)
+                (rootfs / "etc/lsb-release").write_text(
+                    "CHROMEOS_RELEASE_NAME=Chromium OS\nCHROMEOS_RELEASE_VERSION=16913.0.0\n",
+                    encoding="utf-8",
+                )
+                (rootfs / "etc/os-release").write_text(
+                    "NAME=TitaniumOS\nID=chromiumos\nBUILD_ID=16913.0.0\n",
+                    encoding="utf-8",
+                )
+                script = (
+                    "set -euo pipefail\n"
+                    "die() { echo \"DIE: $*\" >&2; exit 1; }\n"
+                    "sudo() { \"$@\"; }\n"
+                    f"source \"{bss_path.as_posix()}\"\n"
+                    f"root_fs_dir=\"{rootfs.as_posix()}\"\n"
+                    "TITANIUMOS_RELEASE_VERSION=2026.12.15.1\n"
+                    "board_finalize_base_image\n"
+                )
+                res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(
+                    "CHROMEOS_RELEASE_VERSION=2026.12.15.1",
+                    (rootfs / "etc/lsb-release").read_text(encoding="utf-8"),
+                )
+                self.assertIn(
+                    "BUILD_ID=2026.12.15.1",
+                    (rootfs / "etc/os-release").read_text(encoding="utf-8"),
+                )
+
+                bad_script = script.replace("2026.12.15.1", "16913.0.0")
+                bad_res = subprocess.run(["bash", "-c", bad_script], capture_output=True, text=True)
+                self.assertNotEqual(bad_res.returncode, 0)
+                self.assertIn("4 dot-separated parts", bad_res.stderr)
+
 if __name__ == "__main__":
     unittest.main()
