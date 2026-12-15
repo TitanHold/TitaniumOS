@@ -579,6 +579,11 @@ class ScriptsAndNetTests(unittest.TestCase):
         layout_path = REPO_ROOT / "overlay-amd64-titanium/scripts/disk_layout.json"
         layout = json.loads(layout_path.read_text(encoding="utf-8"))
         for variant in ("base", "usb", "usb-updatable"):
+            self.assertEqual(
+                [p["num"] for p in layout["layouts"][variant]],
+                [5, 3, 1],
+                f"partition order in {variant!r} must match common layout [5, 3, 1]",
+            )
             parts = {p["num"]: p for p in layout["layouts"][variant]}
             self.assertIn(5, parts, f"partition 5 (ROOT-B) missing in layout {variant!r}")
             self.assertEqual(parts[5].get("size"), "2 GiB", f"ROOT-B must be 2 GiB in {variant!r}")

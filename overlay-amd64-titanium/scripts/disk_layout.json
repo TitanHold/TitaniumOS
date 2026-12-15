@@ -25,12 +25,12 @@
     ],
     "base": [
       {
-        "num": 3,
-        "fs_size": "2000 MiB"
-      },
-      {
         "num": 5,
         "size": "2 GiB"
+      },
+      {
+        "num": 3,
+        "fs_size": "2000 MiB"
       },
       {
         "num": 1,
@@ -39,12 +39,12 @@
     ],
     "usb": [
       {
-        "num": 3,
-        "fs_size": "2000 MiB"
-      },
-      {
         "num": 5,
         "size": "2 GiB"
+      },
+      {
+        "num": 3,
+        "fs_size": "2000 MiB"
       },
       {
         "num": 1,
@@ -53,12 +53,12 @@
     ],
     "usb-updatable": [
       {
-        "num": 3,
-        "fs_size": "2000 MiB"
-      },
-      {
         "num": 5,
         "size": "2 GiB"
+      },
+      {
+        "num": 3,
+        "fs_size": "2000 MiB"
       },
       {
         "num": 1,
