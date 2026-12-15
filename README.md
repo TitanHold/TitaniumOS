@@ -1,9 +1,18 @@
 # TitaniumOS
 
 > [!WARNING]
-> **Status: Alpha — Active Development, Not Ready for Public Use.** `TitaniumOS` is in an early Alpha stage and under active development; APIs, interfaces, and formats may change without notice and it is not yet ready for production or public use. Beta builds are planned for Q1 2027.
+> **Status: Alpha — Experimental No-Login Test/Development Build Published (`dev-autologin`), Not Ready for Production Use.** An initial v1 Alpha pre-release ([`2026.12.15.4-alpha.1`](https://github.com/TitanHold/TitaniumOS/releases/tag/2026.12.15.4-alpha.1)) is available for VM and hardware evaluation (`img.zst` raw GPT/USB, `.qcow2.zst`, `.vhdx.zst`). It enters the desktop automatically without login/OOBE (`tpm_insecure_fallback`), uses experimental Alpha dev keys, and live `https://offutt.ca/` OTA updates remain closed until Beta (planned Q1 2027).
 
 **TitaniumOS** (`amd64-titanium`) is a security-hardened, de-Googled fork of the ChromiumOS project targeting `amd64-generic` x86_64 hardware, built to serve as the ChromiumOS equivalent of **GrapheneOS** to Android. Updates are signed offline and distributed through **[Offutt](https://github.com/TitanHold/Offutt)**, and project documentation lives at **[titaniumos.org](https://titaniumos.org)**.
+
+## Experimental v1 Alpha Pre-Release & Screenshots (`2026.12.15.4-alpha.1`)
+
+- **Download Pre-Release**: [`TitaniumOS v1 Alpha (2026.12.15.4-alpha.1)`](https://github.com/TitanHold/TitaniumOS/releases/tag/2026.12.15.4-alpha.1) *(raw GPT/USB `.img.zst`, QEMU/KVM `.qcow2.zst`, Hyper-V `.vhdx.zst`, `SHA512SUMS.txt`, and public verification keys)*.
+- **Important**: Experimental **no-login (`dev-autologin`) test/development build** only; not for production use. Because TitaniumOS boots via `noinitrd` + `dm-verity` `PARTUUID` + writable `STATE` GPT partitions, flash the decompressed `.img` directly to USB rather than burning a read-only optical ISO 9660 image.
+
+| Desktop & Offline Start Page | App Launcher & Session (`dev-autologin`) |
+| :---: | :---: |
+| ![TitaniumOS 2026.12.15.4 start page](docs/screenshots/desktop-start.png) | ![TitaniumOS 2026.12.15.4 launcher](docs/screenshots/desktop-launcher.png) |
 
 ## Core Security Pillars
 
