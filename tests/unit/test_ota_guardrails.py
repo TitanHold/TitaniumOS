@@ -306,6 +306,8 @@ class VerifyKvmSnippetTests(unittest.TestCase):
         self.assertIn("autologin-prepare", ebuild_txt)
         self.assertIn("/usr/libexec/titaniumos/autologin-prepare", bss)
         self.assertNotIn("/usr/share/titaniumos/autologin", bss)
+        self.assertIn('[[ -L "${root_fs_dir}/etc/hosts" ]]', bss)
+        self.assertNotIn("$'\\r'", bss)
 
 if __name__ == "__main__":
     unittest.main()

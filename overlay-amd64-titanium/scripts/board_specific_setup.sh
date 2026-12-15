@@ -43,7 +43,18 @@ board_finalize_base_image() {
 			[[ -n "${h}" ]] || continue
 			sudo ln -sfn "${ca_file}" "${ca_dir}/${h}.0" || die
 		done
-		printf '\n10.0.2.100 offutt.ca\n' | sudo tee -a "${root_fs_dir}/etc/hosts" >/dev/null || die
+		if [[ -L "${root_fs_dir}/etc/hosts" ]]; then
+			sudo rm -f "${root_fs_dir}/etc/hosts" || die
+		fi
+		{
+			if [[ -f "${root_fs_dir}/etc/hosts" ]]; then
+				cat "${root_fs_dir}/etc/hosts"
+			else
+				printf '127.0.0.1 localhost\n::1 localhost\n'
+			fi
+			printf '10.0.2.100 offutt.ca\n'
+		} | sudo tee "${root_fs_dir}/etc/hosts" >/dev/null || die
+		sudo chmod 0644 "${root_fs_dir}/etc/hosts" || die
 		sudo tee "${root_fs_dir}/etc/init/titaniumos-ota-e2e-serial.conf" >/dev/null <<'OTASER' || die
 description "Dev-only OTA E2E KVM serial command agent on /dev/ttyS1"
 start on started system-services
@@ -57,8 +68,8 @@ script
   exec </dev/ttyS1 >/dev/ttyS1 2>/dev/null
   printf 'TIOS_OTA_READY\n'
   while IFS=' ' read -r tag payload; do
-    tag="${tag%$'\r'}"
-    payload="${payload%$'\r'}"
+    tag="$(printf '%s' "${tag}" | tr -d '\r')"
+    payload="$(printf '%s' "${payload}" | tr -d '\r')"
     [ "${tag}" = "TIOS_CMD" ] || continue
     cmd="$(printf '%s' "${payload}" | base64 -d 2>/dev/null || true)"
     out_file="$(mktemp /tmp/tios-ota-cmd.XXXXXX)"
