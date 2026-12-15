@@ -164,17 +164,45 @@ def sign_mldsa87_raw_in_cros_sdk(cros_root: str, mldsa_key_path: Path, message: 
         return signer.sign(message, context)
 
 
+_ED25519_PKCS8_V2_PREFIX = bytes.fromhex("3051020101300506032b657004220420")
+_ED25519_PKCS8_V2_PUB_TAG = bytes.fromhex("812100")
+_ED25519_PKCS8_V1_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
+
+
+def _normalize_ed25519_pkcs8_pem(pem_text: str) -> str:
+    """Normalize an 83-byte PKCS#8 v2 Ed25519 PEM (from ed25519-dalek) to 48-byte PKCS#8 v1 for OpenSSL."""
+    lines = [ln.strip() for ln in pem_text.splitlines() if ln.strip() and not ln.startswith("-----")]
+    if not lines:
+        return pem_text
+    try:
+        der = base64.b64decode("".join(lines), validate=True)
+    except Exception:
+        return pem_text
+    if (
+        len(der) == 83
+        and der.startswith(_ED25519_PKCS8_V2_PREFIX)
+        and der[48:51] == _ED25519_PKCS8_V2_PUB_TAG
+    ):
+        v1_der = _ED25519_PKCS8_V1_PREFIX + der[16:48]
+        b64 = base64.b64encode(v1_der).decode("ascii")
+        return f"-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n"
+    return pem_text
+
+
 def sign_ed25519_openssl(ed25519_key_path: Path, message: bytes) -> str:
     """Sign `message` with a PKCS#8 Ed25519 private key via the OpenSSL CLI (`-rawin`)."""
     with tempfile.TemporaryDirectory(prefix="tios-ed25519-") as td:
         os.chmod(td, 0o700)
+        key_path = Path(td) / "ed25519.pem"
+        key_path.write_text(_normalize_ed25519_pkcs8_pem(ed25519_key_path.read_text(encoding="utf-8")), encoding="utf-8")
+        os.chmod(key_path, 0o600)
         msg_path = Path(td) / "msg.bin"
         sig_path = Path(td) / "sig.bin"
         msg_path.write_bytes(message)
         subprocess.run(
             [
                 "openssl", "pkeyutl", "-sign",
-                "-inkey", str(ed25519_key_path),
+                "-inkey", str(key_path),
                 "-rawin",
                 "-in", str(msg_path),
                 "-out", str(sig_path),

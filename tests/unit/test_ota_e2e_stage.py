@@ -218,6 +218,23 @@ class OtaE2eStageTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
 
+            # Also verify 83-byte PKCS#8 v2 PEM (as written by ed25519-dalek / offutt-ctl keygen)
+            v1_lines = [ln.strip() for ln in sk.read_text(encoding="utf-8").splitlines() if not ln.startswith("-----")]
+            v1_der = base64.b64decode("".join(v1_lines))
+            pub_lines = [ln.strip() for ln in pk.read_text(encoding="utf-8").splitlines() if not ln.startswith("-----")]
+            pub_der = base64.b64decode("".join(pub_lines))
+            v2_der = bytes.fromhex("3051020101300506032b657004220420") + v1_der[16:48] + bytes.fromhex("812100") + pub_der[-32:]
+            sk_v2 = td_p / "ed_v2.key"
+            sk_v2.write_text(f"-----BEGIN PRIVATE KEY-----\n{base64.b64encode(v2_der).decode('ascii')}\n-----END PRIVATE KEY-----\n", encoding="utf-8")
+            sig_v2_f = td_p / "s_v2.bin"
+            sig_v2_f.write_bytes(base64.b64decode(mod.sign_ed25519_openssl(sk_v2, msg)))
+            res_v2 = subprocess.run(
+                ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pk), "-rawin", "-in", str(msg_f), "-sigfile", str(sig_v2_f)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_v2.returncode, 0, res_v2.stderr)
+
     def test_verify_kvm_ota_e2e_rejects_non_dev_profile(self) -> None:
         src = VERIFY_KVM_PY.read_text(encoding="utf-8")
         self.assertIn('if args.profile != "dev-autologin":', src)
