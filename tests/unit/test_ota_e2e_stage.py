@@ -284,6 +284,10 @@ class OtaE2eStageTests(unittest.TestCase):
 
     def test_wait_update_engine_idle_restart_and_sync_before_reboot(self) -> None:
         mod = _load_stage()
+        self.assertTrue(mod._error_event_pending("Reporting the error event\n"))
+        self.assertFalse(mod._error_event_pending("Reporting the error event\nError event sent.\n"))
+        self.assertFalse(mod._error_event_pending("UPDATE_STATUS_IDLE\n"))
+
         orig_sleep = mod.time.sleep
         mod.time.sleep = lambda _s: None
         try:
@@ -291,6 +295,11 @@ class OtaE2eStageTests(unittest.TestCase):
             statuses = iter([
                 "CURRENT_OP=UPDATE_STATUS_REPORTING_ERROR_EVENT\n",
                 "CURRENT_OP=UPDATE_STATUS_IDLE\n",
+                "CURRENT_OP=UPDATE_STATUS_IDLE\n",
+            ])
+            tails = iter([
+                "Reporting the error event\n",
+                "Reporting the error event\nError event sent.\n",
             ])
 
             class _FakeAgent:
@@ -298,10 +307,12 @@ class OtaE2eStageTests(unittest.TestCase):
                     cmds.append(cmd)
                     if "--status" in cmd:
                         return 0, next(statuses)
+                    if "tail -n" in cmd:
+                        return 0, next(tails)
                     return 0, ""
 
             mod._wait_update_engine_idle(_FakeAgent(), timeout=5.0)
-            self.assertEqual(len(cmds), 2)
+            self.assertEqual(len(cmds), 5)
 
             stuck_cmds: list[str] = []
             restarted = False

@@ -800,16 +800,38 @@ def _ensure_guest_offutt_hosts(agent: GuestSerialAgent) -> None:
         raise RuntimeError(f"Guest failed to resolve offutt.ca -> 10.0.2.100 (rc={rc}): {out}\n{extra}")
 
 
-def _wait_update_engine_idle(agent: GuestSerialAgent, timeout: float = 15.0) -> None:
-    """Wait until update_engine reaches UPDATE_STATUS_IDLE, restarting it if stuck in a post-attempt state."""
+ACTIVE_UPDATE_OPS = frozenset({
+    "UPDATE_STATUS_CHECKING_FOR_UPDATE",
+    "UPDATE_STATUS_UPDATE_AVAILABLE",
+    "UPDATE_STATUS_DOWNLOADING",
+    "UPDATE_STATUS_VERIFYING",
+    "UPDATE_STATUS_FINALIZING",
+    "UPDATE_STATUS_UPDATED_NEED_REBOOT",
+})
+LARGE_TRANSFER_OPS = frozenset({
+    "UPDATE_STATUS_DOWNLOADING",
+    "UPDATE_STATUS_VERIFYING",
+    "UPDATE_STATUS_FINALIZING",
+})
+
+
+def _error_event_pending(log_tail: str) -> bool:
+    """Return True when update_engine logged 'Reporting the error event' without 'Error event sent.'."""
+    return log_tail.rfind("Reporting the error event") > log_tail.rfind("Error event sent.")
+
+
+def _wait_update_engine_idle(agent: GuestSerialAgent, timeout: float = 25.0) -> None:
+    """Wait until update_engine reaches UPDATE_STATUS_IDLE and has no async error event in flight."""
     deadline = time.time() + timeout
     last_status = ""
     while time.time() < deadline:
         _, last_status = agent.run("update_engine_client --status 2>&1 || true")
         op = _parse_current_op(last_status)
         if op == "UPDATE_STATUS_IDLE":
-            return
-        if op == "UPDATE_STATUS_UPDATED_NEED_REBOOT":
+            _, tail_log = agent.run("tail -n 40 /var/log/update_engine.log 2>/dev/null || true")
+            if not _error_event_pending(tail_log):
+                return
+        elif op == "UPDATE_STATUS_UPDATED_NEED_REBOOT":
             agent.run("update_engine_client --reset_status >/dev/null 2>&1 || true")
         time.sleep(0.5)
 
@@ -830,40 +852,50 @@ def _trigger_and_wait_result(agent: GuestSerialAgent, expect_success: bool, time
     _ensure_guest_offutt_hosts(agent)
     _, log_len_str = agent.run("wc -c </var/log/update_engine.log 2>/dev/null || echo 0")
     log_offset = int(log_len_str.strip() or "0")
-    _, trigger_out = agent.run(
+    trigger_cmd = (
         "rm -f /tmp/tios-ue-trigger.log; "
         "update_engine_client --check_for_update --update >/tmp/tios-ue-trigger.log 2>&1 </dev/null &"
     )
-    deadline = time.time() + timeout
-    saw_active = False
+    _, trigger_out = agent.run(trigger_cmd)
+    start_t = time.time()
+    deadline = start_t + timeout
+    saw_check = False
+    retriggered = False
     last_status = ""
     while time.time() < deadline:
         _, st = agent.run("update_engine_client --status 2>&1 || true")
         last_status = st
         op = _parse_current_op(st)
-        if op not in ("", "UPDATE_STATUS_IDLE"):
-            saw_active = True
+        if op in ACTIVE_UPDATE_OPS:
+            saw_check = True
+        if op in LARGE_TRANSFER_OPS:
+            time.sleep(1.5)
+            continue
         if op == "UPDATE_STATUS_UPDATED_NEED_REBOOT":
             _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
             if not expect_success:
                 raise AssertionError(f"Expected update refusal, but update succeeded!\nStatus:\n{st}\nLog:\n{tail_log[-8000:]}")
             return op, tail_log
-        if op in ("UPDATE_STATUS_REPORTING_ERROR_EVENT", "UPDATE_STATUS_IDLE"):
+        if op in ("", "UPDATE_STATUS_IDLE", "UPDATE_STATUS_REPORTING_ERROR_EVENT"):
             _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
-            # Wait until the triggered attempt actually left IDLE or logged ActionComplete.
-            if saw_active or "ActionProcessor::ActionComplete" in tail_log:
-                if op == "UPDATE_STATUS_REPORTING_ERROR_EVENT":
-                    time.sleep(1.0)
-                    _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
-                elif saw_active:
-                    time.sleep(0.5)
-                    _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
+            if "<updatecheck" in tail_log or "UpdateCheckAllowed" in tail_log:
+                saw_check = True
+            check_finished = (
+                "Processing Done." in tail_log
+                or "Update failed." in tail_log
+                or "ActionProcessor: finished" in tail_log
+                or "No update." in tail_log
+            )
+            if saw_check and op == "UPDATE_STATUS_IDLE" and not _error_event_pending(tail_log) and check_finished:
                 if expect_success:
                     diag = f"\nNetDiag:\n{_guest_net_diag(agent)}" if "HTTPResponseCode=0" in tail_log else ""
                     raise AssertionError(
                         f"Expected update success, but ended in {op}!\nTrigger:{trigger_out}\nStatus:\n{st}\nLog:\n{tail_log[-8000:]}{diag}"
                     )
                 return op, tail_log
+            if not saw_check and not retriggered and op == "UPDATE_STATUS_IDLE" and (time.time() - start_t) > 12.0:
+                agent.run(trigger_cmd)
+                retriggered = True
         time.sleep(1.5)
     _, tail_log = agent.run(f"tail -c +{log_offset + 1} /var/log/update_engine.log 2>/dev/null || true")
     raise TimeoutError(f"Timed out waiting for update_engine terminal state (last={last_status}):\n{tail_log[-8000:]}")
