@@ -2,7 +2,7 @@
 
 | Security Layer | GrapheneOS (Android / Pixel) | TitaniumOS (`amd64-titanium` / ChromiumOS) | Implementation Location |
 | :--- | :--- | :--- | :--- |
-| **Account & Identity** | No Google Play Services by default; local offline profiles | Pure TPM 2.0 (`-tpm tpm2 -tpm_dynamic`) local `cryptohome` AuthFactors (`0011` UEFI `TPMA_NV_AUTHREAD` fix); Gaia OAuth stripped | `patches/chromiumos/0001-oobe-local-offline-accounts.patch`, `0011-vboot-tpm2-uefi-nvread-authread.patch` |
+| **Account & Identity** | No Google Play Services by default; local offline profiles | Pure TPM 2.0 (`-tpm tpm2 -tpm_dynamic`) local `cryptohome` AuthFactors (`0011` UEFI `TPMA_NV_AUTHREAD` + `0012` PCR 11 fixes); Gaia OAuth stripped | `patches/chromiumos/0001-oobe-local-offline-accounts.patch`, `0011-vboot-tpm2-uefi-nvread-authread.patch`, `0012-libhwsec-tpm2-uefi-current-user-pcr11.patch` |
 | **Telemetry, Probes, & Time** | Zero Google telemetry; GrapheneOS NTS time & non-Google checks | `missive`, `featured`, `private_computing`, `crash-reporter`, `rlz` masked; captive portal & `tlsdate` stripped; NTS `chrony` | `package.mask`, `chrony-nts.conf`, `0003` & `0005` patches |
 | **Update Delivery** | Signed OTA server with anti-rollback & verified keys | **Offutt** (`offutt.ca`) hybrid **Ed25519 + ML-DSA-87** + **SHA-512** enforced natively in `update_engine` via OpenSSL 3.5.9 + RSA-4096 payload + anti-freeze TTL | `0002-update-engine-offutt-pinning.patch`, `titaniumos-offutt-config`, `TitanHold/Offutt` |
 | **Verified Boot & Peripherals** | AVB 2.0 + USB-C port control | UEFI Secure Boot (`PK`/`KEK`/`db`) + `vboot` + strict `dm-verity` (`error_behavior=eio`) + USBGuard peripheral policy (`rules.conf`) | `scripts/generate-keys.sh`, `usbguard-rules.conf` |
