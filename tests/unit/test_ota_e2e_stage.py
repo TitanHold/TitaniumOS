@@ -339,8 +339,8 @@ class OtaE2eStageTests(unittest.TestCase):
 
         class _BadAgent:
             def run(self, cmd: str, timeout: float = 180.0) -> tuple[int, str]:
-                if "getent hosts offutt.ca" in cmd:
-                    return 2, ""
+                if "grep -E '^10" in cmd:
+                    return 1, ""
                 return 0, "127.0.0.1 localhost\n"
 
         with self.assertRaises(RuntimeError) as ctx:
@@ -349,6 +349,7 @@ class OtaE2eStageTests(unittest.TestCase):
 
         src = STAGE_PY.read_text(encoding="utf-8")
         self.assertIn("_ensure_guest_offutt_hosts(agent)", src)
+        self.assertNotIn("getent", src)
 
 
 if __name__ == "__main__":

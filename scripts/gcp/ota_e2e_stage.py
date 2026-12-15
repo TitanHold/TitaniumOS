@@ -767,9 +767,10 @@ def _parse_current_op(status_text: str) -> str:
 
 def _guest_net_diag(agent: GuestSerialAgent) -> str:
     _, diag = agent.run(
-        "echo '--- getent ---'; getent hosts offutt.ca 2>&1 || true; "
+        "echo '--- hosts ---'; cat /etc/hosts 2>&1 || true; "
         "echo '--- mounts ---'; grep hosts /proc/mounts 2>&1 || true; "
-        "echo '--- ip ---'; ip -4 addr show scope global 2>&1 || true; ip route 2>&1 || true"
+        "echo '--- ip ---'; ip -4 addr show scope global 2>&1 || true; ip route 2>&1 || true; "
+        "echo '--- curl ---'; curl -sv --max-time 5 --capath /usr/share/chromeos-ca-certificates https://offutt.ca/healthz 2>&1 || true"
     )
     return diag
 
@@ -784,7 +785,7 @@ def _ensure_guest_offutt_hosts(agent: GuestSerialAgent) -> None:
         "    printf '\\n10.0.2.100 offutt.ca\\n' >> /etc/hosts 2>/dev/null || true; "
         "  fi; "
         "fi; "
-        "getent hosts offutt.ca"
+        "grep -E '^10\\.0\\.2\\.100[[:space:]]+offutt\\.ca([[:space:]]|$)' /etc/hosts"
     )
     if rc != 0 or "10.0.2.100" not in out:
         _, extra = agent.run("cat /etc/hosts 2>&1 || true; mount | grep hosts 2>&1 || true; ip -4 addr 2>&1 || true")
