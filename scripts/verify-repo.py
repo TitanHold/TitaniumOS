@@ -216,6 +216,25 @@ def check_json_policies(errors: list[str]) -> None:
         if token not in patch0004_text:
             errors.append(f"0004-chromium-vanadium-hardening.patch missing required hunk/token: {token}")
 
+    patch0013_path = REPO_ROOT / "patches/chromiumos/0013-chromium-local-oobe-identity.patch"
+    if patch0013_path.is_file():
+        patch0013_text = patch0013_path.read_text(encoding="utf-8")
+        for token in (
+            "@titaniumos.local",
+            "HandleCompleteLocalAccountSetup",
+            "kTitaniumLocalMinPasswordLen = 12",
+            "AddPinFactor",
+        ):
+            if token not in patch0013_text:
+                errors.append(
+                    f"0013-chromium-local-oobe-identity.patch missing required token: {token}"
+                )
+
+    if "/usr/libexec/titaniumos/autologin-prepare" not in patch0008_text or "base::PathExists" not in patch0008_text:
+        errors.append(
+            "0008-titaniumos-autologin-session.patch missing StartAutologinSession() autologin-prepare PathExists gate"
+        )
+
     vm_policy_path = (
         REPO_ROOT
         / "overlay-amd64-titanium/chromeos-base/titaniumos-net-vm-isolation/files/vm-hardening.json"
@@ -597,6 +616,7 @@ def check_required_files(errors: list[str]) -> None:
         "patches/chromiumos/0008-titaniumos-autologin-session.patch",
         "patches/chromiumos/0009-cros-disks-optional-smbfs-helper.patch",
         "patches/chromiumos/0010-vm-tools-concierge-hardening.patch",
+        "patches/chromiumos/0013-chromium-local-oobe-identity.patch",
         "overlay-amd64-titanium/scripts/board_specific_setup.sh",
         "overlay-amd64-titanium/chromeos-base/titaniumos-autologin/files/autologin-prepare",
         "overlay-amd64-titanium/chromeos-base/titaniumos-branding/files/rebrand_chrome_paks.py",

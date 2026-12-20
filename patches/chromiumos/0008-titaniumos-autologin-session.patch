@@ -139,11 +139,16 @@ index 8de807d0..9352e460 100644
  // Tries to create marker files that ensure certain device configurations
  // persist over a powerwash and returns whether all required markers were
  // successfully written.
-@@ -756,6 +773,39 @@ void SessionManagerImpl::LoginScreenStorageDelete(const std::string& in_key) {
+@@ -756,6 +773,44 @@ void SessionManagerImpl::LoginScreenStorageDelete(const std::string& in_key) {
    login_screen_storage_->Delete(in_key);
  }
  
 +bool SessionManagerImpl::StartAutologinSession() {
++  // TitaniumOS: keep autologin strictly isolated to profiles/dev-autologin.
++  if (!base::PathExists(
++          base::FilePath("/usr/libexec/titaniumos/autologin-prepare"))) {
++    return false;
++  }
 +  constexpr char kTitaniumAutologinUser[] = "titaniumuser@titaniumos.local";
 +  const brillo::cryptohome::home::ObfuscatedUsername sanitized =
 +      SanitizeUserName(Username(kTitaniumAutologinUser));
