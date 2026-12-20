@@ -455,11 +455,20 @@ impl EnterprisePayload for EnrollPayload {
             &self.trust_anchors.org_tls_ca_pem_sha256,
             64,
         )?;
-        if let Some(ref pk) = self.trust_anchors.offutt_ed25519_pubkey_b64 {
-            decode_ed25519_pubkey_b64(pk)?;
-        }
-        if let Some(ref pk) = self.trust_anchors.offutt_mldsa87_pubkey_b64 {
-            decode_mldsa87_pubkey_b64(pk)?;
+        match (
+            self.trust_anchors.offutt_ed25519_pubkey_b64.as_deref(),
+            self.trust_anchors.offutt_mldsa87_pubkey_b64.as_deref(),
+        ) {
+            (Some(ed_pk), Some(ml_pk)) => {
+                decode_ed25519_pubkey_b64(ed_pk)?;
+                decode_mldsa87_pubkey_b64(ml_pk)?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(EnvelopeError::InvalidEnvelope(
+                    "trust_anchors must provide both offutt_ed25519_pubkey_b64 and offutt_mldsa87_pubkey_b64 or neither (hybrid downgrade rejected)".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -1317,15 +1326,28 @@ fn validate_no_control_chars(
 }
 
 fn validate_release_version(val: &str) -> Result<()> {
-    let parts: Vec<&str> = val.split('.').collect();
-    if parts.len() != 4
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || p.parse::<u32>().is_err())
-    {
+    if val.is_empty() || val != val.trim() {
         return Err(EnvelopeError::InvalidEnvelope(format!(
-            "offutt.min_allowed_version '{val}' must be 4 numeric dot-separated segments"
+            "offutt.min_allowed_version '{val}' must be non-empty without leading or trailing whitespace"
         )));
+    }
+    let parts: Vec<&str> = val.split('.').collect();
+    if parts.is_empty() || parts.len() > 8 {
+        return Err(EnvelopeError::InvalidEnvelope(format!(
+            "offutt.min_allowed_version '{val}' must contain 1..=8 dot-separated segments"
+        )));
+    }
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(EnvelopeError::InvalidEnvelope(format!(
+                "offutt.min_allowed_version '{val}' contains non-digit segment '{part}'"
+            )));
+        }
+        part.parse::<u64>().map_err(|_| {
+            EnvelopeError::InvalidEnvelope(format!(
+                "offutt.min_allowed_version '{val}' segment '{part}' overflows u64"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -1629,5 +1651,44 @@ mod tests {
             false
         )
         .is_err());
+
+        // Cross-repo parity: min_allowed_version rejects leading '+', whitespace, and >8 segments.
+        assert!(validate_release_version("2026.12.15.4").is_ok());
+        assert!(validate_release_version("1.2.3").is_ok());
+        assert!(validate_release_version("1.2.3.4.5.6.7.8").is_ok());
+        for bad_ver in [
+            "",
+            " 2026.12.15.4",
+            "2026.12.15.4 ",
+            "+1.2.3.4",
+            "1.-2.3.4",
+            "1.2.3.4.5.6.7.8.9",
+            "1..3.4",
+            "1.2.3.alpha",
+        ] {
+            assert!(
+                validate_release_version(bad_ver).is_err(),
+                "expected invalid version: {bad_ver:?}"
+            );
+        }
+
+        // Cross-repo parity: partial Offutt hybrid trust anchor override rejected.
+        let enroll_raw = serde_json::to_string(&fix["enroll"]["envelope"]).unwrap();
+        let mut partial_anchor: SignedEnrollEnvelope = serde_json::from_str(&enroll_raw).unwrap();
+        partial_anchor
+            .payload
+            .trust_anchors
+            .offutt_ed25519_pubkey_b64 = Some(
+            partial_anchor
+                .payload
+                .trust_anchors
+                .org_ed25519_pubkey_b64
+                .clone(),
+        );
+        partial_anchor
+            .payload
+            .trust_anchors
+            .offutt_mldsa87_pubkey_b64 = None;
+        assert!(partial_anchor.payload.validate_payload().is_err());
     }
 }

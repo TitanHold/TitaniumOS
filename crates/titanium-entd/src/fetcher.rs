@@ -32,6 +32,10 @@ pub enum FetchError {
     Io(#[from] std::io::Error),
     #[error("malformed HTTP response")]
     MalformedHttp,
+    #[error("unsupported transfer-encoding (chunked/encoded bodies are rejected in Tier A static fetch)")]
+    UnsupportedTransferEncoding,
+    #[error("HTTP content-length mismatch: header={expected}, actual={actual}")]
+    ContentLengthMismatch { expected: usize, actual: usize },
     #[error("HTTP status {0} is not 200 OK")]
     HttpStatus(u16),
     #[error("HTTP response exceeded maximum allowed size ({0} bytes)")]
@@ -98,6 +102,22 @@ impl HttpsUrl {
             path_and_query,
         })
     }
+
+    /// Formats the RFC 9110 `Host` header value, bracketing IPv6 literals and
+    /// appending `:port` when `port != 443`.
+    #[must_use]
+    pub fn host_header(&self) -> String {
+        let host_part = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == 443 {
+            host_part
+        } else {
+            format!("{host_part}:{}", self.port)
+        }
+    }
 }
 
 /// Parses a 64-character hex SHA-256 fingerprint into 32 raw bytes.
@@ -106,7 +126,7 @@ pub fn parse_sha256_pin(hex_pin: &str) -> Result<[u8; 32], FetchError> {
     raw.try_into().map_err(|_| FetchError::InvalidCaPin)
 }
 
-/// Computes lowercase hex SHA-256 digest of DER-encoded certificate bytes.
+/// Computes SHA-256 digest of DER-encoded certificate bytes.
 #[must_use]
 pub fn cert_sha256(der: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -116,6 +136,8 @@ pub fn cert_sha256(der: &[u8]) -> [u8; 32] {
 
 /// Verifier that chains through `webpki` against the explicitly provided org CA
 /// AND enforces a constant-time SHA-256 fingerprint pin on the org CA DER bytes.
+///
+/// Unconditionally rejects TLS 1.2 signatures so downgrade attempts fail closed.
 #[derive(Debug)]
 struct PinnedCaVerifier {
     inner: Arc<rustls::client::WebPkiServerVerifier>,
@@ -184,11 +206,14 @@ impl ServerCertVerifier for PinnedCaVerifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        self.inner.verify_tls12_signature(message, cert, dss)
+        // Defense-in-depth: TLS 1.2 is unconditionally prohibited in titanium-entd.
+        Err(RustlsError::General(
+            "TLS 1.2 is rejected; TLS 1.3 is required".to_string(),
+        ))
     }
 
     fn verify_tls13_signature(
@@ -248,13 +273,15 @@ pub fn fetch_https_get(url: &str, tls_config: Arc<ClientConfig>) -> Result<Vec<u
 
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: titanium-entd/0.1\r\n\r\n",
-        parsed.path_and_query, parsed.host
+        parsed.path_and_query,
+        parsed.host_header()
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
+    let mut saw_unexpected_eof = false;
     loop {
         match stream.read(&mut buf) {
             Ok(0) => break,
@@ -264,23 +291,40 @@ pub fn fetch_https_get(url: &str, tls_config: Arc<ClientConfig>) -> Result<Vec<u
                 }
                 raw.extend_from_slice(&buf[..n]);
             }
-            // Peer closed TLS stream without close_notify after HTTP body completion.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            // Only tolerate missing close_notify if a complete Content-Length body arrived.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                saw_unexpected_eof = true;
+                break;
+            }
             Err(e) => return Err(FetchError::Io(e)),
         }
     }
 
-    parse_http_ok_body(&raw)
+    let (body, has_content_length) = parse_http_ok_body_with_meta(&raw)?;
+    if saw_unexpected_eof && !has_content_length {
+        return Err(FetchError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "TLS stream closed without close_notify and no Content-Length header",
+        )));
+    }
+    Ok(body)
 }
 
-/// Parses an HTTP/1.1 response and returns the body strictly when status is `200`.
+/// Parses an HTTP/1.1 response and returns the body strictly when status is `200`,
+/// rejecting `Transfer-Encoding` and validating `Content-Length` if present.
 pub fn parse_http_ok_body(raw: &[u8]) -> Result<Vec<u8>, FetchError> {
+    let (body, _) = parse_http_ok_body_with_meta(raw)?;
+    Ok(body)
+}
+
+fn parse_http_ok_body_with_meta(raw: &[u8]) -> Result<(Vec<u8>, bool), FetchError> {
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or(FetchError::MalformedHttp)?;
     let headers = std::str::from_utf8(&raw[..header_end]).map_err(|_| FetchError::MalformedHttp)?;
-    let status_line = headers.lines().next().ok_or(FetchError::MalformedHttp)?;
+    let mut lines = headers.lines();
+    let status_line = lines.next().ok_or(FetchError::MalformedHttp)?;
     let code = status_line
         .split_ascii_whitespace()
         .nth(1)
@@ -290,7 +334,43 @@ pub fn parse_http_ok_body(raw: &[u8]) -> Result<Vec<u8>, FetchError> {
         return Err(FetchError::HttpStatus(code));
     }
 
-    Ok(raw[header_end + 4..].to_vec())
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(FetchError::MalformedHttp);
+        };
+        let lower_name = name.trim().to_ascii_lowercase();
+        let trimmed_val = val.trim();
+        if lower_name == "transfer-encoding" {
+            return Err(FetchError::UnsupportedTransferEncoding);
+        }
+        if lower_name == "content-length" {
+            if trimmed_val.is_empty() || !trimmed_val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(FetchError::MalformedHttp);
+            }
+            let parsed_len = trimmed_val
+                .parse::<usize>()
+                .map_err(|_| FetchError::MalformedHttp)?;
+            if let Some(prev) = content_length {
+                if prev != parsed_len {
+                    return Err(FetchError::MalformedHttp);
+                }
+            }
+            content_length = Some(parsed_len);
+        }
+    }
+
+    let body = &raw[header_end + 4..];
+    if let Some(expected) = content_length {
+        if body.len() != expected {
+            return Err(FetchError::ContentLengthMismatch {
+                expected,
+                actual: body.len(),
+            });
+        }
+    }
+
+    Ok((body.to_vec(), content_length.is_some()))
 }
 
 #[cfg(test)]
@@ -328,19 +408,28 @@ mod tests {
     }
 
     #[test]
-    fn url_parser_enforces_https_only() {
+    fn url_parser_enforces_https_only_and_formats_host_header() {
         assert!(
             HttpsUrl::parse("http://fleet.corp.internal/policies/default.signed.json").is_err()
         );
         assert!(HttpsUrl::parse("https://user:pass@fleet.corp.internal/p").is_err());
         assert!(HttpsUrl::parse("https://fleet.corp.internal/p with space").is_err());
 
+        let default_port = HttpsUrl::parse("https://fleet.corp.internal/policies").unwrap();
+        assert_eq!(default_port.host_header(), "fleet.corp.internal");
+
         let parsed =
             HttpsUrl::parse("https://fleet.corp.internal:8443/policies/default.signed.json")
                 .unwrap();
         assert_eq!(parsed.host, "fleet.corp.internal");
         assert_eq!(parsed.port, 8443);
+        assert_eq!(parsed.host_header(), "fleet.corp.internal:8443");
         assert_eq!(parsed.path_and_query, "/policies/default.signed.json");
+
+        let v6_default = HttpsUrl::parse("https://[::1]/p").unwrap();
+        assert_eq!(v6_default.host_header(), "[::1]");
+        let v6_port = HttpsUrl::parse("https://[::1]:8443/p").unwrap();
+        assert_eq!(v6_port.host_header(), "[::1]:8443");
     }
 
     #[test]
@@ -403,15 +492,64 @@ mod tests {
     }
 
     #[test]
-    fn http_parser_rejects_non_200_and_malformed() {
+    fn rejects_tls12_only_server() {
+        let (ca_der, ca_pin, leaf_der, leaf_key) = make_test_ca_and_leaf();
+        let server_provider = tls_crypto_provider();
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(server_provider)
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_der], leaf_key)
+                .unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            if let Ok((tcp, _)) = listener.accept() {
+                let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 64];
+                let _ = tls.read(&mut buf);
+            }
+        });
+
+        let cfg = build_tls13_pinned_config(ca_der, &ca_pin).unwrap();
+        let url = format!("https://127.0.0.1:{port}/policies/default.signed.json");
+        assert!(fetch_https_get(&url, cfg).is_err());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn http_parser_rejects_non_200_chunked_malformed_and_length_mismatch() {
         assert!(parse_http_ok_body(b"HTTP/1.1 404 Not Found\r\n\r\nnope").is_err());
         assert!(
             parse_http_ok_body(b"HTTP/1.1 302 Found\r\nLocation: https://evil\r\n\r\n").is_err()
         );
         assert!(parse_http_ok_body(b"garbage").is_err());
+        assert!(matches!(
+            parse_http_ok_body(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+            ),
+            Err(FetchError::UnsupportedTransferEncoding)
+        ));
+        assert!(matches!(
+            parse_http_ok_body(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{}"),
+            Err(FetchError::ContentLengthMismatch {
+                expected: 10,
+                actual: 2
+            })
+        ));
+        assert!(parse_http_ok_body(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}"
+        )
+        .is_err());
         assert_eq!(
-            parse_http_ok_body(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}")
-                .unwrap(),
+            parse_http_ok_body(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+            )
+            .unwrap(),
             b"{}"
         );
     }
