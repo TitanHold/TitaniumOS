@@ -1,0 +1,1043 @@
+Subject: [PATCH] ash/login: interactive offline local account creation and TPM 2.0 PIN setup
+
+Replaces the suppressed Gaia sign-in webview on unmanaged offline TitaniumOS
+builds (--disable-gaia-services) with a native local OOBE account provisioning
+screen enforcing [a-z0-9._-]{1,32}@titaniumos.local usernames, >=12-char
+passwords, optional TPM 2.0 le_credentials PIN unlock, and zero network calls.
+AUTH_FACTOR_TYPE_CRYPTOHOME_RECOVERY remains blocked by patch 0001.
+
+Applies to: src/third_party/chromium/src
+---
+diff --git a/chromeos/ash/components/login/auth/public/user_context.h b/chromeos/ash/components/login/auth/public/user_context.h
+--- a/chromeos/ash/components/login/auth/public/user_context.h
++++ b/chromeos/ash/components/login/auth/public/user_context.h
+@@ -281,6 +281,13 @@
+   bool GetRequiresPasswordConfirmation() const;
+   void SetRequiresPasswordConfirmation(bool is_requried);
+ 
++  // TitaniumOS: transient local PIN + salt carried strictly during
++  // offline local account creation and wiped in ClearSecrets().
++  const std::string& GetLocalSetupPin() const;
++  void SetLocalSetupPin(const std::string& pin);
++  const std::string& GetLocalSetupPinSalt() const;
++  void SetLocalSetupPinSalt(const std::string& salt);
++
+   void ClearSecrets();
+ 
+  private:
+@@ -309,6 +316,9 @@
+   bool can_lock_managed_guest_session_ = false;
+   bool generate_fresh_recovery_id_ = false;
+   bool requires_password_confirmation_ = false;
++  // TitaniumOS: cleared in ClearSecrets() after AuthFactor creation.
++  std::string local_setup_pin_;
++  std::string local_setup_pin_salt_;
+   // |login_input_method_id_used_| is non-empty if login password/code was used,
+   // i.e. user used some input method to log in.
+   std::string login_input_method_id_used_;
+diff --git a/chromeos/ash/components/login/auth/public/user_context.cc b/chromeos/ash/components/login/auth/public/user_context.cc
+--- a/chromeos/ash/components/login/auth/public/user_context.cc
++++ b/chromeos/ash/components/login/auth/public/user_context.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chromeos/ash/components/login/auth/public/user_context.h"
+ 
++#include <algorithm>
+ #include <optional>
+ 
+ #include "ash/constants/ash_features.h"
+@@ -570,6 +571,22 @@
+   requires_password_confirmation_ = is_requried;
+ }
+ 
++const std::string& UserContext::GetLocalSetupPin() const {
++  return local_setup_pin_;
++}
++
++void UserContext::SetLocalSetupPin(const std::string& pin) {
++  local_setup_pin_ = pin;
++}
++
++const std::string& UserContext::GetLocalSetupPinSalt() const {
++  return local_setup_pin_salt_;
++}
++
++void UserContext::SetLocalSetupPinSalt(const std::string& salt) {
++  local_setup_pin_salt_ = salt;
++}
++
+ void UserContext::ClearSecrets() {
+   key_.ClearSecret();
+   password_key_.ClearSecret();
+@@ -581,6 +598,10 @@
+   gaia_password_.reset();
+   saml_password_.reset();
+   local_input_.reset();
++  std::fill(local_setup_pin_.begin(), local_setup_pin_.end(), '\0');
++  local_setup_pin_.clear();
++  std::fill(local_setup_pin_salt_.begin(), local_setup_pin_salt_.end(), '\0');
++  local_setup_pin_salt_.clear();
+   scraped_saml_passwords_.clear();
+ }
+ 
+diff --git a/chromeos/ash/components/login/auth/auth_session_authenticator.cc b/chromeos/ash/components/login/auth/auth_session_authenticator.cc
+--- a/chromeos/ash/components/login/auth/auth_session_authenticator.cc
++++ b/chromeos/ash/components/login/auth/auth_session_authenticator.cc
+@@ -5,6 +5,7 @@
+ #include "chromeos/ash/components/login/auth/auth_session_authenticator.h"
+ 
+ #include "ash/constants/ash_features.h"
++#include "ash/constants/ash_pref_names.h"
+ #include "ash/constants/ash_switches.h"
+ #include "base/check.h"
+ #include "base/command_line.h"
+@@ -382,6 +383,70 @@
+               base::BindOnce(&AuthFactorEditor::AddContextKnowledgeKey,
+                              auth_factor_editor_->AsWeakPtr()));
+         }
++      } else if (context->GetAuthFlow() == UserContext::AUTH_FLOW_OFFLINE &&
++                 !context->IsUsingOAuth() && has_password) {
++        // TitaniumOS: provision local TPM 2.0 password AuthFactor and
++        // optional le_credentials PIN AuthFactor directly during offline
++        // local account creation (AUTH_FACTOR_TYPE_CRYPTOHOME_RECOVERY
++        // remains unconditionally blocked by cryptohomed patch 0001).
++        steps.push_back(base::BindOnce(
++            [](base::WeakPtr<AuthFactorEditor> editor,
++               std::unique_ptr<UserContext> ctx,
++               AuthOperationCallback cb) {
++              if (!editor) {
++                std::move(cb).Run(
++                    std::move(ctx),
++                    AuthenticationError{AuthFailure::COULD_NOT_MOUNT_CRYPTOHOME});
++                return;
++              }
++              cryptohome::RawPassword pw(ctx->GetKey()->GetSecret());
++              editor->SetPasswordFactor(
++                  std::move(ctx), std::move(pw),
++                  cryptohome::KeyLabel{kCryptohomeLocalPasswordKeyLabel},
++                  std::move(cb));
++            },
++            auth_factor_editor_->AsWeakPtr()));
++        if (!context->GetLocalSetupPin().empty() &&
++            !context->GetLocalSetupPinSalt().empty()) {
++          steps.push_back(base::BindOnce(
++              [](base::WeakPtr<AuthFactorEditor> editor,
++                 PrefService* local_state,
++                 std::unique_ptr<UserContext> ctx,
++                 AuthOperationCallback cb) {
++                if (!editor) {
++                  std::move(cb).Run(
++                      std::move(ctx),
++                      AuthenticationError{AuthFailure::COULD_NOT_MOUNT_CRYPTOHOME});
++                  return;
++                }
++                cryptohome::PinSalt salt(ctx->GetLocalSetupPinSalt());
++                cryptohome::RawPin pin(ctx->GetLocalSetupPin());
++                editor->AddPinFactor(
++                    std::move(ctx), std::move(salt), std::move(pin),
++                    base::BindOnce(
++                        [](PrefService* ls, AuthOperationCallback orig_cb,
++                           std::unique_ptr<UserContext> done_ctx,
++                           std::optional<AuthenticationError> pin_err) {
++                          if (pin_err.has_value()) {
++                            LOGIN_LOG(ERROR)
++                                << "TitaniumOS: optional PIN AuthFactor "
++                                   "unavailable on this TPM (PinWeaver required); "
++                                   "continuing with TPM 2.0 password AuthFactor.";
++                            if (ls && done_ctx) {
++                              user_manager::KnownUser(ls).SetStringPref(
++                                  done_ctx->GetAccountId(),
++                                  prefs::kQuickUnlockPinSalt, std::string());
++                            }
++                          }
++                          std::move(orig_cb).Run(std::move(done_ctx), std::nullopt);
++                        },
++                        local_state, std::move(cb)));
++              },
++              auth_factor_editor_->AsWeakPtr(), local_state_.get()));
++        }
++        steps.push_back(
++            base::BindOnce(&AuthSessionAuthenticator::RecordFirstAuthFactorAdded,
++                           weak_factory_.GetWeakPtr()));
+       } else {
+         // If Local passwords are enabled, password setup would
+         // happen later in OOBE flow.
+diff --git a/chrome/browser/ash/login/screens/welcome_screen.cc b/chrome/browser/ash/login/screens/welcome_screen.cc
+--- a/chrome/browser/ash/login/screens/welcome_screen.cc
++++ b/chrome/browser/ash/login/screens/welcome_screen.cc
+@@ -396,17 +396,32 @@
+     return;
+   }
+ 
+-  chromevox_hint_detector_ = std::make_unique<ChromeVoxHintDetector>(
+-      base::DefaultTickClock::GetInstance(), this);
++  // TitaniumOS: when --disable-speech-synthesis-api or --disable-gaia-services
++  // is active, window.speechSynthesis is undefined; firing the 20s ChromeVox
++  // hint throws in OobeWelcomeScreen.cleanupChromeVoxHint() on hide and aborts
++  // Oobe.toggleStep(), stranding users on a blank white OOBE card.
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "disable-speech-synthesis-api") &&
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableGaiaServices)) {
++    chromevox_hint_detector_ = std::make_unique<ChromeVoxHintDetector>(
++        base::DefaultTickClock::GetInstance(), this);
++  }
+   if (view_)
+     view_->Show();
+ 
+-  // Determine the QuickStart button visibility
+-  WizardController::default_controller()
+-      ->quick_start_controller()
+-      ->DetermineEntryPointVisibility(
+-          base::BindRepeating(&WelcomeScreen::SetQuickStartButtonVisibility,
+-                              weak_ptr_factory_.GetWeakPtr()));
++  // TitaniumOS: keep offline OOBE free of Bluetooth/network QuickStart probes.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableGaiaServices)) {
++    SetQuickStartButtonVisibility(/*visible=*/false);
++  } else {
++    // Determine the QuickStart button visibility
++    WizardController::default_controller()
++        ->quick_start_controller()
++        ->DetermineEntryPointVisibility(
++            base::BindRepeating(&WelcomeScreen::SetQuickStartButtonVisibility,
++                                weak_ptr_factory_.GetWeakPtr()));
++  }
+ 
+   if (LoginScreenClientImpl::HasInstance()) {
+     LoginScreenClientImpl::Get()->AddSystemTrayObserver(this);
+@@ -695,8 +710,13 @@
+ }
+ 
+ void WelcomeScreen::OnShouldGiveChromeVoxHint() {
+-  if (is_hidden())
+-    return;
++  if (is_hidden() ||
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "disable-speech-synthesis-api") ||
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableGaiaServices)) {
++    return;
++  }
+   if (view_) {
+     view_->GiveChromeVoxHint();
+     chromevox_hint_detector_.reset();
+diff --git a/chrome/browser/ash/login/screens/user_creation_screen.cc b/chrome/browser/ash/login/screens/user_creation_screen.cc
+--- a/chrome/browser/ash/login/screens/user_creation_screen.cc
++++ b/chrome/browser/ash/login/screens/user_creation_screen.cc
+@@ -6,7 +6,9 @@
+ 
+ #include <string_view>
+ 
++#include "ash/constants/ash_switches.h"
+ #include "ash/public/cpp/login_screen.h"
++#include "base/command_line.h"
+ #include "chrome/browser/ash/login/error_screens_histogram_helper.h"
+ #include "chrome/browser/ash/login/wizard_context.h"
+ #include "chrome/browser/ui/ash/login/login_display_host.h"
+@@ -87,8 +89,12 @@
+ 
+ bool UserCreationScreen::MaybeSkip(WizardContext& context) {
+   const bool is_managed = ash::InstallAttributes::Get()->IsEnterpriseManaged();
+-  context.is_user_creation_enabled = !is_managed;
+-  if (context.skip_to_login_for_tests || is_managed) {
++  const bool local_offline =
++      !is_managed &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableGaiaServices);
++  context.is_user_creation_enabled = !is_managed && !local_offline;
++  if (context.skip_to_login_for_tests || is_managed || local_offline) {
+     RunExitCallback(Result::SKIPPED);
+     return true;
+   }
+diff --git a/chrome/browser/ash/login/wizard_controller.cc b/chrome/browser/ash/login/wizard_controller.cc
+--- a/chrome/browser/ash/login/wizard_controller.cc
++++ b/chrome/browser/ash/login/wizard_controller.cc
+@@ -1318,10 +1318,12 @@
+ }
+ 
+ void WizardController::ShowSyncConsentScreen() {
+-  // First screen after login. Perform a timezone request so that any screens
+-  // relying on geolocation can tailor their contents according to the user's
+-  // region. Currently used on the MarketingOptInScreen.
+-  StartNetworkTimezoneResolve();
++  // TitaniumOS: never trigger geolocation/timezone network requests when
++  // running in offline local-account mode.
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableGaiaServices)) {
++    StartNetworkTimezoneResolve();
++  }
+ 
+   SetCurrentScreen(GetScreen(SyncConsentScreenView::kScreenId));
+ }
+@@ -2266,6 +2268,16 @@
+       ShowOsTrialScreen();
+       return;
+     case WelcomeScreen::Result::kNext:
++      // TitaniumOS: on unmanaged offline builds, skip network/update/Gaia
++      // checks and proceed straight to local owner account provisioning.
++      if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++              switches::kDisableGaiaServices) &&
++          !ash::InstallAttributes::Get()->IsEnterpriseManaged()) {
++        MaybeTakeTPMOwnership();
++        StartupUtils::MarkOobeCompleted(local_state_.get());
++        AdvanceToScreen(GaiaView::kScreenId);
++        return;
++      }
+       ShowNetworkScreen();
+       return;
+     case WelcomeScreen::Result::kQuickStart:
+diff --git a/chrome/browser/ash/login/session/user_session_manager.cc b/chrome/browser/ash/login/session/user_session_manager.cc
+--- a/chrome/browser/ash/login/session/user_session_manager.cc
++++ b/chrome/browser/ash/login/session/user_session_manager.cc
+@@ -1296,7 +1296,11 @@
+ }
+ 
+ void UserSessionManager::StoreUserContextDataBeforeProfileIsCreated() {
+-  if (!user_context_.GetRefreshToken().empty()) {
++  const bool is_titanium_offline_local =
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableGaiaServices) &&
++      user_context_.GetAuthFlow() == UserContext::AUTH_FLOW_OFFLINE;
++  if (!user_context_.GetRefreshToken().empty() || is_titanium_offline_local) {
+     // UserSelectionScreen::ShouldForceOnlineSignIn would force online sign-in
+     // if the token status isn't marked as valid.
+     user_manager::UserManager::Get()->SaveUserOAuthStatus(
+@@ -1488,7 +1492,13 @@
+     }
+   }
+ 
+-  if (user_manager->IsLoggedInAsUserWithGaiaAccount()) {
++  const bool skip_gaia_identity_setup =
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableGaiaServices) &&
++      user_context.GetAuthFlow() == UserContext::AUTH_FLOW_OFFLINE &&
++      user_context.GetRefreshToken().empty();
++  if (user_manager->IsLoggedInAsUserWithGaiaAccount() &&
++      !skip_gaia_identity_setup) {
+     // Get the Gaia ID from the user context. This may not be available when
+     // unlocking a previously opened profile, or when creating a supervised
+     // user. However, in these cases the gaia_id should be already available in
+@@ -1917,6 +1927,23 @@
+   if (!user_manager->IsCurrentUserNew()) {
+     return false;
+   }
++  // TitaniumOS: when Gaia services and post-login screens are disabled,
++  // mark onboarding completed without launching HelpApp or cloud flows.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableGaiaServices) &&
++      switches::ShouldSkipOobePostLogin()) {
++    if (!StartupUtils::IsDeviceRegistered(local_state_.get())) {
++      StartupUtils::MarkDeviceRegistered(local_state_.get(),
++                                         base::OnceClosure());
++    }
++    if (const user_manager::User* user =
++            ProfileHelper::Get()->GetUserByProfile(profile)) {
++      user_manager::KnownUser(&local_state_.get())
++          .SetOnboardingCompletedVersion(user->GetAccountId(),
++                                         version_info::GetVersion());
++    }
++    return false;
++  }
+   supervised_user::ChildAccountService* child_service =
+       ChildAccountServiceFactory::GetForProfile(profile);
+   child_service->AddChildStatusReceivedCallback(
+@@ -2139,7 +2166,9 @@
+     observer->StartObserving();
+   }
+ 
+-  if (!TokenHandlesEnabled() || !user || !user->HasGaiaAccount()) {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableGaiaServices) ||
++      !TokenHandlesEnabled() || !user || !user->HasGaiaAccount()) {
+     VLOG(1) << "UserSessionManager::OnUserProfileLoaded:"
+             << " token handles disabled or user invalid, returning early";
+     return;
+diff --git a/chrome/browser/ash/policy/core/user_cloud_policy_manager_ash.cc b/chrome/browser/ash/policy/core/user_cloud_policy_manager_ash.cc
+--- a/chrome/browser/ash/policy/core/user_cloud_policy_manager_ash.cc
++++ b/chrome/browser/ash/policy/core/user_cloud_policy_manager_ash.cc
+@@ -580,11 +580,13 @@
+ }
+ 
+ void UserCloudPolicyManagerAsh::FetchPolicyOAuthToken() {
+-  // By-pass token fetching for test.
++  // TitaniumOS: when Gaia services are disabled, never send a synthetic
++  // token to Google's DMServer (offline boots retry ERR_INTERNET_DISCONNECTED
++  // forever and stall CreateProfileAsync). Complete local policy init cleanly.
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           ash::switches::kDisableGaiaServices)) {
+-    OnOAuth2PolicyTokenFetched("fake_policy_token",
+-                               GoogleServiceAuthError::AuthErrorNone());
++    SetPolicyRequired(false);
++    CancelWaitForPolicyFetch(/*success=*/true, std::string());
+     return;
+   }
+ 
+diff --git a/chrome/browser/ash/login/screens/gaia_screen.cc b/chrome/browser/ash/login/screens/gaia_screen.cc
+--- a/chrome/browser/ash/login/screens/gaia_screen.cc
++++ b/chrome/browser/ash/login/screens/gaia_screen.cc
+@@ -235,6 +235,14 @@
+   // Landed on the login screen. No longer skipping enrollment for tests.
+   context()->skip_to_login_for_tests = false;
+   view_->Show();
++
++  // TitaniumOS: keep QuickStart disabled in local offline account mode.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableGaiaServices) &&
++      !ash::InstallAttributes::Get()->IsEnterpriseManaged()) {
++    SetQuickStartButtonVisibility(/*visible=*/false);
++    return;
++  }
+ 
+   // QuickStart entry point may only be visible for the default flow.
+   // TODO(b/334944713) - Cover with tests for the other paths.
+diff --git a/chrome/browser/ui/webui/ash/login/gaia_screen_handler.h b/chrome/browser/ui/webui/ash/login/gaia_screen_handler.h
+--- a/chrome/browser/ui/webui/ash/login/gaia_screen_handler.h
++++ b/chrome/browser/ui/webui/ash/login/gaia_screen_handler.h
+@@ -313,6 +313,13 @@
+   // Called when Gaia sends us a "getDeviceId" message.
+   void HandleGetDeviceId(const std::string& callback_id);
+ 
++  // TitaniumOS: handles interactive offline local account creation.
++  void HandleCompleteLocalAccountSetup(const std::string& display_name,
++                                       const std::string& raw_username,
++                                       const std::string& password,
++                                       const std::string& pin);
++  void ShowLocalAccountSetupIfReady();
++
+   // Kick off cookie / local storage cleanup.
+   void StartClearingCookies(base::OnceClosure on_clear_callback);
+   void OnCookiesCleared(base::OnceClosure on_clear_callback);
+diff --git a/chrome/browser/ui/webui/ash/login/gaia_screen_handler.cc b/chrome/browser/ui/webui/ash/login/gaia_screen_handler.cc
+--- a/chrome/browser/ui/webui/ash/login/gaia_screen_handler.cc
++++ b/chrome/browser/ui/webui/ash/login/gaia_screen_handler.cc
+@@ -5,6 +5,8 @@
+ #include "chrome/browser/ui/webui/ash/login/gaia_screen_handler.h"
+ 
+ #include <algorithm>
++#include <array>
++#include <cstdint>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -33,7 +35,10 @@
+ #include "base/logging.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/metrics/histogram_functions.h"
++#include "base/rand_util.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/syslog_logging.h"
+ #include "base/system/sys_info.h"
+@@ -146,6 +151,85 @@
+ constexpr char kLeadingWhitespaceRegex[] = R"(^[\x{0000}-\x{0020}].*)";
+ constexpr char kTrailingWhitespaceRegex[] = R"(.*[\x{0000}-\x{0020}]$)";
+ 
++constexpr char kTitaniumLocalDomain[] = "@titaniumos.local";
++constexpr size_t kTitaniumLocalMinUsernameLen = 1;
++constexpr size_t kTitaniumLocalMaxUsernameLen = 32;
++constexpr size_t kTitaniumLocalMinPasswordLen = 12;
++constexpr size_t kTitaniumLocalMinPinLen = 6;
++constexpr size_t kTitaniumLocalMaxPinLen = 32;
++
++bool IsTitaniumLocalOfflineMode() {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch(
++             switches::kDisableGaiaServices) &&
++         !InstallAttributes::Get()->IsEnterpriseManaged();
++}
++
++// Strictly normalizes local usernames to [a-z0-9._-]{1,32}@titaniumos.local.
++std::optional<std::string> NormalizeTitaniumLocalUsername(
++    const std::string& raw_input,
++    std::string* out_short_name) {
++  std::string lowered;
++  base::TrimWhitespaceASCII(raw_input, base::TRIM_ALL, &lowered);
++  lowered = base::ToLowerASCII(lowered);
++  if (base::EndsWith(lowered, kTitaniumLocalDomain)) {
++    lowered.erase(lowered.size() - (sizeof(kTitaniumLocalDomain) - 1));
++  }
++  if (lowered.size() < kTitaniumLocalMinUsernameLen ||
++      lowered.size() > kTitaniumLocalMaxUsernameLen) {
++    return std::nullopt;
++  }
++  if (lowered.front() == '.' || lowered.front() == '-' ||
++      lowered.find("..") != std::string::npos) {
++    return std::nullopt;
++  }
++  for (unsigned char ch : lowered) {
++    const bool valid = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
++                       ch == '.' || ch == '_' || ch == '-';
++    if (!valid) {
++      return std::nullopt;
++    }
++  }
++  if (out_short_name) {
++    *out_short_name = lowered;
++  }
++  return lowered + kTitaniumLocalDomain;
++}
++
++// Generates a deterministic offline 20-digit numeric ID from canonical email.
++std::string DeriveTitaniumLocalAccountId(const std::string& canonical_email) {
++  auto fnv1a64 = [](const std::string& input, uint64_t seed) -> uint64_t {
++    uint64_t hash = seed;
++    for (unsigned char b : input) {
++      hash ^= static_cast<uint64_t>(b);
++      hash *= 1099511628211ULL;
++    }
++    return hash;
++  };
++  const std::string tagged = "titaniumos-local-v1:" + canonical_email;
++  const uint64_t h1 = fnv1a64(tagged, 14695981039346656037ULL) % 1000000000ULL;
++  const uint64_t h2 = fnv1a64(tagged, 1099511628211ULL ^ 0x544954414E49554DULL) %
++                      1000000000ULL;
++  return base::StringPrintf("90%09llu%09llu",
++                            static_cast<unsigned long long>(h1),
++                            static_cast<unsigned long long>(h2));
++}
++
++bool IsValidOptionalTitaniumPin(const std::string& pin) {
++  if (pin.empty()) {
++    return true;
++  }
++  if (pin.size() < kTitaniumLocalMinPinLen ||
++      pin.size() > kTitaniumLocalMaxPinLen) {
++    return false;
++  }
++  for (char ch : pin) {
++    if (!base::IsAsciiDigit(ch)) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ // Returns `true` if the provided string has leading or trailing whitespaces.
+ // Whitespace is defined as a character with code from '\u0000' to '\u0020'.
+ bool HasLeadingOrTrailingWhitespaces(const std::string& str) {
+@@ -734,7 +818,11 @@
+   initialized_ = true;
+   if (show_on_init_) {
+     show_on_init_ = false;
+-    ShowGaiaScreenIfReady();
++    if (IsTitaniumLocalOfflineMode()) {
++      ShowLocalAccountSetupIfReady();
++    } else {
++      ShowGaiaScreenIfReady();
++    }
+   }
+ }
+ 
+@@ -764,6 +852,8 @@
+   AddCallback("showLoadingTimeoutError",
+               &GaiaScreenHandler::HandleShowLoadingTimeoutError);
+   AddCallback("getDeviceIdForLogin", &GaiaScreenHandler::HandleGetDeviceId);
++  AddCallback("completeLocalAccountSetup",
++              &GaiaScreenHandler::HandleCompleteLocalAccountSetup);
+ }
+ 
+ void GaiaScreenHandler::HandleAuthenticatorLoaded() {
+@@ -1342,7 +1432,9 @@
+   AuthEventsRecorder::Get()->OnGaiaScreen();
+   histogram_helper_->OnScreenShow();
+ 
+-  network_state_informer_->AddObserver(this);
++  if (!IsTitaniumLocalOfflineMode()) {
++    network_state_informer_->AddObserver(this);
++  }
+ 
+   // Start listening for HTTP login requests.
+   enable_system_httpauth_ = HttpAuthDialog::Enable();
+@@ -1351,8 +1443,14 @@
+   if (LoginDisplayHost::default_host()) {
+     data.Set("hasUserPods", LoginDisplayHost::default_host()->HasUserPods());
+   }
++  if (IsTitaniumLocalOfflineMode()) {
++    data.Set("localAccountMode", true);
++  }
+   ShowInWebUI(std::move(data));
+   elapsed_timer_ = std::make_unique<base::ElapsedTimer>();
++  if (IsTitaniumLocalOfflineMode()) {
++    ShowLocalAccountSetupIfReady();
++  }
+ }
+ 
+ void GaiaScreenHandler::Hide() {
+@@ -1380,9 +1478,122 @@
+     }
+   }
+ 
++  if (IsTitaniumLocalOfflineMode()) {
++    ShowLocalAccountSetupIfReady();
++    return;
++  }
++
+   StartClearingDnsCache();
+   StartClearingCookies(base::BindOnce(&GaiaScreenHandler::ShowGaiaScreenIfReady,
+                                       weak_factory_.GetWeakPtr()));
++}
++
++void GaiaScreenHandler::ShowLocalAccountSetupIfReady() {
++  if (!initialized_) {
++    show_on_init_ = true;
++    return;
++  }
++  frame_error_ = net::OK;
++  frame_state_ = FRAME_STATE_LOADED;
++  const bool has_user_pods =
++      LoginDisplayHost::default_host() &&
++      LoginDisplayHost::default_host()->HasUserPods();
++  const bool has_device_owner =
++      user_manager::UserManager::Get()->GetOwnerAccountId().is_valid();
++  bool allow_new_users = true;
++  if (has_device_owner) {
++    CrosSettings::Get()->GetBoolean(kAccountsPrefAllowNewUser,
++                                    &allow_new_users);
++  }
++  base::DictValue params;
++  params.Set("hasUserPods", has_user_pods);
++  params.Set("hasDeviceOwner", has_device_owner);
++  params.Set("allowNewUsers", allow_new_users);
++  params.Set("minPasswordLength",
++             static_cast<int>(kTitaniumLocalMinPasswordLen));
++  params.Set("pinMinLength", static_cast<int>(kTitaniumLocalMinPinLen));
++  CallExternalAPI("showLocalAccountSetup", std::move(params));
++  if (LoginDisplayHost::default_host()) {
++    LoginDisplayHost::default_host()->OnGaiaScreenReady();
++  }
++}
++
++void GaiaScreenHandler::HandleCompleteLocalAccountSetup(
++    const std::string& display_name,
++    const std::string& raw_username,
++    const std::string& password,
++    const std::string& pin) {
++  if (!IsTitaniumLocalOfflineMode()) {
++    LOG(WARNING) << "TitaniumOS: rejected local account setup outside "
++                    "unmanaged offline mode.";
++    return;
++  }
++  const bool has_device_owner =
++      user_manager::UserManager::Get()->GetOwnerAccountId().is_valid();
++  if (has_device_owner) {
++    bool allow_new_users = true;
++    CrosSettings::Get()->GetBoolean(kAccountsPrefAllowNewUser,
++                                    &allow_new_users);
++    if (!allow_new_users) {
++      CallExternalAPI("showLocalAccountError",
++                      "Adding new accounts is disabled by the device owner.");
++      return;
++    }
++  }
++  std::string short_name;
++  std::optional<std::string> canonical_email =
++      NormalizeTitaniumLocalUsername(raw_username, &short_name);
++  if (!canonical_email.has_value()) {
++    CallExternalAPI(
++        "showLocalAccountError",
++        "Username must be 1-32 lowercase letters, digits, '.', '_', or '-' "
++        "(cannot start with '.'/'-' or contain '..').");
++    return;
++  }
++  if (password.size() < kTitaniumLocalMinPasswordLen) {
++    CallExternalAPI("showLocalAccountError",
++                    "Password must be at least 12 characters.");
++    return;
++  }
++  if (!IsValidOptionalTitaniumPin(pin)) {
++    CallExternalAPI("showLocalAccountError",
++                    "Optional PIN must be 6-32 numeric digits.");
++    return;
++  }
++  const AccountId account_id = AccountId::FromUserEmailGaiaId(
++      *canonical_email,
++      GaiaId(DeriveTitaniumLocalAccountId(*canonical_email)));
++  if (user_manager::UserManager::Get()->FindUser(account_id) != nullptr) {
++    CallExternalAPI("showLocalAccountError",
++                    "An account with that username already exists.");
++    return;
++  }
++  std::string trimmed_display;
++  base::TrimWhitespaceASCII(display_name, base::TRIM_ALL, &trimmed_display);
++  if (trimmed_display.empty()) {
++    trimmed_display = short_name;
++  }
++  user_manager::UserManager::Get()->SaveUserDisplayName(
++      account_id, base::UTF8ToUTF16(trimmed_display));
++  UserContext user_context(user_manager::UserType::kRegular, account_id);
++  user_context.SetKey(Key(password));
++  user_context.SetLocalPasswordInput(LocalPasswordInput{password});
++  user_context.SetPasswordKey(Key(password));
++  user_context.SetIsUsingOAuth(false);
++  user_context.SetAuthFlow(UserContext::AUTH_FLOW_OFFLINE);
++  if (!pin.empty()) {
++    std::array<uint8_t, 16> salt_bytes;
++    base::RandBytes(salt_bytes);
++    const std::string pin_salt = base::HexEncodeLower(salt_bytes);
++    user_manager::KnownUser(&local_state_.get())
++        .SetStringPref(account_id, prefs::kQuickUnlockPinSalt, pin_salt);
++    user_context.SetLocalSetupPin(pin);
++    user_context.SetLocalSetupPinSalt(pin_salt);
++  }
++  if (LoginDisplayHost::default_host()) {
++    LoginDisplayHost::default_host()->SetDisplayEmail(*canonical_email);
++    LoginDisplayHost::default_host()->CompleteLogin(user_context);
++  }
+ }
+ 
+ void GaiaScreenHandler::ShowSigninScreenForTest(const std::string& username,
+@@ -1581,6 +1792,10 @@
+ 
+ void GaiaScreenHandler::UpdateStateInternal(NetworkError::ErrorReason reason,
+                                             bool force_update) {
++  // TitaniumOS: never overlay offline network errors on local account setup.
++  if (IsTitaniumLocalOfflineMode()) {
++    return;
++  }
+   // Do nothing once user has signed in or sign in is in progress.
+   auto* existing_user_controller = ExistingUserController::current_controller();
+   if (existing_user_controller &&
+diff --git a/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.html b/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.html
+--- a/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.html
++++ b/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.html
+@@ -55,6 +55,52 @@
+     for-step="pin" on-cancel="onPinDialogCanceled"
+     on-completed="onPinDialogCompleted">
+ </security-token-pin>
++<oobe-adaptive-dialog id="localAccountDialog"
++    for-step="local-account" role="dialog">
++  <iron-icon slot="icon" icon="oobe-32:lock"></iron-icon>
++  <h1 slot="title" aria-live="polite">
++    Create local account
++  </h1>
++  <div slot="subtitle">
++    Offline TPM 2.0 protected account (@titaniumos.local). No network or cloud account required.
++  </div>
++  <div slot="content" class="layout vertical">
++    <cr-input id="localDisplayName" class="focus-on-show" label="Display name"
++        value="{{localDisplayName}}" on-keydown="onLocalInputKeydown">
++    </cr-input>
++    <cr-input id="localUsername" label="Username (@titaniumos.local)"
++        value="{{localUsername}}" on-keydown="onLocalInputKeydown">
++    </cr-input>
++    <cr-input id="localPassword" type="password"
++        label="Password (minimum 12 characters)"
++        value="{{localPassword}}" on-keydown="onLocalInputKeydown">
++    </cr-input>
++    <cr-input id="localPasswordConfirm" type="password"
++        label="Confirm password"
++        value="{{localPasswordConfirm}}" on-keydown="onLocalInputKeydown">
++    </cr-input>
++    <cr-input id="localPin" type="password" inputmode="numeric"
++        label="Optional PIN (6+ digits, TPM 2.0 protected)"
++        value="{{localPin}}" on-keydown="onLocalInputKeydown">
++    </cr-input>
++    <div id="localError" role="alert" aria-live="assertive"
++        hidden$="[[!localError]]"
++        style="color: var(--cros-text-color-alert, #c5221f); margin-top: 8px;">
++      [[localError]]
++    </div>
++  </div>
++  <div slot="back-navigation">
++    <oobe-back-button id="localBackButton" on-click="onBackButtonCancel"
++        hidden$="[[!isClosable]]" disabled="[[localSubmitting]]">
++    </oobe-back-button>
++  </div>
++  <div slot="bottom-buttons">
++    <oobe-next-button id="localCreateButton"
++        on-click="onLocalAccountSubmit"
++        disabled="[[localSubmitting]]" inverse>
++    </oobe-next-button>
++  </div>
++</oobe-adaptive-dialog>
+ <oobe-loading-dialog title-key="gaiaLoading"
+     id="step-loading" for-step="loading">
+   <iron-icon slot="icon" icon="oobe-32:googleg"></iron-icon>
+diff --git a/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.ts b/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.ts
+--- a/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.ts
++++ b/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.ts
+@@ -6,11 +6,15 @@
+  * @fileoverview Oobe signin screen implementation.
+  */
+ 
++import '//resources/ash/common/cr_elements/cr_input/cr_input.js';
+ import '//resources/ash/common/cr_elements/icons.html.js';
+ import '//resources/polymer/v3_0/iron-icon/iron-icon.js';
+ import '../../components/security_token_pin.js';
+ import '../../components/oobe_icons.html.js';
++import '../../components/buttons/oobe_back_button.js';
++import '../../components/buttons/oobe_next_button.js';
+ import '../../components/buttons/oobe_text_button.js';
++import '../../components/dialogs/oobe_adaptive_dialog.js';
+ import '../../components/common_styles/oobe_common_styles.css.js';
+ import '../../components/common_styles/oobe_dialog_host_styles.css.js';
+ import '../../components/dialogs/oobe_loading_dialog.js';
+@@ -24,6 +28,7 @@
+ import type {PolymerElementProperties} from '//resources/polymer/v3_0/polymer/interfaces.js';
+ import {PolymerElement} from '//resources/polymer/v3_0/polymer/polymer_bundled.min.js';
+ 
++import type {CrInputElement} from '//resources/ash/common/cr_elements/cr_input/cr_input.js';
+ import type {OobeModalDialog} from '../../components/dialogs/oobe_modal_dialog.js';
+ import {OobeUiState} from '../../components/display_manager_types.js';
+ import type {GaiaDialog} from '../../components/gaia_dialog.js';
+@@ -65,12 +70,14 @@
+   GAIA = 'online-gaia',
+   LOADING = 'loading',
+   PIN_DIALOG = 'pin',
++  LOCAL_ACCOUNT = 'local-account',
+ }
+ 
+ /**
+  * Steps that could be the first one in the flow.
+  */
+-const POSSIBLE_FIRST_SIGNIN_STEPS = [DialogMode.GAIA, DialogMode.LOADING];
++const POSSIBLE_FIRST_SIGNIN_STEPS =
++    [DialogMode.GAIA, DialogMode.LOADING, DialogMode.LOCAL_ACCOUNT];
+ 
+ /**
+  * This enum is tied directly to the `EnrollmentNudgeUserAction` UMA enum
+@@ -92,6 +99,15 @@
+ 
+ interface GaiaSigninScreenData {
+   hasUserPods: boolean;
++  localAccountMode?: boolean;
++}
++
++interface LocalAccountSetupParams {
++  hasUserPods?: boolean;
++  hasDeviceOwner?: boolean;
++  allowNewUsers?: boolean;
++  minPasswordLength?: number;
++  pinMinLength?: number;
+ }
+ 
+ export class GaiaSigninElement extends GaiaSigninElementBase {
+@@ -246,6 +262,46 @@
+        * Whether we've processed 'authCompleted' message.
+        */
+       authCompleted: {
++        type: Boolean,
++        value: false,
++      },
++
++      localAccountMode: {
++        type: Boolean,
++        value: false,
++      },
++
++      localDisplayName: {
++        type: String,
++        value: '',
++      },
++
++      localUsername: {
++        type: String,
++        value: '',
++      },
++
++      localPassword: {
++        type: String,
++        value: '',
++      },
++
++      localPasswordConfirm: {
++        type: String,
++        value: '',
++      },
++
++      localPin: {
++        type: String,
++        value: '',
++      },
++
++      localError: {
++        type: String,
++        value: '',
++      },
++
++      localSubmitting: {
+         type: Boolean,
+         value: false,
+       },
+@@ -269,6 +325,16 @@
+   declare private isClosable: boolean;
+   declare private emailDomain: string;
+   declare private authCompleted: boolean;
++  declare private localAccountMode: boolean;
++  declare private localDisplayName: string;
++  declare private localUsername: string;
++  declare private localPassword: string;
++  declare private localPasswordConfirm: string;
++  declare private localPin: string;
++  declare private localError: string;
++  declare private localSubmitting: boolean;
++  private localMinPasswordLength: number = 12;
++  private localPinMinLength: number = 6;
+   private authenticatorParams: null|any;
+   private email: string;
+   private loadingTimer: number|undefined;
+@@ -330,6 +396,8 @@
+       'reset',
+       'toggleLoadingUi',
+       'setQuickStartEntryPointVisibility',
++      'showLocalAccountSetup',
++      'showLocalAccountError',
+     ];
+   }
+ 
+@@ -342,7 +410,8 @@
+ 
+   // eslint-disable-next-line @typescript-eslint/naming-convention
+   override defaultUIStep(): string {
+-    return DialogMode.GAIA;
++    return this.localAccountMode ? DialogMode.LOCAL_ACCOUNT :
++                                   DialogMode.GAIA;
+   }
+ 
+   override get UI_STEPS() {
+@@ -529,6 +598,9 @@
+     if (data && 'hasUserPods' in data) {
+       this.isClosable = data.hasUserPods;
+     }
++    if (data && data.localAccountMode) {
++      this.localAccountMode = true;
++    }
+ 
+     const pinDialog =
+         this.shadowRoot?.querySelector<SecurityTokenPin>('#pinDialog');
+@@ -536,6 +608,16 @@
+     pinDialog.onBeforeShow();
+ 
+     super.onBeforeShow(data);
++    if (this.localAccountMode) {
++      this.setUIStep(DialogMode.LOCAL_ACCOUNT);
++      requestAnimationFrame(() => {
++        const input =
++            this.shadowRoot?.querySelector<CrInputElement>('#localDisplayName');
++        if (input) {
++          input.focus();
++        }
++      });
++    }
+   }
+ 
+   // Used in tests.
+@@ -552,6 +634,8 @@
+   override onBeforeHide(): void {
+     super.onBeforeHide();
+     this.isShown = false;
++    this.localSubmitting = false;
++    this.localAccountMode = false;
+     this.authenticator.resetWebview();
+   }
+ 
+@@ -974,6 +1058,10 @@
+     if (!isScreenShown) {
+       return;
+     }
++    if (this.localAccountMode) {
++      this.setUIStep(DialogMode.LOCAL_ACCOUNT);
++      return;
++    }
+     if (pinParams !== null) {
+       this.setUIStep(DialogMode.PIN_DIALOG);
+       return;
+@@ -1038,6 +1126,96 @@
+     this.userActed('activateQuickStart');
+   }
+ 
++  showLocalAccountSetup(params: LocalAccountSetupParams): void {
++    this.clearLoadingTimer();
++    this.clearVideoTimer();
++    this.localAccountMode = true;
++    this.localSubmitting = false;
++    this.localError = '';
++    this.localDisplayName = '';
++    this.localUsername = '';
++    this.localPassword = '';
++    this.localPasswordConfirm = '';
++    this.localPin = '';
++    if (params) {
++      if (typeof params.hasUserPods === 'boolean') {
++        this.isClosable = params.hasUserPods;
++      }
++      if (typeof params.minPasswordLength === 'number') {
++        this.localMinPasswordLength = params.minPasswordLength;
++      }
++      if (typeof params.pinMinLength === 'number') {
++        this.localPinMinLength = params.pinMinLength;
++      }
++      if (params.allowNewUsers === false) {
++        this.localError =
++            'Adding new accounts is disabled by the device owner.';
++      }
++    }
++    this.setUIStep(DialogMode.LOCAL_ACCOUNT);
++    this.onLoginUiVisible();
++    requestAnimationFrame(() => {
++      const input =
++          this.shadowRoot?.querySelector<CrInputElement>('#localDisplayName');
++      if (input) {
++        input.focus();
++      }
++    });
++  }
++
++  showLocalAccountError(message: string): void {
++    this.localSubmitting = false;
++    this.localError = message || 'Unable to create local account.';
++  }
++
++  private onLocalInputKeydown(e: KeyboardEvent): void {
++    if (e.key === 'Enter') {
++      e.preventDefault();
++      this.onLocalAccountSubmit();
++    }
++  }
++
++  private onLocalAccountSubmit(): void {
++    if (this.localSubmitting) {
++      return;
++    }
++    const username = (this.localUsername || '').trim().toLowerCase();
++    const stripped = username.endsWith('@titaniumos.local') ?
++        username.slice(0, -'@titaniumos.local'.length) :
++        username;
++    if (!/^[a-z0-9._-]{1,32}$/.test(stripped) || stripped.startsWith('.') ||
++        stripped.startsWith('-') || stripped.includes('..')) {
++      this.localError =
++          'Username must be 1-32 lowercase letters, digits, ., _, or -.';
++      return;
++    }
++    const password = this.localPassword || '';
++    if (password.length < this.localMinPasswordLength) {
++      this.localError =
++          `Password must be at least ${this.localMinPasswordLength} characters.`;
++      return;
++    }
++    if (password !== (this.localPasswordConfirm || '')) {
++      this.localError = 'Passwords do not match.';
++      return;
++    }
++    const pin = this.localPin || '';
++    if (pin.length > 0 && (pin.length < this.localPinMinLength ||
++        pin.length > 32 || !/^[0-9]+$/.test(pin))) {
++      this.localError =
++          `Optional PIN must be ${this.localPinMinLength}-32 numeric digits.`;
++      return;
++    }
++    this.localError = '';
++    this.localSubmitting = true;
++    chrome.send('completeLocalAccountSetup', [
++      (this.localDisplayName || '').trim(),
++      stripped,
++      password,
++      pin,
++    ]);
++  }
++
+   private setQuickStartEntryPointVisibility(visible: boolean): void {
+     const gaiaDialog =
+         this.shadowRoot?.querySelector<GaiaDialog>('#signin-frame-dialog');

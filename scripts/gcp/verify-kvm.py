@@ -109,6 +109,153 @@ def hmp_move(sock: socket.socket, dx: int, dy: int) -> None:
     qmp(sock, "human-monitor-command", {"command-line": f"mouse_move {dx} {dy}"})
 
 
+def hmp_mouse_button(sock: socket.socket, mask: int) -> None:
+    qmp(sock, "human-monitor-command", {"command-line": f"mouse_button {mask}"})
+
+
+def click_add_person_with_mouse(sock: socket.socket, workdir: str, out_dir: str) -> bool:
+    """Closed-loop pointer servo to click the 'Add Person' login shelf pill at (368, 775)."""
+    reset_pointer(sock)
+    time.sleep(0.3)
+    p_base, _ = capture(sock, workdir, out_dir, "boot2_mouse_base")
+    with Image.open(p_base).convert("RGB") as im_base:
+        base_rgb = im_base.copy()
+    hmp_move(sock, 40, 40)
+    time.sleep(0.2)
+    target_x, target_y = 368, 775
+    for step in range(24):
+        p_cur, _ = capture(sock, workdir, out_dir, "boot2_mouse_step")
+        with Image.open(p_cur).convert("RGB") as im_cur:
+            diff = ImageChops.difference(base_rgb, im_cur)
+        # Mask baseline cursor at top-left, blinking password caret, and clock area.
+        diff.paste((0, 0, 0), (0, 0, 50, 50))
+        diff.paste((0, 0, 0), (515, 415, 765, 475))
+        diff.paste((0, 0, 0), (1080, 745, 1280, 800))
+        bbox = diff.getbbox()
+        if not bbox:
+            print(f"MOUSE_SERVO step={step} cur=NONE", flush=True)
+            hmp_move(sock, 25, 40)
+            time.sleep(0.15)
+            continue
+        cx = (bbox[0] + bbox[2]) // 2
+        cy = (bbox[1] + bbox[3]) // 2
+        print(f"MOUSE_SERVO step={step} cur=({cx},{cy})", flush=True)
+        if 320 <= cx <= 415 and 762 <= cy <= 788:
+            capture(sock, workdir, out_dir, "boot2_mouse_on_add")
+            hmp_mouse_button(sock, 1)
+            time.sleep(0.12)
+            hmp_mouse_button(sock, 0)
+            time.sleep(0.5)
+            return True
+        dx = max(-45, min(45, (target_x - cx) // 2))
+        dy = max(-45, min(45, (target_y - cy) // 2))
+        if dx == 0 and abs(target_x - cx) > 15:
+            dx = 2 if target_x > cx else -2
+        if dy == 0 and abs(target_y - cy) > 15:
+            dy = 2 if target_y > cy else -2
+        hmp_move(sock, dx, dy)
+        time.sleep(0.15)
+    return False
+
+
+_QCODE_SHIFTED_MAP = {
+    "!": "1",
+    "@": "2",
+    "#": "3",
+    "$": "4",
+    "%": "5",
+    "^": "6",
+    "&": "7",
+    "*": "8",
+    "(": "9",
+    ")": "0",
+    "_": "minus",
+    "+": "equal",
+    "{": "bracket_left",
+    "}": "bracket_right",
+    "|": "backslash",
+    ":": "semicolon",
+    '"': "apostrophe",
+    "<": "comma",
+    ">": "dot",
+    "?": "slash",
+    "~": "grave_accent",
+}
+
+_QCODE_PLAIN_MAP = {
+    " ": "spc",
+    "\n": "ret",
+    "\t": "tab",
+    "-": "minus",
+    "=": "equal",
+    "[": "bracket_left",
+    "]": "bracket_right",
+    "\\": "backslash",
+    ";": "semicolon",
+    "'": "apostrophe",
+    ",": "comma",
+    ".": "dot",
+    "/": "slash",
+    "`": "grave_accent",
+}
+
+
+def send_qkey(sock: socket.socket, keys: str | list[str], delay: float = 0.08) -> None:
+    key_list = [keys] if isinstance(keys, str) else list(keys)
+    qmp(
+        sock,
+        "send-key",
+        {"keys": [{"type": "qcode", "data": k} for k in key_list]},
+    )
+    if delay > 0:
+        time.sleep(delay)
+
+
+def send_text(sock: socket.socket, text: str, delay: float = 0.05) -> None:
+    for ch in text:
+        if "a" <= ch <= "z" or "0" <= ch <= "9":
+            send_qkey(sock, ch, delay=delay)
+        elif "A" <= ch <= "Z":
+            send_qkey(sock, ["shift", ch.lower()], delay=delay)
+        elif ch in _QCODE_SHIFTED_MAP:
+            send_qkey(sock, ["shift", _QCODE_SHIFTED_MAP[ch]], delay=delay)
+        elif ch in _QCODE_PLAIN_MAP:
+            send_qkey(sock, _QCODE_PLAIN_MAP[ch], delay=delay)
+        else:
+            raise ValueError(f"Unsupported character for QMP send_text: {ch!r}")
+
+
+def wait_for_screen_stable(
+    sock: socket.socket,
+    workdir: str,
+    out_dir: str,
+    label: str,
+    min_wait: int = 12,
+    max_wait: int = 90,
+    ignore_hashes: set[str] | None = None,
+) -> tuple[int, str]:
+    t0 = time.time()
+    prev_h = None
+    early_hashes: set[str] = {"972c4d31378f"}
+    if ignore_hashes:
+        early_hashes.update(ignore_hashes)
+    saw_transition = False
+    last_h = ""
+    while time.time() - t0 < max_wait:
+        elapsed = int(time.time() - t0)
+        _, h = capture(sock, workdir, out_dir, f"{label}_t{elapsed:03d}")
+        last_h = h
+        if elapsed < 10 and not ignore_hashes:
+            early_hashes.add(h)
+        if elapsed >= 6 and h not in early_hashes:
+            saw_transition = True
+        if elapsed >= min_wait and saw_transition and h == prev_h:
+            return elapsed, h
+        prev_h = h
+        time.sleep(5 if elapsed < min_wait else 3)
+    return int(time.time() - t0), last_h
+
+
 def reset_pointer(sock: socket.socket) -> None:
     for _ in range(15):
         hmp_move(sock, -150, -150)
@@ -275,6 +422,7 @@ def launch_qemu(
     qmp_sock: str,
     serial_log: str,
     tpm_sock: str = "",
+    no_nic: bool = False,
 ) -> subprocess.Popen:
     use_kvm = os.path.exists("/dev/kvm")
     cmd = [
@@ -307,6 +455,8 @@ def launch_qemu(
         "-serial",
         f"file:{serial_log}",
     ]
+    if no_nic:
+        cmd.extend(["-nic", "none"])
     if tpm_sock:
         cmd.extend(
             [
@@ -356,7 +506,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mount -o ro "${LOOP}p1" "$WORK/s"
+mount -o ro,noload "${LOOP}p1" "$WORK/s"
 echo "=== STATEFILES ==="
 KEY_FILE=""
 if [ -f "$WORK/s/encrypted.key" ]; then
@@ -454,12 +604,57 @@ echo "--- UPSTART_LOG ---"
 tail -n 120 "$WORK/e/var/log/upstart.log" 2>/dev/null || true
 echo "--- UI_LATEST ---"
 tail -n 60 "$WORK/e/var/log/ui/ui.LATEST" 2>/dev/null || true
+echo "--- CHROME_LOG_TAIL ---"
+grep -E 'WARNING|ERROR|b/333882432|LoginShelfView|ShowGaia|MakePreAuthentication|CrosSettings|DeviceSettings|OwnerKey|OwnerSettings|UserCreation|GaiaScreen|local_account|LocalAccount' "$WORK/e/var/log/chrome/chrome" 2>/dev/null | tail -n 80 || true
+echo "--- LOCAL_OOBE_AUDIT ---"
+devicesettings_files="$(ls -1 "$WORK/e/var/lib/devicesettings" 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
+echo "devicesettings_files=${devicesettings_files:-NONE}"
+vault_count=0
+recovery_count=0
+vault_factors=""
+if [ -d "$WORK/s/home/.shadow" ]; then
+  for vdir in "$WORK/s/home/.shadow"/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]; do
+    [ -d "$vdir" ] || continue
+    vault_count=$((vault_count + 1))
+    vname="$(basename "$vdir")"
+    flist=""
+    if [ -d "$vdir/auth_factors" ]; then
+      for ff in "$vdir/auth_factors"/*; do
+        [ -e "$ff" ] || continue
+        fname="$(basename "$ff")"
+        flist="${flist:+${flist}+}${fname}"
+        case "$fname" in
+          *recovery*) recovery_count=$((recovery_count + 1)) ;;
+        esac
+      done
+    fi
+    vault_factors="${vault_factors:+${vault_factors},}${vname}:${flist:-NONE}"
+  done
+fi
+echo "shadow_vault_count=${vault_count}"
+echo "shadow_vault_factors=${vault_factors:-NONE}"
+echo "shadow_recovery_factors_count=${recovery_count}"
+owner_key_bytes=0
+if [ -f "$WORK/e/var/lib/devicesettings/owner.key" ]; then
+  owner_key_bytes="$(stat -c%s "$WORK/e/var/lib/devicesettings/owner.key" 2>/dev/null || echo 0)"
+fi
+echo "owner_key_bytes=${owner_key_bytes}"
+if [ -e "$WORK/e/var/lib/titaniumos/autologin.key" ]; then
+  echo "autologin_key_present=YES"
+else
+  echo "autologin_key_present=NO"
+fi
 echo "--- LOCAL_STATE_AUDIT ---"
 python3 - "$WORK/e/chronos/Local State" "$WORK/e/var/log/ui/ui.LATEST" "$WORK/e/var/log/chrome/chrome" <<'PYLS'
 import glob, json, pathlib, sys
 
 ls_path = pathlib.Path(sys.argv[1])
-if not ls_path.is_file():
+try:
+    ls_exists = ls_path.is_file()
+except OSError as exc:
+    print(f"local_state_present=OSERROR:{exc.errno}")
+    sys.exit(0)
+if not ls_exists:
     print("local_state_present=NO")
     sys.exit(0)
 print("local_state_present=YES")
@@ -491,20 +686,27 @@ def has_local_test_policy(obj):
     return False
 
 ltp_active = has_local_test_policy(data)
-for pref_file in ls_path.parent.glob("u-*/Preferences"):
-    if pref_file.is_file():
-        try:
+try:
+    pref_files = list(ls_path.parent.glob("u-*/Preferences"))
+except OSError:
+    pref_files = []
+for pref_file in pref_files:
+    try:
+        if pref_file.is_file():
             pref_data = json.loads(pref_file.read_text(encoding="utf-8", errors="replace"))
             if has_local_test_policy(pref_data):
                 ltp_active = True
-        except Exception:
-            pass
+    except Exception:
+        pass
 for log_arg in sys.argv[2:]:
     lp = pathlib.Path(log_arg)
-    if lp.is_file():
-        txt = lp.read_text(encoding="utf-8", errors="replace")
-        if "Local test policies" in txt:
-            ltp_active = True
+    try:
+        if lp.is_file():
+            txt = lp.read_text(encoding="utf-8", errors="replace")
+            if "Local test policies" in txt:
+                ltp_active = True
+    except Exception:
+        pass
 print(f"local_test_policies_active={'YES' if ltp_active else 'NO'}")
 PYLS
 """
@@ -512,8 +714,13 @@ PYLS
         ["sudo", "bash", "-s", raw_disk, tpm_dir],
         input=script.encode("utf-8"),
         capture_output=True,
-        check=True,
     )
+    if proc.returncode != 0:
+        err_txt = proc.stderr.decode("utf-8", errors="replace")
+        out_txt = proc.stdout.decode("utf-8", errors="replace")[-1500:]
+        raise RuntimeError(
+            f"inspect_encstateful failed (rc={proc.returncode}): stderr={err_txt}\nstdout_tail={out_txt}"
+        )
     txt = proc.stdout.decode("utf-8", errors="replace").replace("\x00", "")
 
     sections: dict[str, list[str]] = {}
@@ -560,6 +767,11 @@ PYLS
         if "=" in ln:
             k, v = ln.split("=", 1)
             local_state_audit[k.strip()] = v.strip()
+    local_oobe_audit: dict[str, str] = {}
+    for ln in sections.get("LOCAL_OOBE_AUDIT", []):
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            local_oobe_audit[k.strip()] = v.strip()
     return {
         "label": label,
         "raw_report": txt,
@@ -577,6 +789,7 @@ PYLS
         "daemon_error_lines": daemon_errs,
         "chrome_lines": chrome_lines,
         "local_state_audit": local_state_audit,
+        "local_oobe_audit": local_oobe_audit,
     }
 
 
@@ -712,6 +925,20 @@ if [ -e "$WORK/r/etc/init/tlsdated.conf" ] || [ -e "$WORK/r/usr/bin/tlsdated" ] 
 else
   echo "rootfs_tlsdated_absent=YES"
 fi
+if [ -e "$WORK/r/usr/libexec/titaniumos/autologin-prepare" ]; then
+  echo "rootfs_autologin_prepare=PRESENT"
+else
+  echo "rootfs_autologin_prepare=ABSENT"
+fi
+recovery_blocked="MISSING"
+for bin in "$WORK/r/usr/sbin/cryptohomed" "$WORK/r"/usr/lib64/libcryptohome*; do
+  [ -f "$bin" ] || continue
+  if LC_ALL=C grep -a -Fq "TitaniumOS: blocking cloud cryptohome recovery AuthFactor." "$bin"; then
+    recovery_blocked="VERIFIED"
+    break
+  fi
+done
+echo "rootfs_recovery_factor_blocked=${recovery_blocked}"
 vm_tools_found=""
 vm_tools_count=0
 for rel in \
@@ -1110,6 +1337,523 @@ def collect_unknown_cmdline_lines(*sources: list[str] | str) -> list[str]:
     return seen
 
 
+def shutdown_qemu_clean(proc: subprocess.Popen, sock: socket.socket) -> None:
+    """Shut down a ChromeOS guest cleanly so ext4 stateful/encstateful flush."""
+    try:
+        # Try ACPI system_powerdown first (fast when supported), else fall back to power_hold.
+        try:
+            qmp(sock, "system_powerdown")
+            try:
+                proc.wait(timeout=15)
+                print("SHUTDOWN_METHOD=system_powerdown", flush=True)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        except Exception as exc:
+            print(f"SHUTDOWN_ACPI_ERR={exc}", flush=True)
+        # Second fallback: hold power key >= 3s for ChromeOS powerd (--aura-legacy-power-button).
+        try:
+            qmp(
+                sock,
+                "send-key",
+                {"keys": [{"type": "qcode", "data": "power"}], "hold-time": 3500},
+            )
+            try:
+                proc.wait(timeout=35)
+                print("SHUTDOWN_METHOD=power_hold", flush=True)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        except Exception as exc:
+            print(f"SHUTDOWN_POWER_HOLD_ERR={exc}", flush=True)
+        # Final fallback: hard quit.
+        print("SHUTDOWN_METHOD=quit_fallback", flush=True)
+        try:
+            qmp(sock, "quit")
+        except Exception:
+            proc.kill()
+        proc.wait(timeout=15)
+    finally:
+        sock.close()
+
+
+def _count_blue_pixels(
+    png_path: str,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    *,
+    step: int = 2,
+    r_max: int = 80,
+    g_max: int = 140,
+    b_delta: int = 45,
+) -> int:
+    with Image.open(png_path).convert("RGB") as im:
+        w, h = im.size
+        px = im.load()
+        count = 0
+        for y in range(max(0, y0), min(h, y1), step):
+            for x in range(max(0, x0), min(w, x1), step):
+                r, g, b = px[x, y]
+                if b > r + b_delta and r < r_max and g < g_max:
+                    count += 1
+        return count
+
+
+def is_welcome_screen(png_path: str) -> bool:
+    """Detect Welcome screen via left 'Get started' button without right 'Next >' button."""
+    return (
+        _count_blue_pixels(png_path, 140, 628, 300, 668) >= 200
+        and _count_blue_pixels(png_path, 1030, 628, 1125, 668) < 50
+    )
+
+
+def is_local_account_form(png_path: str) -> bool:
+    """Detect 'Create local account' form via right 'Next >' button without left 'Get started'."""
+    return (
+        _count_blue_pixels(png_path, 1030, 628, 1125, 668) >= 200
+        and _count_blue_pixels(png_path, 140, 628, 300, 668) < 50
+    )
+
+
+def has_shelf_focus_ring(png_path: str, x0: int, x1: int) -> int:
+    """Count blue focus-ring pixels on a login shelf pill in [x0, x1) x [752, 798)."""
+    return _count_blue_pixels(
+        png_path, x0, 752, x1, 798, step=1, r_max=100, g_max=255, b_delta=40
+    )
+
+
+def get_started_focus_ring(png_path: str) -> int:
+    """Count blue focus-ring pixels in the 6px bands above/below the Welcome 'Get started' button."""
+    top = _count_blue_pixels(
+        png_path, 165, 625, 263, 631, step=1, r_max=120, g_max=255, b_delta=30
+    )
+    bot = _count_blue_pixels(
+        png_path, 165, 668, 263, 674, step=1, r_max=120, g_max=255, b_delta=30
+    )
+    return top + bot
+
+
+def run_local_oobe_verify(
+    *,
+    base_img: str,
+    keys_dir: str,
+    ovmf_code: str,
+    ovmf_vars: str,
+    workdir: str,
+    out_dir: str,
+    daemons: list[str],
+    tpm_dir: str,
+) -> int:
+    """Live 3-boot offline local OOBE + TPM 2.0 PIN + Add Person verification on profiles/base."""
+    t_start = time.time()
+    disk1 = f"{workdir}/oobe_boot1.qcow2"
+    post1 = f"{workdir}/oobe_post1.raw"
+    disk2 = f"{workdir}/oobe_boot2.qcow2"
+    post2 = f"{workdir}/oobe_post2.raw"
+    disk3 = f"{workdir}/oobe_boot3.qcow2"
+    post3 = f"{workdir}/oobe_post3.raw"
+    vars_fd = f"{workdir}/oobe_vars.fd"
+    qmp_sock = f"{workdir}/oobe_qmp.sock"
+    tpm_sock = f"{tpm_dir}/swtpm_oobe.sock"
+    ser1 = f"{workdir}/serial-oobe-boot1.log"
+    ser2 = f"{workdir}/serial-oobe-boot2.log"
+    ser3 = f"{out_dir}/serial-boot3.log"
+    ser12 = f"{out_dir}/serial-boot1-2.log"
+
+    shutil.copy2(ovmf_vars, vars_fd)
+
+    # ---- Boot 1: Local OOBE Owner + Password + PIN ----
+    subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", base_img, disk1], check=True)
+    tpm_proc = start_swtpm(tpm_dir, tpm_sock)
+    proc = launch_qemu(ovmf_code, vars_fd, disk1, "qcow2", qmp_sock, ser1, tpm_sock=tpm_sock, no_nic=True)
+    b1_diff = None
+    try:
+        sock = connect_qmp(qmp_sock, proc=proc)
+        t1, h_welcome = wait_for_screen_stable(sock, workdir, out_dir, "boot1_init", min_wait=28, max_wait=120)
+        capture(sock, workdir, out_dir, "boot1_welcome")
+
+        # Advance Welcome -> Local Account Setup by pressing Enter once (if already focused),
+        # then tabbing until the 'Get started' focus ring appears (or Shift+Tab if on Dec 20).
+        send_qkey(sock, "ret", delay=0.5)
+        time.sleep(8.0)
+        form_ready = False
+        h_after_ret = h_welcome
+        probe_t0 = time.time()
+        probe_idx = 0
+        while time.time() - probe_t0 < 55:
+            p_probe, h_probe = capture(sock, workdir, out_dir, f"boot1_to_local_probe_{probe_idx:02d}")
+            probe_idx += 1
+            h_after_ret = h_probe
+            if is_local_account_form(p_probe):
+                form_ready = True
+                break
+            if is_welcome_screen(p_probe):
+                gs_ring = get_started_focus_ring(p_probe)
+                dec_ring = has_shelf_focus_ring(p_probe, 1090, 1170)
+                print(
+                    f"WELCOME_FOCUS_PROBE idx={probe_idx} get_started_ring={gs_ring} dec20_ring={dec_ring}",
+                    flush=True,
+                )
+                if gs_ring >= 30:
+                    send_qkey(sock, "ret", delay=0.5)
+                    time.sleep(4.0)
+                elif dec_ring >= 80:
+                    send_qkey(sock, ["shift", "tab"], delay=0.5)
+                    send_qkey(sock, "ret", delay=0.5)
+                    time.sleep(4.0)
+                else:
+                    send_qkey(sock, "tab", delay=0.6)
+                    time.sleep(0.5)
+            else:
+                time.sleep(3.0)
+        print(f"BOOT1_LOCAL_FORM_READY={'YES' if form_ready else 'NO'}", flush=True)
+        if not form_ready:
+            raise RuntimeError("Boot 1 never reached 'Create local account' form within 50s")
+        time.sleep(0.8)
+        _, h_local_form = capture(sock, workdir, out_dir, "boot1_local_oobe")
+
+        # Fill Local Account Setup form (focus starts on #localDisplayName)
+        send_text(sock, "Owner")
+        send_qkey(sock, "tab", delay=0.15)
+        send_text(sock, "owner")
+        send_qkey(sock, "tab", delay=0.15)
+        send_text(sock, "TitaniumOwner!2026")
+        send_qkey(sock, "tab", delay=0.15)
+        send_text(sock, "TitaniumOwner!2026")
+        send_qkey(sock, "tab", delay=0.15)
+        send_text(sock, "246810")
+        _, h_filled = capture(sock, workdir, out_dir, "boot1_local_oobe_filled")
+        send_qkey(sock, "ret", delay=0.5)
+
+        wait_for_screen_stable(
+            sock, workdir, out_dir, "boot1_desktop_wait",
+            min_wait=20, max_wait=95, ignore_hashes={h_welcome, h_after_ret, h_local_form, h_filled},
+        )
+        b1_diff, _, _ = move_and_verify_cursor(sock, workdir, out_dir, "boot1_cursor_pos1", "boot1_cursor_pos2")
+        capture(sock, workdir, out_dir, "boot1_owner_desktop")
+        # Allow ext4lazyinit / owner.key writeback to settle before clean ACPI shutdown
+        time.sleep(3.0)
+        shutdown_qemu_clean(proc, sock)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        stop_swtpm(tpm_proc)
+
+    subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", disk1, post1], check=True)
+    os.remove(disk1)
+    if os.path.exists(qmp_sock):
+        os.remove(qmp_sock)
+    audit1 = inspect_encstateful(post1, "Boot 1 Local Owner", tpm_dir=tpm_dir)
+    print(f"BOOT1_AUDIT={json.dumps(audit1.get('local_oobe_audit', {}))}", flush=True)
+
+    # ---- Boot 2: Fresh swtpm #RESET -> Owner PIN Unlock -> Add Person (second) ----
+    subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", post1, disk2], check=True)
+    tpm_proc = start_swtpm(tpm_dir, tpm_sock)
+    proc = launch_qemu(ovmf_code, vars_fd, disk2, "qcow2", qmp_sock, ser2, tpm_sock=tpm_sock, no_nic=True)
+    try:
+        sock = connect_qmp(qmp_sock, proc=proc)
+        t2, h_pods = wait_for_screen_stable(sock, workdir, out_dir, "boot2_init", min_wait=24, max_wait=120)
+        capture(sock, workdir, out_dir, "boot2_login_pods")
+
+        # Unlock owner via PIN if hardware PinWeaver provisioned it, else TPM 2.0 password
+        owner_secret = "246810" if "pin" in audit1.get("local_oobe_audit", {}).get("shadow_vault_factors", "").lower() else "TitaniumOwner!2026"
+        print(f"BOOT2_OWNER_UNLOCK_MODE={'PIN' if owner_secret == '246810' else 'PASSWORD'}", flush=True)
+        send_text(sock, owner_secret)
+        send_qkey(sock, "ret", delay=0.5)
+        wait_for_screen_stable(sock, workdir, out_dir, "boot2_unlock_wait", min_wait=12, max_wait=75, ignore_hashes={h_pods})
+        _, h_unlocked = capture(sock, workdir, out_dir, "boot2_owner_unlocked")
+
+        # Sign out (Ctrl+Shift+Q twice)
+        send_qkey(sock, ["ctrl", "shift", "q"], delay=0.5)
+        send_qkey(sock, ["ctrl", "shift", "q"], delay=0.5)
+        _, h_signout = wait_for_screen_stable(sock, workdir, out_dir, "boot2_signout_wait", min_wait=10, max_wait=60, ignore_hashes={h_unlocked})
+        capture(sock, workdir, out_dir, "boot2_after_signout")
+
+        # Activate "Add Person" from bottom-left Login Shelf safely using blue focus-ring detection.
+        # Pills: Shut down [5..135), Browse as Guest [135..300), Add Person [300..440).
+        def _focus_and_activate_add_person(attempt_tag: str, activate_key: str) -> bool:
+            send_qkey(sock, ["alt", "shift", "l"], delay=0.6)
+            focused = False
+            prev_sd = -1
+            for i in range(12):
+                p_shelf, _ = capture(sock, workdir, out_dir, f"boot2_shelf_probe_{attempt_tag}_{i:02d}")
+                sd_b = has_shelf_focus_ring(p_shelf, 5, 135)
+                guest_b = has_shelf_focus_ring(p_shelf, 135, 300)
+                add_b = has_shelf_focus_ring(p_shelf, 300, 440)
+                print(
+                    f"SHELF_FOCUS_PROBE attempt={attempt_tag} iter={i} shutdown={sd_b} guest={guest_b} add_person={add_b}",
+                    flush=True,
+                )
+                if add_b >= 80:
+                    time.sleep(0.5)
+                    send_qkey(sock, activate_key, delay=0.5)
+                    focused = True
+                    break
+                if i <= 3 and not (i > 0 and prev_sd >= 80 and sd_b >= 80):
+                    send_qkey(sock, "tab", delay=0.45)
+                else:
+                    send_qkey(sock, "right", delay=0.45)
+                prev_sd = sd_b
+            return focused
+
+        def _poll_add_person_form(attempt_tag: str, timeout_sec: int) -> bool:
+            t0 = time.time()
+            idx = 0
+            while time.time() - t0 < timeout_sec:
+                p_add, _ = capture(sock, workdir, out_dir, f"boot2_add_probe_{attempt_tag}_{idx:02d}")
+                idx += 1
+                if is_local_account_form(p_add):
+                    return True
+                time.sleep(2.5)
+            return False
+
+        add_ready = False
+        if _focus_and_activate_add_person("ret", "ret"):
+            add_ready = _poll_add_person_form("ret", 10)
+        if not add_ready:
+            print("BOOT2_ADD_PERSON_RETRY=SPC", flush=True)
+            if _focus_and_activate_add_person("spc", "spc"):
+                add_ready = _poll_add_person_form("spc", 10)
+        if not add_ready:
+            print("BOOT2_ADD_PERSON_RETRY=MOUSE", flush=True)
+            if click_add_person_with_mouse(sock, workdir, out_dir):
+                add_ready = _poll_add_person_form("mouse", 20)
+        print(f"BOOT2_ADD_PERSON_READY={'YES' if add_ready else 'NO'}", flush=True)
+        if not add_ready:
+            time.sleep(1.5)
+            shutdown_qemu_clean(proc, sock)
+        else:
+            time.sleep(0.8)
+            _, h_add = capture(sock, workdir, out_dir, "boot2_add_person")
+            send_text(sock, "Second")
+            send_qkey(sock, "tab", delay=0.15)
+            send_text(sock, "second")
+            send_qkey(sock, "tab", delay=0.15)
+            send_text(sock, "TitaniumSecond!2026")
+            send_qkey(sock, "tab", delay=0.15)
+            send_text(sock, "TitaniumSecond!2026")
+            send_qkey(sock, "ret", delay=0.5)
+            wait_for_screen_stable(sock, workdir, out_dir, "boot2_second_wait", min_wait=15, max_wait=75, ignore_hashes={h_signout, h_add})
+            capture(sock, workdir, out_dir, "boot2_second_desktop")
+            time.sleep(3.0)
+            shutdown_qemu_clean(proc, sock)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        stop_swtpm(tpm_proc)
+
+    subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", disk2, post2], check=True)
+    os.remove(disk2)
+    if os.path.exists(qmp_sock):
+        os.remove(qmp_sock)
+    if not add_ready:
+        diag2 = inspect_encstateful(post2, "Boot 2 Add Person Failure Diagnostic", tpm_dir=tpm_dir)
+        (pathlib.Path(out_dir) / "boot2-diag-audit.txt").write_text(diag2["raw_report"] + "\n", encoding="utf-8")
+        ui_marker = "--- UI_LATEST ---"
+        ui_tail: list[str] = []
+        if ui_marker in diag2["raw_report"]:
+            ui_sec = diag2["raw_report"].split(ui_marker, 1)[1]
+            ui_sec = ui_sec.split("\n--- ", 1)[0]
+            ui_tail = [ln for ln in ui_sec.splitlines() if ln.strip()][-40:]
+        print("BOOT2_DIAG_UI_LATEST_TAIL:", flush=True)
+        for ln in ui_tail:
+            print(ln, flush=True)
+        raw_rep = diag2["raw_report"]
+        for ln in raw_rep.splitlines():
+            if ln.startswith("devicesettings_files="):
+                print(f"BOOT2_DIAG_{ln}", flush=True)
+        ch_marker = "--- CHROME_LOG_TAIL ---"
+        if ch_marker in raw_rep:
+            ch_sec = raw_rep.split(ch_marker, 1)[1].split("\n--- ", 1)[0]
+            print("BOOT2_DIAG_CHROME_LOG_TAIL:", flush=True)
+            for ln in [l for l in ch_sec.splitlines() if l.strip()][-60:]:
+                print(ln, flush=True)
+        return 1
+    audit2 = inspect_encstateful(post2, "Boot 2 PIN Unlock + Add Person", tpm_dir=tpm_dir)
+    print(f"BOOT2_AUDIT={json.dumps(audit2.get('local_oobe_audit', {}))}", flush=True)
+
+    with open(ser12, "w", encoding="utf-8") as fh:
+        if os.path.exists(ser1):
+            fh.write(pathlib.Path(ser1).read_text(errors="replace"))
+        fh.write("\n=== TITANIUMOS_MARKER_BEFORE_BOOT2_RESET ===\n")
+        if os.path.exists(ser2):
+            fh.write(pathlib.Path(ser2).read_text(errors="replace"))
+
+    # ---- Boot 3: Two User Pods -> Unlock Secondary User via Password ----
+    subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", post2, disk3], check=True)
+    tpm_proc = start_swtpm(tpm_dir, tpm_sock)
+    proc = launch_qemu(ovmf_code, vars_fd, disk3, "qcow2", qmp_sock, ser3, tpm_sock=tpm_sock, no_nic=True)
+    b3_diff = None
+    try:
+        sock = connect_qmp(qmp_sock, proc=proc)
+        t3, h_two = wait_for_screen_stable(sock, workdir, out_dir, "boot3_init", min_wait=24, max_wait=120)
+        capture(sock, workdir, out_dir, "boot3_two_users")
+
+        # Most recently signed-in user (second@titaniumos.local) is at pod index 0 (already focused)
+        send_text(sock, "TitaniumSecond!2026")
+        send_qkey(sock, "ret", delay=0.5)
+        wait_for_screen_stable(sock, workdir, out_dir, "boot3_unlock_wait", min_wait=12, max_wait=75, ignore_hashes={h_two})
+        b3_diff, _, _ = move_and_verify_cursor(sock, workdir, out_dir, "boot3_cursor_pos1", "boot3_cursor_pos2")
+        capture(sock, workdir, out_dir, "boot3_second_unlocked")
+        time.sleep(2.0)
+        shutdown_qemu_clean(proc, sock)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        stop_swtpm(tpm_proc)
+
+    subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", disk3, post3], check=True)
+    os.remove(disk3)
+    audit3 = inspect_encstateful(post3, "Boot 3 Dual Vault Persistence", tpm_dir=tpm_dir)
+    print(f"BOOT3_AUDIT={json.dumps(audit3.get('local_oobe_audit', {}))}", flush=True)
+
+    for pat in (
+        "boot1_init_t*.png",
+        "boot1_to_local_wait_t*.png",
+        "boot1_to_local_probe*.png",
+        "boot1_desktop_wait_t*.png",
+        "boot2_*_t*.png",
+        "boot2_shelf_probe*.png",
+        "boot2_add_probe*.png",
+        "boot2_mouse_*.png",
+        "boot3_*_t*.png",
+    ):
+        for fp in glob.glob(f"{out_dir}/{pat}"):
+            os.remove(fp)
+
+    serial12_txt = pathlib.Path(ser12).read_text(errors="replace") if os.path.exists(ser12) else ""
+    serial3_txt = pathlib.Path(ser3).read_text(errors="replace") if os.path.exists(ser3) else ""
+    sec12 = collect_serial_checks(serial12_txt)
+    sec3 = collect_serial_checks(serial3_txt)
+    sec_checks = {tok: {"boot1_2": sec12[tok], "boot3": sec3[tok]} for tok in sec12}
+    unknown_cmdline = collect_unknown_cmdline_lines(
+        serial12_txt, serial3_txt, audit1["unknown_cmdline_lines"], audit3["unknown_cmdline_lines"], audit3["hardening_lines"]
+    )
+    disk_boot = inspect_disk_boot(base_img, keys_dir)
+
+    audit_lines = [
+        f"Image: {base_img}",
+        "Profile: base (swtpm=True, no_nic=True, verify_local_oobe=True)",
+        f"Total elapsed: {int(time.time() - t_start)}s (Boot1={t1}s, Boot2={t2}s, Boot3={t3}s)",
+        f"Cursor diffs: boot1={b1_diff}, boot3={b3_diff}",
+        f"Serial security checks: {json.dumps(sec_checks)}",
+        f"Unknown kernel command line parameters: {unknown_cmdline or ['NONE']}",
+        f"Boot 1 local_oobe_audit: {json.dumps(audit1.get('local_oobe_audit', {}))}",
+        f"Boot 2 local_oobe_audit: {json.dumps(audit2.get('local_oobe_audit', {}))}",
+        f"Boot 3 local_oobe_audit: {json.dumps(audit3.get('local_oobe_audit', {}))}",
+        "",
+        "===== BOOT 1 ENCSTATEFUL AUDIT =====",
+        audit1["raw_report"],
+        "===== BOOT 2 ENCSTATEFUL AUDIT =====",
+        audit2["raw_report"],
+        "===== BOOT 3 ENCSTATEFUL AUDIT =====",
+        audit3["raw_report"],
+    ]
+    (pathlib.Path(out_dir) / "encstateful-audit.txt").write_text("\n".join(audit_lines) + "\n", encoding="utf-8")
+
+    failures: list[str] = []
+    if not b1_diff or not b3_diff:
+        failures.append(f"Missing cursor diff: b1={b1_diff}, b3={b3_diff}")
+    for tok, counts in sec_checks.items():
+        if counts["boot1_2"] < 2 or counts["boot3"] < 1:
+            failures.append(f"Missing serial check '{tok}': {counts}")
+    print(f"unknown_kernel_cmdline_count={len(unknown_cmdline)}", flush=True)
+    for ln in unknown_cmdline:
+        print(f"UNKNOWN_CMDLINE: {ln}", flush=True)
+
+    oobe1 = audit1.get("local_oobe_audit", {})
+    oobe3 = audit3.get("local_oobe_audit", {})
+    if int(oobe1.get("shadow_vault_count", "0")) != 1:
+        failures.append(f"Boot 1 expected 1 persistent vault, got {oobe1}")
+    if "password.local-password" not in oobe1.get("shadow_vault_factors", ""):
+        failures.append(f"Boot 1 expected password.local-password auth factor, got {oobe1}")
+    if int(oobe1.get("owner_key_bytes", "0")) <= 0:
+        failures.append(f"Boot 1 expected non-empty owner.key, got {oobe1}")
+    if int(oobe1.get("shadow_recovery_factors_count", "0")) != 0:
+        failures.append(f"Boot 1 recovery AuthFactor unexpectedly present: {oobe1}")
+    pin_present = "pin" in oobe1.get("shadow_vault_factors", "").lower()
+    print(f"PIN_FACTOR_PROVISIONED={'YES' if pin_present else 'NO_PINWEAVER_FALLBACK_PASSWORD'}", flush=True)
+    if oobe1.get("autologin_key_present") != "NO":
+        failures.append(f"Boot 1 unexpected autologin.key present: {oobe1}")
+
+    if int(oobe3.get("shadow_vault_count", "0")) != 2:
+        failures.append(f"Boot 3 expected 2 persistent vaults, got {oobe3}")
+    if int(oobe3.get("shadow_recovery_factors_count", "0")) != 0:
+        failures.append(f"Boot 3 recovery AuthFactor unexpectedly present: {oobe3}")
+    if int(oobe3.get("owner_key_bytes", "0")) <= 0:
+        failures.append(f"Boot 3 expected non-empty owner.key, got {oobe3}")
+    if oobe3.get("autologin_key_present") != "NO":
+        failures.append(f"Boot 3 unexpected autologin.key present: {oobe3}")
+
+    for aud in (audit1, audit2, audit3):
+        if aud["no_encstateful"]:
+            failures.append(f"{aud['label']} reported NO_ENCSTATEFUL")
+        if aud["avc_count"] > 0:
+            failures.append(f"{aud['label']} SELinux AVC denials: {aud['avcs']}")
+        if aud["sigsys_count"] > 0:
+            failures.append(f"{aud['label']} seccomp SIGSYS events: {aud['sigsys']}")
+
+    h_text = "\n".join(audit3["hardening_lines"])
+    if "vm.max_map_count=1048576" not in h_text:
+        failures.append("Boot 3 audit missing vm.max_map_count=1048576")
+    for svc in daemons:
+        matches = [l for l in audit3["hardening_lines"] if f"daemon={svc} " in l]
+        if not matches or "hardened_malloc=ACTIVE" not in matches[-1]:
+            failures.append(f"Boot 3 daemon {svc} missing hardened_malloc=ACTIVE: {matches}")
+    for token in (
+        "nft_table_titaniumos_fw=ACTIVE",
+        "nft_policy_drop=ACTIVE",
+        "nft_egress_guards=ACTIVE",
+        "service=chronyd status=RUNNING",
+        "service=usbguard status=RUNNING",
+        "service=cros-disks status=RUNNING",
+        "service=cras status=RUNNING",
+        "service=tlsdated status=NOT_RUNNING",
+        "tlsdated_binary=ABSENT",
+        "tpm_version_major=2",
+        "autologin_prepare=ABSENT",
+        "owner_key_present=YES",
+        "outbound_sockets=0",
+    ):
+        if token not in h_text:
+            failures.append(f"Boot 3 hardening audit missing '{token}'")
+
+    for k, expected in (
+        ("grub_verity_behavior", "eio"),
+        ("kern_a_verity_behavior", "eio"),
+        ("uefi_sbsign", "VERIFIED"),
+        ("vboot_kern_a", "VERIFIED"),
+        ("kernel_modules_unsigned", "0"),
+        ("rootfs_autologin_prepare", "ABSENT"),
+        ("rootfs_recovery_factor_blocked", "VERIFIED"),
+        ("rootfs_ota_test_overrides", "NONE"),
+        ("rootfs_offutt_pubkeys", "YES"),
+        ("branding_policy_ddg", "VERIFIED"),
+        ("hardening_policy_degoogle", "VERIFIED"),
+        ("pak_en_us_chrome_rem", "0"),
+    ):
+        if disk_boot.get(k) != expected:
+            failures.append(f"Disk boot expected {k}={expected}, got {disk_boot.get(k)}")
+
+    for k, v in sorted(disk_boot.items()):
+        print(f"{k}={v}")
+    print(f"OOBE_BOOT1={json.dumps(oobe1)}")
+    print(f"OOBE_BOOT3={json.dumps(oobe3)}")
+    print(f"KVM_LOCAL_OOBE_TOTAL_SEC={int(time.time() - t_start)}")
+    print("HARDENING_AUDIT_SUMMARY:\n" + h_text)
+    if failures:
+        for err in failures:
+            print(f"FAIL: {err}")
+        return 1
+    print("KVM_LOCAL_OOBE_ALL_GATES_PASS")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify TitaniumOS image in KVM QEMU.")
     ap.add_argument("--cros-root", default="/opt/titaniumos-build/chromiumos")
@@ -1125,6 +1869,7 @@ def main() -> int:
         help="TitaniumOS board profile under verification (default: dev-autologin)",
     )
     ap.add_argument("--swtpm", action="store_true", help="Attach swtpm TPM2 emulator socket to QEMU")
+    ap.add_argument("--verify-local-oobe", action="store_true", help="Run 3-boot offline local OOBE + PIN + Add Person verification (requires --profile base)")
     ap.add_argument("--boot1-only", action="store_true")
     ap.add_argument("--skip-corners", action="store_true")
     ap.add_argument("--test-verity-tamper", action="store_true")
@@ -1216,6 +1961,29 @@ def main() -> int:
     tpm_sock12 = f"{tpm_dir}/swtpm12.sock"
     tpm_sock3 = f"{tpm_dir}/swtpm3.sock"
     use_swtpm = bool(args.swtpm or args.profile in ("base", "appliance"))
+
+    if args.verify_local_oobe:
+        if args.profile != "base":
+            raise SystemExit("ERROR: --verify-local-oobe requires --profile base")
+        if not use_swtpm:
+            raise SystemExit("ERROR: --verify-local-oobe requires --swtpm")
+        try:
+            return run_local_oobe_verify(
+                base_img=base_img,
+                keys_dir=args.keys_dir,
+                ovmf_code=ovmf_code,
+                ovmf_vars=ovmf_vars,
+                workdir=workdir,
+                out_dir=out_dir,
+                daemons=daemons,
+                tpm_dir=tpm_dir,
+            )
+        finally:
+            if not args.keep_work:
+                if os.path.isdir(workdir):
+                    shutil.rmtree(workdir, ignore_errors=True)
+                if os.path.isdir(tpm_dir):
+                    shutil.rmtree(tpm_dir, ignore_errors=True)
 
     t_start = time.time()
     try:

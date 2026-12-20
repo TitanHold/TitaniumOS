@@ -282,19 +282,34 @@ ln -sfn "${OVERLAY_REL}" "${OVERLAY_LINK}"
 
 echo "[2/6] Applying TitaniumOS patch series..."
 "${SCRIPT_DIR}/apply-patches.sh" "${CROS_ROOT}"
-CHROME_PATCH="${REPO_ROOT}/patches/chromiumos/0004-chromium-vanadium-hardening.patch"
-if [[ -n "${CHROME_ROOT}" && -d "${CHROME_ROOT}/src" && -f "${CHROME_PATCH}" ]]; then
-  echo "Applying Chromium local-source hardening patch (${CHROME_ROOT}/src)..."
-  if git -C "${CHROME_ROOT}/src" apply --reverse --check "${CHROME_PATCH}" >/dev/null 2>&1; then
-    echo "  (0004-chromium-vanadium-hardening.patch already applied; skipping)"
-  else
-    if ! git -C "${CHROME_ROOT}/src" diff --quiet HEAD >/dev/null 2>&1 || \
-       ! git -C "${CHROME_ROOT}/src" apply --check "${CHROME_PATCH}" >/dev/null 2>&1; then
-      echo "  (resetting dirty Chromium tracked files before applying 0004)"
-      git -C "${CHROME_ROOT}/src" reset --hard HEAD
-      git -C "${CHROME_ROOT}/src" apply --check "${CHROME_PATCH}"
+CHROME_PATCHES=()
+SERIES_FILE="${REPO_ROOT}/patches/chromiumos/SERIES"
+if [[ -f "${SERIES_FILE}" ]]; then
+  while read -r p_target p_file; do
+    [[ -z "${p_target}" || "${p_target}" == \#* ]] && continue
+    if [[ "${p_target}" == "src/third_party/chromium/src" && -f "${REPO_ROOT}/patches/chromiumos/${p_file}" ]]; then
+      CHROME_PATCHES+=("${REPO_ROOT}/patches/chromiumos/${p_file}")
     fi
-    git -C "${CHROME_ROOT}/src" apply "${CHROME_PATCH}"
+  done < "${SERIES_FILE}"
+fi
+if [[ -n "${CHROME_ROOT}" && -d "${CHROME_ROOT}/src" && "${#CHROME_PATCHES[@]}" -gt 0 ]]; then
+  echo "Applying Chromium local-source patch series (${#CHROME_PATCHES[@]} patch(es) to ${CHROME_ROOT}/src)..."
+  all_applied=true
+  for cp in "${CHROME_PATCHES[@]}"; do
+    if ! git -C "${CHROME_ROOT}/src" apply --reverse --check "${cp}" >/dev/null 2>&1; then
+      all_applied=false
+      break
+    fi
+  done
+  if [[ "${all_applied}" == "true" ]]; then
+    echo "  (all Chromium patches already applied; skipping)"
+  else
+    git -C "${CHROME_ROOT}/src" reset --hard HEAD
+    for cp in "${CHROME_PATCHES[@]}"; do
+      echo "  - $(basename "${cp}")"
+      git -C "${CHROME_ROOT}/src" apply --check "${cp}"
+      git -C "${CHROME_ROOT}/src" apply "${cp}"
+    done
   fi
 fi
 
@@ -619,10 +634,7 @@ PY
     fi
 
     if [[ -n "${CHROME_ROOT}" && -d "${CHROME_ROOT}/src" ]]; then
-      chrome_hash_inputs=()
-      if [[ -f "${CHROME_PATCH}" ]]; then
-        chrome_hash_inputs+=("${CHROME_PATCH}")
-      fi
+      chrome_hash_inputs=("${CHROME_PATCHES[@]}")
       if [[ -f "${GN_ARGS_FILE}" ]]; then
         chrome_hash_inputs+=("${GN_ARGS_FILE}")
       fi
