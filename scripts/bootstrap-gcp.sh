@@ -105,4 +105,57 @@ if [[ ! -d "${WORK_DIR}/chromiumos/chroot/etc" ]]; then
   cros_sdk --create
 fi
 
+# Guest-side idle auto-shutdown watchdog (45 continuous idle minutes; zero cloud creds).
+sudo tee /usr/local/sbin/titaniumos-idle-watchdog.sh >/dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+IDLE_DIR="/run/titaniumos-idle"
+IDLE_FILE="${IDLE_DIR}/idle_since"
+LIMIT_SEC=$((45 * 60))
+mkdir -p "${IDLE_DIR}"
+
+if pgrep -f '(build-image\.sh|verify-kvm\.py|package-build-archive\.sh|cros_sdk|emerge|\bscp\b|\brsync\b)' >/dev/null 2>&1; then
+  rm -f "${IDLE_FILE}"
+  exit 0
+fi
+
+NOW="$(date +%s)"
+if [[ ! -f "${IDLE_FILE}" ]]; then
+  echo "${NOW}" > "${IDLE_FILE}"
+  exit 0
+fi
+
+SINCE="$(cat "${IDLE_FILE}")"
+if (( NOW - SINCE >= LIMIT_SEC )); then
+  logger -t titaniumos-idle-watchdog "Idle for >=45m; powering off builder VM."
+  systemctl poweroff
+fi
+EOF
+sudo chmod 0755 /usr/local/sbin/titaniumos-idle-watchdog.sh
+
+sudo tee /etc/systemd/system/builder-autoshutdown.service >/dev/null <<'EOF'
+[Unit]
+Description=TitaniumOS GCP Builder 45-Minute Idle Auto-Shutdown Check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/titaniumos-idle-watchdog.sh
+EOF
+
+sudo tee /etc/systemd/system/builder-autoshutdown.timer >/dev/null <<'EOF'
+[Unit]
+Description=Run TitaniumOS GCP Builder idle watchdog every 5 minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+Unit=builder-autoshutdown.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now builder-autoshutdown.timer
+
 echo "TitaniumOS GCP bootstrap complete at ${WORK_DIR}."
