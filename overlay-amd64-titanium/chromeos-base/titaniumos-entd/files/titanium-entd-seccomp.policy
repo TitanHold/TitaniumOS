@@ -1,0 +1,26 @@
+# TitaniumOS titanium-entd seccomp-bpf policy supplement
+# Runs inside minijail0 as non-root titanium-ent:titanium-ent with no_new_privs.
+# Blocks dynamic execution, kernel loading, tracing, io_uring, userfaultfd, and keyring access.
+
+io_uring_setup: return EPERM
+io_uring_enter: return EPERM
+io_uring_register: return EPERM
+userfaultfd: return EPERM
+bpf: return EPERM
+kexec_load: return EPERM
+kexec_file_load: return EPERM
+ptrace: return EPERM
+process_vm_readv: return EPERM
+process_vm_writev: return EPERM
+perf_event_open: return EPERM
+keyctl: return EPERM
+add_key: return EPERM
+request_key: return EPERM
+mount: return EPERM
+umount2: return EPERM
+pivot_root: return EPERM
+chroot: return EPERM
+setuid: return EPERM
+setgid: return EPERM
+capset: return EPERM
+execveat: return EPERM
