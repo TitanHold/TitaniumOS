@@ -1,0 +1,27 @@
+[package]
+name = "titanium-entd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Andrew D. Paolucci"]
+repository = "https://github.com/TitanHold/TitaniumOS"
+description = "Pure-Rust sovereign enterprise policy, PQC envelope verifier, and static Tier A fetcher for TitaniumOS"
+
+[dependencies]
+base64 = "0.23"
+chrono = { version = "0.4", features = ["serde"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+fips204 = "0.5.1"
+hex = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+thiserror = "2"
+zeroize = "1.9"
+
+[dev-dependencies]
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -1,0 +1,109 @@
+# TitaniumOS titanium-entd seccomp-bpf allowlist policy
+# Compiled with minijail0 -S (default action: kill process on unlisted syscall).
+# Runs as non-root titanium-ent:titanium-ent with no_new_privs and read-only rootfs.
+
+# Process lifecycle, memory, and synchronization
+brk: 1
+clock_gettime: 1
+clock_nanosleep: 1
+clone: 1
+clone3: 1
+close: 1
+dup: 1
+dup2: 1
+dup3: 1
+epoll_create1: 1
+epoll_ctl: 1
+epoll_wait: 1
+eventfd2: 1
+exit: 1
+exit_group: 1
+fcntl: 1
+fstat: 1
+fstatfs: 1
+fsync: 1
+futex: 1
+getcwd: 1
+getdents64: 1
+getegid: 1
+geteuid: 1
+getgid: 1
+getpid: 1
+getrandom: 1
+gettid: 1
+getuid: 1
+ioctl: 1
+lseek: 1
+madvise: 1
+mkdir: 1
+mkdirat: 1
+mmap: arg2 in ~PROT_EXEC || arg2 in ~PROT_WRITE
+mprotect: arg2 in ~PROT_EXEC || arg2 in ~PROT_WRITE
+munmap: 1
+newfstatat: 1
+openat: 1
+pipe2: 1
+poll: 1
+ppoll: 1
+prctl: 1
+pread64: 1
+prlimit64: 1
+pwrite64: 1
+read: 1
+readlink: 1
+readlinkat: 1
+rename: 1
+renameat: 1
+renameat2: 1
+restart_syscall: 1
+rseq: 1
+rt_sigaction: 1
+rt_sigprocmask: 1
+rt_sigreturn: 1
+sched_getaffinity: 1
+set_robust_list: 1
+set_tid_address: 1
+sigaltstack: 1
+stat: 1
+statx: 1
+unlink: 1
+unlinkat: 1
+write: 1
+writev: 1
+
+# Networking (outbound TLS 1.3 to enrolled endpoints only)
+connect: 1
+getpeername: 1
+getsockname: 1
+getsockopt: 1
+recvfrom: 1
+recvmsg: 1
+sendmmsg: 1
+sendto: 1
+setsockopt: 1
+shutdown: 1
+socket: arg0 == AF_INET || arg0 == AF_INET6 || arg0 == AF_UNIX
+
+# Explicitly return EPERM for high-risk kernel/privilege/exec surfaces
+io_uring_setup: return EPERM
+io_uring_enter: return EPERM
+io_uring_register: return EPERM
+userfaultfd: return EPERM
+bpf: return EPERM
+kexec_load: return EPERM
+kexec_file_load: return EPERM
+ptrace: return EPERM
+process_vm_readv: return EPERM
+process_vm_writev: return EPERM
+perf_event_open: return EPERM
+keyctl: return EPERM
+add_key: return EPERM
+request_key: return EPERM
+mount: return EPERM
+umount2: return EPERM
+pivot_root: return EPERM
+chroot: return EPERM
+setuid: return EPERM
+setgid: return EPERM
+capset: return EPERM
+execveat: return EPERM
