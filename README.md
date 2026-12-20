@@ -29,7 +29,7 @@
 - `gn/chromium-titanium.args` — Vanadium-aligned hardened Chromium GN build args.
 - `patches/chromiumos/` — Ordered patch series (`SERIES`, `0001`–`0012`) for local OOBE accounts, Offutt OpenSSL 3.5.9 PQC pinning, telemetry removal, Chromium hardening, captive-portal/time de-Googling, Hyper-V/mesa fixes, `cros-disks` / `login_manager` hardening, `vm_tools/concierge` VM policy enforcement, and UEFI TPM 2.0 fixes for `vboot` NV reads (`0011`) and the `libhwsec` current-user PCR (`0012`).
 - `scripts/` — Air-gapped key generator (`generate-keys.sh`), at-rest key encryptor (`encrypt-keys.sh`), patch applicator (`apply-patches.sh`), deterministic verified build pipeline (`build-image.sh`), and automated compliance verifier (`verify-repo.py`).
-- `docs/` — [Architecture](docs/ARCHITECTURE.md), [Threat Model](docs/THREAT_MODEL.md), [Hardening Matrix](docs/HARDENING.md), [Post-Quantum Cryptography](docs/PQC.md), [Dropped Features & Profiles](docs/EXCLUSIONS.md), [Updates, Patching, & CVE Monitoring](docs/UPDATES_AND_PATCHING.md), and [Building Guide](docs/BUILDING.md).
+- `docs/` — [Architecture](docs/ARCHITECTURE.md), [Threat Model](docs/THREAT_MODEL.md), [Hardening Matrix](docs/HARDENING.md), [Post-Quantum Cryptography](docs/PQC.md), [Dropped Features & Profiles](docs/EXCLUSIONS.md), [Updates, Patching, & CVE Monitoring](docs/UPDATES_AND_PATCHING.md), [Building Guide](docs/BUILDING.md), and [Enterprise & Local Identity Architecture (Planned)](docs/ENTERPRISE_ARCHITECTURE.md).
 
 ## Related Repositories
 
