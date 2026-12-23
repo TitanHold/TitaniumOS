@@ -9,3 +9,8 @@ updates:
       codeql-action:
         patterns:
           - "github/codeql-action*"
+  - package-ecosystem: "cargo"
+    directory: "/crates/titanium-entd"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

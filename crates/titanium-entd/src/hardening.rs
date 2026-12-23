@@ -149,6 +149,33 @@ fn lookup_floor_key<'a>(
         .map(|(&canonical, val)| (canonical, val))
 }
 
+/// Validates Chromium `ExtensionSettings` so wildcard `"*"` rules cannot bypass
+/// `ExtensionInstallBlocklist: ["*"]` default-deny semantics (`ADR-ENT-007`).
+fn extension_settings_violation_reason(value: &Value) -> Option<&'static str> {
+    let Some(map) = value.as_object() else {
+        return Some("ExtensionSettings must be a JSON object");
+    };
+    let wildcard = map.get("*")?;
+    let Some(wildcard_obj) = wildcard.as_object() else {
+        return Some("ExtensionSettings['*'] must be a JSON object");
+    };
+    for (k, v) in wildcard_obj {
+        if k.eq_ignore_ascii_case("installation_mode") {
+            if k != "installation_mode" {
+                return Some(
+                    "non-canonical case variant of ExtensionSettings['*'].installation_mode is rejected",
+                );
+            }
+            if !matches!(v.as_str(), Some("blocked" | "removed")) {
+                return Some(
+                    "ExtensionSettings['*'].installation_mode cannot weaken default-deny extension blocking",
+                );
+            }
+        }
+    }
+    None
+}
+
 /// Strictly inspects a candidate policy object and returns all floor violations
 /// without mutating the input.
 pub fn validate_policy_strict(policy: &Map<String, Value>) -> Result<(), Vec<FloorViolation>> {
@@ -209,6 +236,25 @@ pub fn collect_violations(policy: &Map<String, Value>) -> Vec<FloorViolation> {
                         reason: "ExtensionInstallBlocklist must preserve default-deny [\"*\"]",
                     });
                 }
+            }
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("ExtensionSettings") {
+            if key != "ExtensionSettings" {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!({"*": {"installation_mode": "blocked"}}).to_string(),
+                    reason: "non-canonical case variant of ExtensionSettings is rejected",
+                });
+            } else if let Some(reason) = extension_settings_violation_reason(value) {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!({"*": {"installation_mode": "blocked"}}).to_string(),
+                    reason,
+                });
             }
             continue;
         }
@@ -517,5 +563,66 @@ mod tests {
             sanitized.get("ExtensionInstallAllowlist"),
             Some(&json!(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]))
         );
+    }
+
+    #[test]
+    fn extension_settings_wildcard_cannot_bypass_default_deny_blocklist() {
+        // Legitimate per-extension policy and explicit wildcard block/remove pass.
+        let clean = map_from(json!({
+            "ExtensionSettings": {
+                "*": { "installation_mode": "blocked" },
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": { "installation_mode": "allowed" }
+            }
+        }));
+        assert!(validate_policy_strict(&clean).is_ok());
+
+        let clean_removed = map_from(json!({
+            "ExtensionSettings": {
+                "*": { "installation_mode": "removed" }
+            }
+        }));
+        assert!(validate_policy_strict(&clean_removed).is_ok());
+
+        // Hostile wildcard bypasses, case variants, and type confusion must be rejected and stripped.
+        for hostile_val in [
+            json!({
+                "ExtensionSettings": {
+                    "*": { "installation_mode": "allowed" }
+                }
+            }),
+            json!({
+                "ExtensionSettings": {
+                    "*": { "installation_mode": "force_installed" }
+                }
+            }),
+            json!({
+                "ExtensionSettings": {
+                    "*": { "Installation_Mode": "allowed" }
+                }
+            }),
+            json!({
+                "ExtensionSettings": ["*"]
+            }),
+            json!({
+                "extensionSettings": {
+                    "*": { "installation_mode": "allowed" }
+                }
+            }),
+        ] {
+            let hostile = map_from(hostile_val);
+            assert!(
+                validate_policy_strict(&hostile).is_err(),
+                "must reject hostile ExtensionSettings: {hostile:?}"
+            );
+            let (sanitized, violations) = enforce_hardening_floor(&hostile);
+            assert!(!violations.is_empty());
+            assert!(!sanitized.contains_key("ExtensionSettings"));
+            assert!(!sanitized.contains_key("extensionSettings"));
+            assert_eq!(
+                sanitized.get("ExtensionInstallBlocklist"),
+                Some(&json!(["*"]))
+            );
+            assert!(validate_policy_strict(&sanitized).is_ok());
+        }
     }
 }

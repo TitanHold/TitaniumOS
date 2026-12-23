@@ -11,11 +11,12 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_TOTAL_FETCH_DURATION: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap
 
 #[derive(Debug, Error)]
@@ -56,15 +57,24 @@ impl HttpsUrl {
             .strip_prefix("https://")
             .ok_or_else(|| FetchError::InvalidUrl(raw.to_string()))?;
 
-        let (authority, path_and_query) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        if rest
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '#')
+        {
+            return Err(FetchError::InvalidUrl(raw.to_string()));
+        }
+
+        let (authority, path_and_query) = match rest.find(['/', '?']) {
+            Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_string()),
+            Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
             None => (rest, "/".to_string()),
         };
 
-        if authority.is_empty() || authority.contains('@') {
-            return Err(FetchError::InvalidUrl(raw.to_string()));
-        }
-        if path_and_query.chars().any(|c| c.is_control() || c == ' ') {
+        if authority.is_empty()
+            || authority.contains('@')
+            || authority.contains('\\')
+            || authority.contains('?')
+        {
             return Err(FetchError::InvalidUrl(raw.to_string()));
         }
 
@@ -282,7 +292,14 @@ pub fn fetch_https_get(url: &str, tls_config: Arc<ClientConfig>) -> Result<Vec<u
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     let mut saw_unexpected_eof = false;
+    let deadline = Instant::now() + MAX_TOTAL_FETCH_DURATION;
     loop {
+        if Instant::now() > deadline {
+            return Err(FetchError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP fetch exceeded total deadline",
+            )));
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -323,23 +340,39 @@ fn parse_http_ok_body_with_meta(raw: &[u8]) -> Result<(Vec<u8>, bool), FetchErro
         .position(|w| w == b"\r\n\r\n")
         .ok_or(FetchError::MalformedHttp)?;
     let headers = std::str::from_utf8(&raw[..header_end]).map_err(|_| FetchError::MalformedHttp)?;
-    let mut lines = headers.lines();
+    let mut lines = headers.split("\r\n");
     let status_line = lines.next().ok_or(FetchError::MalformedHttp)?;
-    let code = status_line
-        .split_ascii_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or(FetchError::MalformedHttp)?;
+    if status_line.contains('\r') || status_line.contains('\n') {
+        return Err(FetchError::MalformedHttp);
+    }
+    let mut status_parts = status_line.split(' ');
+    let http_version = status_parts.next().ok_or(FetchError::MalformedHttp)?;
+    if http_version != "HTTP/1.1" && http_version != "HTTP/1.0" {
+        return Err(FetchError::MalformedHttp);
+    }
+    let code_str = status_parts.next().ok_or(FetchError::MalformedHttp)?;
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(FetchError::MalformedHttp);
+    }
+    let code = code_str
+        .parse::<u16>()
+        .map_err(|_| FetchError::MalformedHttp)?;
     if code != 200 {
         return Err(FetchError::HttpStatus(code));
     }
 
     let mut content_length: Option<usize> = None;
     for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return Err(FetchError::MalformedHttp);
+        }
         let Some((name, val)) = line.split_once(':') else {
             return Err(FetchError::MalformedHttp);
         };
-        let lower_name = name.trim().to_ascii_lowercase();
+        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+            return Err(FetchError::MalformedHttp);
+        }
+        let lower_name = name.to_ascii_lowercase();
         let trimmed_val = val.trim();
         if lower_name == "transfer-encoding" {
             return Err(FetchError::UnsupportedTransferEncoding);
@@ -414,6 +447,13 @@ mod tests {
         );
         assert!(HttpsUrl::parse("https://user:pass@fleet.corp.internal/p").is_err());
         assert!(HttpsUrl::parse("https://fleet.corp.internal/p with space").is_err());
+        assert!(HttpsUrl::parse("https://evil.internal\r\nX-Injected: 1/p").is_err());
+        assert!(HttpsUrl::parse("https://fleet.corp.internal/p#frag").is_err());
+        assert!(HttpsUrl::parse("https://fleet.corp.internal\\evil/p").is_err());
+
+        let query_without_slash = HttpsUrl::parse("https://fleet.corp.internal?v=1").unwrap();
+        assert_eq!(query_without_slash.host, "fleet.corp.internal");
+        assert_eq!(query_without_slash.path_and_query, "/?v=1");
 
         let default_port = HttpsUrl::parse("https://fleet.corp.internal/policies").unwrap();
         assert_eq!(default_port.host_header(), "fleet.corp.internal");
@@ -528,6 +568,12 @@ mod tests {
             parse_http_ok_body(b"HTTP/1.1 302 Found\r\nLocation: https://evil\r\n\r\n").is_err()
         );
         assert!(parse_http_ok_body(b"garbage").is_err());
+        assert!(parse_http_ok_body(b"JUNK 200 OK\r\n\r\n{}").is_err());
+        assert!(
+            parse_http_ok_body(b"HTTP/1.1 200 OK\r\nX-Foo: a\nContent-Length: 2\r\n\r\n{}")
+                .is_err()
+        );
+        assert!(parse_http_ok_body(b"HTTP/1.1 200 OK\r\nContent-Length : 2\r\n\r\n{}").is_err());
         assert!(matches!(
             parse_http_ok_body(
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"

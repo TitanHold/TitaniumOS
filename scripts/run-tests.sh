@@ -13,7 +13,7 @@ usage() {
 Usage: run-tests.sh [--strict] [--fuzz-seconds <N>]
 
 Options:
-  --strict            Fail if optional CI tools (pytest, hypothesis, shellcheck, nft, clang, libssl-dev, zstd, rsvg-convert) are missing
+  --strict            Fail if optional CI tools (pytest, hypothesis, shellcheck, nft, clang, libssl-dev, zstd, rsvg-convert, cargo) are missing
   --fuzz-seconds <N>  Duration per libFuzzer target when clang is installed (default: 15; 0 runs ASan/UBSan standalone self-tests + mutations only)
 EOF
 }
@@ -43,8 +43,12 @@ done
 export TITANIUMOS_TEST_STRICT="${STRICT}"
 export PYTHONDONTWRITEBYTECODE=1
 
+if ! command -v cargo >/dev/null 2>&1 && [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+fi
+
 if [[ "${STRICT}" -eq 1 ]]; then
-  for cmd in python3 pytest shellcheck nft clang clang++ gcc g++ jq zstd rsvg-convert openssl ssh-keygen; do
+  for cmd in python3 pytest shellcheck nft clang clang++ gcc g++ jq zstd rsvg-convert openssl ssh-keygen cargo; do
     if ! command -v "${cmd}" >/dev/null 2>&1; then
       echo "ERROR: Required strict-mode tool missing: ${cmd}" >&2
       exit 1
@@ -56,21 +60,21 @@ if [[ "${STRICT}" -eq 1 ]]; then
   }
 fi
 
-echo "=== [1/4] Repository Static & Policy Gate ==="
+echo "=== [1/5] Repository Static & Policy Gate ==="
 python3 "${REPO_ROOT}/scripts/verify-repo.py"
 
-echo "=== [2/4] Tier 1 Unit & Contract Suite ==="
+echo "=== [2/5] Tier 1 Unit & Contract Suite ==="
 if command -v pytest >/dev/null 2>&1; then
   pytest -v "${REPO_ROOT}/tests/unit"
 else
   python3 -m unittest discover -s "${REPO_ROOT}/tests/unit" -t "${REPO_ROOT}" -v
 fi
 
-echo "=== [3/4] Tier 2 Python Property & Fuzz Suite ==="
+echo "=== [3/5] Tier 2 Python Property & Fuzz Suite ==="
 python3 "${REPO_ROOT}/tests/fuzz/fuzz_datapack_v5.py"
 python3 "${REPO_ROOT}/tests/fuzz/fuzz_rebrand_text.py"
 
-echo "=== [4/4] Tier 2 C/C++ ASan + UBSan Harnesses ==="
+echo "=== [4/5] Tier 2 C/C++ ASan + UBSan Harnesses ==="
 TMP_BUILD="$(mktemp -d /tmp/tios-fuzz-build.XXXXXX)"
 trap 'rm -rf "${TMP_BUILD}"' EXIT
 
@@ -159,6 +163,22 @@ if [[ "${FUZZ_SECONDS}" -gt 0 ]] && command -v clang >/dev/null 2>&1 && command 
   clang++ "${FUZZ_CXXFLAGS[@]}" "${REPO_ROOT}/tests/fuzz/fuzz_offutt_pqc.cc" "${CRYPTO_LIBS[@]}" \
     -o "${TMP_BUILD}/lf_offutt_pqc"
   run_libfuzzer_target "${TMP_BUILD}/lf_offutt_pqc" "${REPO_ROOT}/tests/fuzz/corpus/offutt_pqc"
+fi
+
+echo "=== [5/5] Rust titanium-entd Gate ==="
+if command -v cargo >/dev/null 2>&1; then
+  (
+    cd "${REPO_ROOT}/crates/titanium-entd"
+    if [[ "${STRICT}" -eq 1 ]] || cargo fmt --version >/dev/null 2>&1; then
+      cargo fmt --check
+    fi
+    if [[ "${STRICT}" -eq 1 ]] || cargo clippy --version >/dev/null 2>&1; then
+      cargo clippy --all-targets --locked -- -D warnings
+    fi
+    cargo test --locked
+  )
+else
+  echo "SKIP: cargo not installed; skipping crates/titanium-entd Rust checks (required under --strict)"
 fi
 
 echo "ALL_TITANIUMOS_TESTS_PASSED"

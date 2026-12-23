@@ -1,12 +1,12 @@
 # Copyright (c) 2026 Andrew D. Paolucci
-# Distributed under the terms of the MIT License.
+# Distributed under the terms of the Apache-2.0 License.
 
 EAPI=7
 
 DESCRIPTION="Pure-Rust sovereign enterprise policy, PQC envelope verifier, and static Tier A fetcher stub for TitaniumOS"
 HOMEPAGE="https://titaniumos.org"
 SRC_URI=""
-LICENSE="MIT"
+LICENSE="Apache-2.0"
 SLOT="0"
 KEYWORDS="amd64"
 
