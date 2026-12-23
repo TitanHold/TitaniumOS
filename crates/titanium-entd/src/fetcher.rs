@@ -409,7 +409,7 @@ fn parse_http_ok_body_with_meta(raw: &[u8]) -> Result<(Vec<u8>, bool), FetchErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SanType};
     use rustls::pki_types::PrivateKeyDer;
     use rustls::ServerConfig;
     use std::net::TcpListener;
@@ -424,8 +424,8 @@ mod tests {
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_key = KeyPair::generate().unwrap();
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-        let ca_der = ca_cert.der().clone();
+        let ca_issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+        let ca_der = ca_issuer.der().clone();
         let ca_pin = hex::encode(cert_sha256(ca_der.as_ref()));
 
         let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
@@ -433,7 +433,7 @@ mod tests {
             .subject_alt_names
             .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
         let leaf_key = KeyPair::generate().unwrap();
-        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
         let leaf_der = leaf_cert.der().clone();
         let leaf_priv = PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap();
 
