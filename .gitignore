@@ -19,4 +19,5 @@ timeout-*
 oom-*
 .hypothesis/
 .pytest_cache/
+crates/*/target/
 

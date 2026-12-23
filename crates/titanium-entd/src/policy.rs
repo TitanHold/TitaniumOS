@@ -5,7 +5,7 @@
 
 use crate::hardening::{enforce_hardening_floor, FloorViolation};
 use serde_json::{Map, Value};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,16 +88,20 @@ pub fn write_policy_atomic(
     let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
 
     let write_res = (|| -> io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        drop(file);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))?;
+            file.set_permissions(fs::Permissions::from_mode(0o644))?;
         }
+
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        drop(file);
 
         // On Windows, `rename` fails if the destination already exists; remove first
         // only when replacing on Windows, preserving single-syscall rename on Unix.
@@ -187,6 +191,12 @@ mod tests {
         let first = obj(json!({ "BookmarkBarEnabled": false }));
         write_policy_atomic(&target, &first).expect("first write");
         let content1 = fs::read_to_string(&target).expect("read first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
         assert!(!content1.contains('\r'), "must be LF-only");
         assert!(content1.ends_with('\n'));
         assert_eq!(
