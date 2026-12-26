@@ -37,12 +37,26 @@ for iface_path in "${SYS_CLASS_NET}"/*; do
       b0="$(printf '%02x' $(( (0x$(od -An -N1 -tx1 /dev/urandom | tr -d '[:space:]') & 0xFC) | 0x02 )) )"
       rest="$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n' | sed 's/../:&/g')"
       rand_mac="${b0}${rest}"
+      log_err() {
+        local msg="$1"
+        if command -v logger >/dev/null 2>&1; then
+          logger -t randomize-mac "${msg}" 2>/dev/null || true
+        else
+          echo "randomize-mac: ${msg}" >&2
+        fi
+      }
       if [ "${was_up}" -eq 1 ]; then
-        ip link set dev "${iface}" down >/dev/null 2>&1 || true
+        if ! ip link set dev "${iface}" down >/dev/null 2>&1; then
+          log_err "failed to bring ${iface} down before MAC randomization"
+        fi
       fi
-      ip link set dev "${iface}" address "${rand_mac}" >/dev/null 2>&1 || true
+      if ! ip link set dev "${iface}" address "${rand_mac}" >/dev/null 2>&1; then
+        log_err "failed to set randomized MAC on ${iface}"
+      fi
       if [ "${was_up}" -eq 1 ]; then
-        ip link set dev "${iface}" up >/dev/null 2>&1 || true
+        if ! ip link set dev "${iface}" up >/dev/null 2>&1; then
+          log_err "failed to restore ${iface} up after MAC randomization"
+        fi
       fi
     fi
   fi

@@ -149,6 +149,32 @@ fn lookup_floor_key<'a>(
         .map(|(&canonical, val)| (canonical, val))
 }
 
+/// Returns true if `value` is a valid Chromium 32-char lowercase `[a-p]` extension ID.
+fn is_valid_extension_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'a'..=b'p'))
+}
+
+/// Validates `ExtensionInstallAllowlist` so wildcard `"*"` or malformed entries
+/// cannot defeat `ExtensionInstallBlocklist: ["*"]` default-deny semantics (`ADR-ENT-007`).
+fn extension_allowlist_violation_reason(value: &Value) -> Option<&'static str> {
+    let Some(arr) = value.as_array() else {
+        return Some(
+            "ExtensionInstallAllowlist must be a flat array of 32-char [a-p] extension IDs",
+        );
+    };
+    for item in arr {
+        let Some(id) = item.as_str() else {
+            return Some("ExtensionInstallAllowlist must contain only string extension IDs");
+        };
+        if !is_valid_extension_id(id) {
+            return Some(
+                "ExtensionInstallAllowlist rejects wildcard '*' and non-canonical extension IDs (expected 32 lowercase [a-p] chars)",
+            );
+        }
+    }
+    None
+}
+
 /// Validates Chromium `ExtensionSettings` so wildcard `"*"` rules cannot bypass
 /// `ExtensionInstallBlocklist: ["*"]` default-deny semantics (`ADR-ENT-007`).
 fn extension_settings_violation_reason(value: &Value) -> Option<&'static str> {
@@ -237,6 +263,35 @@ pub fn collect_violations(policy: &Map<String, Value>) -> Vec<FloorViolation> {
                     });
                 }
             }
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("ExtensionInstallAllowlist") {
+            if key != "ExtensionInstallAllowlist" {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!([]).to_string(),
+                    reason: "non-canonical case variant of ExtensionInstallAllowlist is rejected",
+                });
+            } else if let Some(reason) = extension_allowlist_violation_reason(value) {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!([]).to_string(),
+                    reason,
+                });
+            }
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("ExtensionInstallWhitelist") {
+            violations.push(FloorViolation {
+                key: key.clone(),
+                attempted: value.to_string(),
+                enforced: json!(null).to_string(),
+                reason: "legacy ExtensionInstallWhitelist is rejected; use ExtensionInstallAllowlist with explicit 32-char [a-p] IDs",
+            });
             continue;
         }
 
@@ -563,6 +618,46 @@ mod tests {
             sanitized.get("ExtensionInstallAllowlist"),
             Some(&json!(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]))
         );
+    }
+
+    #[test]
+    fn extension_allowlist_rejects_wildcard_case_variants_and_legacy_whitelist() {
+        for hostile_val in [
+            json!({ "ExtensionInstallAllowlist": ["*"] }),
+            json!({ "ExtensionInstallAllowlist": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "*"] }),
+            json!({ "ExtensionInstallAllowlist": ["not-a-valid-extension-id"] }),
+            json!({ "ExtensionInstallAllowlist": [123] }),
+            json!({ "ExtensionInstallAllowlist": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+            json!({ "extensioninstallallowlist": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] }),
+            json!({ "ExtensionInstallWhitelist": ["*"] }),
+            json!({ "extensioninstallwhitelist": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] }),
+        ] {
+            let hostile = map_from(hostile_val);
+            assert!(
+                validate_policy_strict(&hostile).is_err(),
+                "must reject hostile allowlist policy: {hostile:?}"
+            );
+            let (sanitized, violations) = enforce_hardening_floor(&hostile);
+            assert!(!violations.is_empty());
+            for bad_key in hostile.keys() {
+                assert!(
+                    !sanitized.contains_key(bad_key),
+                    "hostile key {bad_key} must not survive sanitization"
+                );
+            }
+            assert_eq!(
+                sanitized.get("ExtensionInstallBlocklist"),
+                Some(&json!(["*"]))
+            );
+            assert!(validate_policy_strict(&sanitized).is_ok());
+        }
+
+        // Empty array and valid 32-char [a-p] IDs are accepted.
+        let clean_empty = map_from(json!({ "ExtensionInstallAllowlist": [] }));
+        assert!(validate_policy_strict(&clean_empty).is_ok());
+        let clean_id =
+            map_from(json!({ "ExtensionInstallAllowlist": ["abcdefghijklmnopabcdefghijklmnop"] }));
+        assert!(validate_policy_strict(&clean_id).is_ok());
     }
 
     #[test]

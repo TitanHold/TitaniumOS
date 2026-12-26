@@ -103,13 +103,9 @@ pub fn write_policy_atomic(
         file.sync_all()?;
         drop(file);
 
-        // On Windows, `rename` fails if the destination already exists; remove first
-        // only when replacing on Windows, preserving single-syscall rename on Unix.
-        #[cfg(windows)]
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
-
+        // `std::fs::rename` atomically replaces existing targets on both Unix (`rename(2)`)
+        // and Windows (`MoveFileExW` / `SetFileInformationByHandle` with replace-existing),
+        // so never delete `path` first (preserving the active policy file on rename failure).
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();

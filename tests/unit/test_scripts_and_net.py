@@ -592,5 +592,62 @@ class ScriptsAndNetTests(unittest.TestCase):
         self.assertIn("--disk-layout=base", build_sh)
 
 
+class RemediationInvariantTests(unittest.TestCase):
+    def test_build_image_stages_decrypted_keys_in_tmpfs_with_shred(self) -> None:
+        build_sh = BUILD_IMAGE_SH.read_text(encoding="utf-8")
+        self.assertIn('SIGN_SHM_WORK="$(mktemp -d "${PASS_TMPDIR%/}/uefi.XXXXXXXXXX")"', build_sh)
+        self.assertIn('UEFI_DB_KEY="${SIGN_SHM_WORK}/db.key"', build_sh)
+        self.assertNotIn('UEFI_DB_KEY="${SIGN_WORK}/db.key"', build_sh)
+        self.assertIn("mount -t tmpfs -o", build_sh)
+        self.assertIn('shred_file_best_effort "${SIGN_SHM_WORK}/db.key"', build_sh)
+        self.assertIn('shred_file_best_effort "${kf}"', build_sh)
+        self.assertIn('sudo umount "${VBOOT_STAGE}"', build_sh)
+
+    def test_concierge_hardening_patch_wires_seccomp_and_fails_closed(self) -> None:
+        patch_path = REPO_ROOT / "patches/chromiumos/0010-vm-tools-concierge-hardening.patch"
+        text = patch_path.read_text(encoding="utf-8")
+        for token in (
+            "seccomp_policy_path",
+            "--seccomp-policy-dir",
+            "enable_vulkan",
+            "--vulkan",
+            "enable_audio_capture",
+            "--sound",
+            "--virtio-snd",
+            "enable_clipboard_sharing",
+            "--enable-clipboard",
+            "enforcing fail-closed defaults",
+        ):
+            self.assertIn(token, text, f"0010-vm-tools-concierge-hardening.patch missing {token}")
+
+    def test_offutt_pinning_and_hyperv_mouse_patch_invariants(self) -> None:
+        p0002 = (REPO_ROOT / "patches/chromiumos/0002-update-engine-offutt-pinning.patch").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("parts.size() > 8", p0002)
+        self.assertIn("CompareOffuttVersions", p0002)
+        self.assertIn("kOffuttMaxCatalogTtlSecs", p0002)
+        self.assertIn("PersistOffuttMaxEpoch", p0002)
+        # Strict single <app> check must precede VerifyOffuttFreshness call.
+        check_idx = p0002.index("parser_data_.apps.size() != 1")
+        fresh_idx = p0002.index("!VerifyOffuttFreshness(*platform_app")
+        self.assertLess(check_idx, fresh_idx)
+
+        hv = (REPO_ROOT / "kernel/patches/0002-hid-hyperv-mouse-evdev.patch").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("abs(dx)", hv)
+        self.assertNotIn("abs(dy)", hv)
+        self.assertIn("dx > 128 || dx < -128", hv)
+        self.assertIn("clamp_t(s64,", hv)
+
+    def test_randomize_mac_logs_failures_and_refresh_catalog_atomic_restore(self) -> None:
+        rmac = RANDOMIZE_MAC_SH.read_text(encoding="utf-8")
+        self.assertIn("logger -t randomize-mac", rmac)
+        refresh = (REPO_ROOT / "scripts/gcp/refresh-dev-catalog.sh").read_text(encoding="utf-8")
+        self.assertIn('RESTORE_TMP="${CATALOG}.restore.tmp"', refresh)
+        self.assertIn('mv -f "${RESTORE_TMP}" "${CATALOG}"', refresh)
+
+
 if __name__ == "__main__":
     unittest.main()

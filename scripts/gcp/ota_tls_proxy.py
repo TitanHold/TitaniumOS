@@ -263,7 +263,15 @@ class OtaTlsProxy:
             if not self._slots.acquire(blocking=False):
                 conn.close()
                 continue
-            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+            try:
+                threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+            except Exception:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                self._slots.release()
+                raise
 
     def start(self) -> OtaTlsProxy:
         self._thread = threading.Thread(target=self.serve_forever, daemon=True)

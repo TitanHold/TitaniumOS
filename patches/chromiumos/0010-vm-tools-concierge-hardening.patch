@@ -17,11 +17,22 @@ index cd0702a5..b67d2506 100644
  #include <base/json/json_writer.h>
  #include <base/logging.h>
  #include <base/strings/string_number_conversions.h>
-@@ -774,6 +778,55 @@ base::StringPairs VmBuilder::BuildRunParams() const {
+@@ -774,6 +778,119 @@ base::StringPairs VmBuilder::BuildRunParams() const {
      }
    }
  
-+  // TitaniumOS: enforce /etc/titaniumos/vm-hardening.json crosvm policy.
++  // TitaniumOS: fail-closed enforcement of /etc/titaniumos/vm-hardening.json crosvm policy.
++  // Defaults remain strictly hardened if the policy file is missing or malformed.
++  bool sandbox_enabled = true;
++  bool enable_gpu_virgl = false;
++  bool enable_vulkan = false;
++  bool enable_usb_passthrough = false;
++  bool enable_audio_capture = false;
++  bool enable_clipboard_sharing = false;
++  bool disable_smt = true;
++  std::string shared_folder_default = "none";
++  std::string seccomp_policy_path = "/usr/share/policy/crosvm-seccomp-strict.policy";
++
 +  std::string hardening_json;
 +  if (base::ReadFileToString(
 +          base::FilePath("/etc/titaniumos/vm-hardening.json"),
@@ -31,43 +42,96 @@ index cd0702a5..b67d2506 100644
 +        parsed && parsed->is_dict()) {
 +      if (const base::DictValue* crosvm =
 +              parsed->GetDict().FindDict("crosvm")) {
-+        auto has_flag = [&args](const std::string& flag) {
-+          return std::any_of(args.begin(), args.end(),
-+                             [&flag](const auto& pair) {
-+                               return pair.first == flag;
-+                             });
-+        };
-+        auto strip_flag = [&args](const std::string& flag) {
-+          args.erase(
-+              std::remove_if(args.begin(), args.end(),
-+                             [&flag](const auto& pair) {
-+                               return pair.first == flag;
-+                             }),
-+              args.end());
-+        };
-+        if (crosvm->FindBool("enable_gpu_virgl") == false) {
-+          strip_flag("--gpu");
-+          strip_flag("--gpu-render-server");
++        if (auto v = crosvm->FindBool("sandbox_enabled")) {
++          sandbox_enabled = *v;
++        }
++        if (auto v = crosvm->FindBool("enable_gpu_virgl")) {
++          enable_gpu_virgl = *v;
++        }
++        if (auto v = crosvm->FindBool("enable_vulkan")) {
++          enable_vulkan = *v;
++        }
++        if (auto v = crosvm->FindBool("enable_usb_passthrough")) {
++          enable_usb_passthrough = *v;
++        }
++        if (auto v = crosvm->FindBool("enable_audio_capture")) {
++          enable_audio_capture = *v;
++        }
++        if (auto v = crosvm->FindBool("enable_clipboard_sharing")) {
++          enable_clipboard_sharing = *v;
++        }
++        if (auto v = crosvm->FindBool("disable_smt")) {
++          disable_smt = *v;
 +        }
 +        if (const std::string* shared =
-+                crosvm->FindString("shared_folder_default");
-+            shared && *shared == "none") {
-+          strip_flag("--shared-dir");
++                crosvm->FindString("shared_folder_default")) {
++          shared_folder_default = *shared;
 +        }
-+        if (crosvm->FindBool("sandbox_enabled") == true) {
-+          strip_flag("--disable-sandbox");
-+        }
-+        if (crosvm->FindBool("disable_smt") == true && !has_flag("--no-smt")) {
-+          args.emplace_back("--no-smt", "");
-+        }
-+        if (crosvm->FindBool("enable_usb_passthrough") == false &&
-+            !has_flag("--no-usb")) {
-+          args.emplace_back("--no-usb", "");
++        if (const std::string* seccomp =
++                crosvm->FindString("seccomp_policy_path");
++            seccomp && !seccomp->empty()) {
++          seccomp_policy_path = *seccomp;
 +        }
 +        LOG(INFO)
-+            << "TitaniumOS: applied /etc/titaniumos/vm-hardening.json crosvm policy";
++            << "TitaniumOS: loaded /etc/titaniumos/vm-hardening.json crosvm policy";
++      } else {
++        LOG(ERROR)
++            << "TitaniumOS: vm-hardening.json missing 'crosvm' object; enforcing fail-closed defaults";
 +      }
++    } else {
++      LOG(ERROR)
++          << "TitaniumOS: failed to parse /etc/titaniumos/vm-hardening.json; enforcing fail-closed defaults";
 +    }
++  } else {
++    LOG(ERROR)
++        << "TitaniumOS: /etc/titaniumos/vm-hardening.json unreadable; enforcing fail-closed defaults";
++  }
++
++  auto has_flag = [&args](const std::string& flag) {
++    return std::any_of(args.begin(), args.end(),
++                       [&flag](const auto& pair) {
++                         return pair.first == flag;
++                       });
++  };
++  auto strip_flag = [&args](const std::string& flag) {
++    args.erase(
++        std::remove_if(args.begin(), args.end(),
++                       [&flag](const auto& pair) {
++                         return pair.first == flag;
++                       }),
++        args.end());
++  };
++  if (!enable_gpu_virgl) {
++    strip_flag("--gpu");
++    strip_flag("--gpu-render-server");
++  }
++  if (!enable_vulkan) {
++    strip_flag("--vulkan");
++  }
++  if (!enable_audio_capture) {
++    strip_flag("--sound");
++    strip_flag("--virtio-snd");
++  }
++  if (!enable_clipboard_sharing) {
++    strip_flag("--enable-clipboard");
++  }
++  if (shared_folder_default == "none") {
++    strip_flag("--shared-dir");
++  }
++  if (sandbox_enabled) {
++    strip_flag("--disable-sandbox");
++    if (!seccomp_policy_path.empty()) {
++      const base::FilePath policy_path(seccomp_policy_path);
++      const base::FilePath policy_dir = policy_path.DirName();
++      strip_flag("--seccomp-policy-dir");
++      args.emplace_back("--seccomp-policy-dir", policy_dir.value());
++    }
++  }
++  if (disable_smt && !has_flag("--no-smt")) {
++    args.emplace_back("--no-smt", "");
++  }
++  if (!enable_usb_passthrough && !has_flag("--no-usb")) {
++    args.emplace_back("--no-usb", "");
 +  }
 +
    return args;

@@ -49,7 +49,7 @@ hyperv_drm.
  	u8			input_buf[HID_MAX_BUFFER_SIZE];
  };
  
-@@ -443,8 +467,186 @@
+@@ -443,8 +467,198 @@
  	return 0;
  }
  
@@ -72,6 +72,7 @@ hyperv_drm.
 +	s64 min_val = field->logical_minimum;
 +	s64 max_val = field->logical_maximum;
 +	s64 span = max_val - min_val;
++	s64 max_fp = (s64)target_span * MOUSEVSC_FP_SCALE;
 +	s64 target_fp;
 +	s64 delta_fp;
 +
@@ -82,6 +83,7 @@ hyperv_drm.
 +
 +	target_fp = div64_s64(((s64)value - min_val) *
 +			      (s64)target_span * MOUSEVSC_FP_SCALE, span);
++	target_fp = clamp_t(s64, target_fp, 0, max_fp);
 +	if (!*have_prev) {
 +		*prev_fp = target_fp;
 +		*have_prev = true;
@@ -129,7 +131,10 @@ hyperv_drm.
 +						    &input_dev->have_abs_x,
 +						    &input_dev->prev_fp_x,
 +						    &input_dev->rem_fp_x);
-+			input_dev->pending_dx += delta;
++			input_dev->pending_dx = clamp_t(s64,
++							(s64)input_dev->pending_dx + delta,
++							-MOUSEVSC_REL_WIDTH,
++							MOUSEVSC_REL_WIDTH);
 +			input_dev->have_pending_abs = true;
 +		}
 +		return 1;
@@ -147,7 +152,10 @@ hyperv_drm.
 +						    &input_dev->have_abs_y,
 +						    &input_dev->prev_fp_y,
 +						    &input_dev->rem_fp_y);
-+			input_dev->pending_dy += delta;
++			input_dev->pending_dy = clamp_t(s64,
++							(s64)input_dev->pending_dy + delta,
++							-MOUSEVSC_REL_HEIGHT,
++							MOUSEVSC_REL_HEIGHT);
 +			input_dev->have_pending_abs = true;
 +		}
 +		return 1;
@@ -182,10 +190,14 @@ hyperv_drm.
 +	if (pending_abs && input_dev->have_abs_x && input_dev->have_abs_y) {
 +		ktime_t now = ktime_get();
 +		s32 rem_x_tmp, rem_y_tmp;
-+		s32 target_x = (s32)div_s64_rem(input_dev->prev_fp_x,
++		s64 clamped_fp_x = clamp_t(s64, input_dev->prev_fp_x, 0,
++					   (s64)MOUSEVSC_REL_WIDTH * MOUSEVSC_FP_SCALE);
++		s64 clamped_fp_y = clamp_t(s64, input_dev->prev_fp_y, 0,
++					   (s64)MOUSEVSC_REL_HEIGHT * MOUSEVSC_FP_SCALE);
++		s32 target_x = (s32)div_s64_rem(clamped_fp_x,
 +						MOUSEVSC_FP_SCALE,
 +						&rem_x_tmp);
-+		s32 target_y = (s32)div_s64_rem(input_dev->prev_fp_y,
++		s32 target_y = (s32)div_s64_rem(clamped_fp_y,
 +						MOUSEVSC_FP_SCALE,
 +						&rem_y_tmp);
 +		bool near_edge = target_x < 96 ||
@@ -193,7 +205,7 @@ hyperv_drm.
 +				 target_y < 96 ||
 +				 target_y > (MOUSEVSC_REL_HEIGHT - 96);
 +		bool need_resync = !input_dev->synced_origin ||
-+				   abs(dx) > 128 || abs(dy) > 128 ||
++				   dx > 128 || dx < -128 || dy > 128 || dy < -128 ||
 +				   ((dx || dy) && near_edge &&
 +				    ktime_ms_delta(now, input_dev->last_report_time) > 200);
 +
@@ -236,7 +248,7 @@ hyperv_drm.
  	int ret;
  
  	ret = hid_parse(hid_dev);
-@@ -453,15 +655,80 @@
+@@ -453,15 +667,80 @@
  		return ret;
  	}
  
@@ -318,7 +330,7 @@ hyperv_drm.
  static const struct hid_ll_driver mousevsc_ll_driver = {
  	.parse = mousevsc_hid_parse,
  	.open = mousevsc_hid_open,
-@@ -480,6 +747,9 @@
+@@ -480,6 +759,9 @@
  	.name = "hid-hyperv",
  	.id_table = mousevsc_devices,
  	.probe = mousevsc_hid_probe,
@@ -328,7 +340,7 @@ hyperv_drm.
  };
  
  static int mousevsc_probe(struct hv_device *device,
-@@ -530,6 +800,8 @@
+@@ -530,6 +812,8 @@
  
  	sprintf(hid_dev->name, "%s", "Microsoft Vmbus HID-compliant Mouse");
  
@@ -337,7 +349,7 @@ hyperv_drm.
  	hid_set_drvdata(hid_dev, device);
  
  	ret = hid_add_device(hid_dev);
-@@ -564,6 +836,10 @@
+@@ -564,6 +848,10 @@
  	vmbus_close(dev->channel);
  	hid_hw_stop(input_dev->hid_device);
  	hid_destroy_device(input_dev->hid_device);
@@ -348,7 +360,7 @@ hyperv_drm.
  	mousevsc_free_device(input_dev);
  }
  
-@@ -576,8 +852,21 @@
+@@ -576,8 +864,21 @@
  
  static int mousevsc_resume(struct hv_device *dev)
  {
