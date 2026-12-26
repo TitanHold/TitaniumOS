@@ -82,11 +82,15 @@ def connect_qmp(sock_path: str, proc: subprocess.Popen | None = None) -> socket.
             raise RuntimeError(f"QEMU exited prematurely (rc={proc.returncode}) before QMP ready: {err}")
         if os.path.exists(sock_path):
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(30)
-            s.connect(sock_path)
-            s.recv(4096)
-            qmp(s, "qmp_capabilities")
-            return s
+            try:
+                s.settimeout(30)
+                s.connect(sock_path)
+                s.recv(4096)
+                qmp(s, "qmp_capabilities")
+                return s
+            except Exception:
+                s.close()
+                raise
         time.sleep(0.25)
     raise RuntimeError(f"Timed out waiting for QMP socket {sock_path}")
 

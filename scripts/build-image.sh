@@ -724,8 +724,40 @@ if [[ -f "${RAW_IMAGE}" ]]; then
 
   (
     SIGN_WORK=""
+    SIGN_SHM_WORK=""
     SIGN_LOOP=""
+    VBOOT_STAGE=""
+    VBOOT_TMPFS_MOUNTED="false"
+    shred_file_best_effort() {
+      local f="$1"
+      if [[ -f "${f}" ]]; then
+        if command -v shred >/dev/null 2>&1; then
+          shred -u -f "${f}" 2>/dev/null || rm -f "${f}"
+        else
+          rm -f "${f}"
+        fi
+      fi
+    }
     cleanup_img_mounts() {
+      if [[ -n "${VBOOT_STAGE:-}" && -d "${VBOOT_STAGE}" ]]; then
+        for kf in \
+          "${VBOOT_STAGE}/root_key.pem" \
+          "${VBOOT_STAGE}/kernel_data_key.pem" \
+          "${VBOOT_STAGE}/root_key.vbprivk" \
+          "${VBOOT_STAGE}/kernel_data_key.vbprivk"; do
+          shred_file_best_effort "${kf}"
+        done
+      fi
+      if [[ -n "${SIGN_SHM_WORK:-}" && -d "${SIGN_SHM_WORK}" ]]; then
+        shred_file_best_effort "${SIGN_SHM_WORK}/db.key"
+        rm -rf "${SIGN_SHM_WORK}"
+      fi
+      if [[ "${VBOOT_TMPFS_MOUNTED:-false}" == "true" && -n "${VBOOT_STAGE:-}" ]]; then
+        sudo umount "${VBOOT_STAGE}" 2>/dev/null || true
+      fi
+      if [[ -n "${VBOOT_STAGE:-}" ]]; then
+        rm -rf "${VBOOT_STAGE}"
+      fi
       if [[ -n "${SIGN_WORK:-}" ]]; then
         sudo umount "${SIGN_WORK}/esp" 2>/dev/null || true
         sudo umount "${SIGN_WORK}/esp_img" 2>/dev/null || true
@@ -744,8 +776,24 @@ if [[ -f "${RAW_IMAGE}" ]]; then
 
     UEFI_DB_KEY="${KEYS_DIR}/uefi/db.key"
     if [[ "${HAS_KEY_PASSPHRASE}" == "true" ]]; then
-      UEFI_DB_KEY="${SIGN_WORK}/db.key"
+      if [[ -n "${PASS_TMPDIR:-}" && -d "${PASS_TMPDIR}" ]]; then
+        SIGN_SHM_WORK="$(mktemp -d "${PASS_TMPDIR%/}/uefi.XXXXXXXXXX")"
+      else
+        local_shm_dir="${TITANIUMOS_SHM_DIR:-/dev/shm}"
+        if [[ -d "${local_shm_dir}" && -w "${local_shm_dir}" ]]; then
+          SIGN_SHM_WORK="$(mktemp -d "${local_shm_dir%/}/titaniumos-uefi.XXXXXXXXXX")"
+        elif [[ "${TITANIUMOS_ALLOW_DISK_TMP:-false}" == "true" ]]; then
+          SIGN_SHM_WORK="$(mktemp -d)"
+          echo "Warning: ${local_shm_dir} unavailable; using disk-backed temp dir ${SIGN_SHM_WORK} for db.key (TITANIUMOS_ALLOW_DISK_TMP=true)." >&2
+        else
+          echo "Error: ${local_shm_dir} is not writable; refusing to stage decrypted db.key on disk (set TITANIUMOS_ALLOW_DISK_TMP=true to override)." >&2
+          exit 1
+        fi
+      fi
+      chmod 0700 "${SIGN_SHM_WORK}"
+      UEFI_DB_KEY="${SIGN_SHM_WORK}/db.key"
       (umask 077 && openssl pkey -in "${KEYS_DIR}/uefi/db.key" "${OPENSSL_PASSIN_ARGS[@]}" -out "${UEFI_DB_KEY}")
+      chmod 0600 "${UEFI_DB_KEY}"
     fi
 
     # 1. UEFI Authenticode signing of EFI-SYSTEM/efi/boot/bootx64.efi
@@ -786,17 +834,28 @@ if [[ -f "${RAW_IMAGE}" ]]; then
     fi
 
     # 2. vboot KERN-A / KERN-B re-signing + dm_verity.error_behavior=eio enforcement
+    # Stage decrypted vboot private keys exclusively in a memory-backed tmpfs mount (0700 dir, 0600 keys).
     VBOOT_STAGE="${SIGNING_STAGE_DIR}/vboot"
     CHROOT_VBOOT_STAGE="/mnt/host/source/.cache/titaniumos-signing/vboot"
     rm -rf "${VBOOT_STAGE}"
     mkdir -p "${VBOOT_STAGE}"
     chmod 0700 "${VBOOT_STAGE}"
+    if sudo mount -t tmpfs -o "mode=0700,uid=$(id -u),gid=$(id -g),nosuid,nodev,size=64m" tmpfs "${VBOOT_STAGE}"; then
+      VBOOT_TMPFS_MOUNTED="true"
+      chmod 0700 "${VBOOT_STAGE}"
+    elif [[ "${TITANIUMOS_ALLOW_DISK_TMP:-false}" == "true" ]]; then
+      echo "Warning: tmpfs mount unavailable; using disk-backed ${VBOOT_STAGE} with shred cleanup (TITANIUMOS_ALLOW_DISK_TMP=true)." >&2
+    else
+      echo "Error: failed to mount tmpfs at ${VBOOT_STAGE}; refusing to stage plaintext vboot private keys on disk (set TITANIUMOS_ALLOW_DISK_TMP=true to override)." >&2
+      exit 1
+    fi
     if [[ "${HAS_KEY_PASSPHRASE}" == "true" ]]; then
       (
         umask 077
         openssl pkey -in "${KEYS_DIR}/vboot/root_key.pem" "${OPENSSL_PASSIN_ARGS[@]}" -out "${VBOOT_STAGE}/root_key.pem"
         openssl pkey -in "${KEYS_DIR}/vboot/kernel_data_key.pem" "${OPENSSL_PASSIN_ARGS[@]}" -out "${VBOOT_STAGE}/kernel_data_key.pem"
       )
+      chmod 0600 "${VBOOT_STAGE}/root_key.pem" "${VBOOT_STAGE}/kernel_data_key.pem"
     else
       install -m 0600 "${KEYS_DIR}/vboot/root_key.pem" "${VBOOT_STAGE}/root_key.pem"
       install -m 0600 "${KEYS_DIR}/vboot/kernel_data_key.pem" "${VBOOT_STAGE}/kernel_data_key.pem"

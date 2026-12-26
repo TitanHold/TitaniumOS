@@ -159,7 +159,9 @@ if ! "${OFFUTT_CTL}" verify-catalog \
   --pubkey "${OFF}/offutt-ed25519.pub" \
   --mldsa87-pubkey "${OFF}/offutt-mldsa87.pub"; then
   echo "Error: refreshed catalog failed verification; restoring ${BACKUP}." >&2
-  cp -p "${BACKUP}" "${CATALOG}"
+  RESTORE_TMP="${CATALOG}.restore.tmp"
+  cp -p "${BACKUP}" "${RESTORE_TMP}"
+  mv -f "${RESTORE_TMP}" "${CATALOG}"
   exit 1
 fi
 echo "[OK] ${CATALOG} refreshed and verified (backup: ${BACKUP})."

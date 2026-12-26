@@ -565,7 +565,12 @@ class OffuttLocalServer:
         )
         self.cfg_path.write_text(toml_txt, encoding="utf-8")
         self._log_fh = self.log_path.open("ab")
-        self.proc = subprocess.Popen([self.bin, str(self.cfg_path)], stdout=self._log_fh, stderr=subprocess.STDOUT)
+        try:
+            self.proc = subprocess.Popen([self.bin, str(self.cfg_path)], stdout=self._log_fh, stderr=subprocess.STDOUT)
+        except Exception:
+            self._log_fh.close()
+            self._log_fh = None
+            raise
         deadline = time.time() + 10.0
         while time.time() < deadline:
             if self.proc.poll() is not None:

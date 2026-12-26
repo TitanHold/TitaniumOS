@@ -362,7 +362,7 @@ index 07674e89..6975f8bc 100644
  
      if (i < app->postinstall_action->is_delta_payloads.size()) {
        out_package.is_delta =
-@@ -490,6 +520,448 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
+@@ -490,6 +520,505 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
    }
  }
  
@@ -380,6 +380,8 @@ index 07674e89..6975f8bc 100644
 +// Highest Offutt catalog epoch seen. Lives in the update_engine prefs, so a
 +// powerwash resets it; freshness expiry still bounds replay after that.
 +constexpr char kPrefsOffuttMaxEpoch[] = "offutt-max-catalog-epoch";
++// Maximum allowed freshness window (30 days), matching Offutt MAX_CATALOG_TTL_SECS.
++constexpr int64_t kOffuttMaxCatalogTtlSecs = 30LL * 86400LL;
 +constexpr size_t kOffuttMaxFieldBytes = 255;
 +constexpr size_t kMlDsa87PublicKeyBytes = 2592;
 +constexpr size_t kMlDsa87SignatureBytes = 4627;
@@ -507,17 +509,21 @@ index 07674e89..6975f8bc 100644
 +  return c;
 +}
 +
-+// Parses an Offutt release version (YYYY.MM.DD.RR) into four numbers.
++// Parses an Offutt release version matching offutt-core::ReleaseVersion::parse():
++// 1..=8 dot-separated ASCII-decimal uint64_t segments.
 +bool ParseOffuttVersion(const std::string& text, std::vector<uint64_t>* out) {
++  if (text.empty()) {
++    return false;
++  }
 +  std::vector<std::string> parts = base::SplitString(
 +      text, ".", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
-+  if (parts.size() != 4) {
++  if (parts.empty() || parts.size() > 8) {
 +    return false;
 +  }
 +  out->clear();
 +  for (const auto& part : parts) {
 +    uint64_t value = 0;
-+    if (part.empty() || part.size() > 9 ||
++    if (part.empty() ||
 +        !base::ContainsOnlyChars(part, "0123456789") ||
 +        !base::StringToUint64(part, &value)) {
 +      return false;
@@ -525,6 +531,32 @@ index 07674e89..6975f8bc 100644
 +    out->push_back(value);
 +  }
 +  return true;
++}
++
++// Compares two parsed Offutt versions, stripping trailing zero segments to match
++// offutt-core::ReleaseVersion ordering (e.g. 2026.12.05 == 2026.12.05.0).
++int CompareOffuttVersions(const std::vector<uint64_t>& a,
++                          const std::vector<uint64_t>& b) {
++  size_t alen = a.size();
++  size_t blen = b.size();
++  while (alen > 0 && a[alen - 1] == 0) {
++    --alen;
++  }
++  while (blen > 0 && b[blen - 1] == 0) {
++    --blen;
++  }
++  const size_t max_len = std::max(alen, blen);
++  for (size_t i = 0; i < max_len; ++i) {
++    const uint64_t av = i < alen ? a[i] : 0;
++    const uint64_t bv = i < blen ? b[i] : 0;
++    if (av < bv) {
++      return -1;
++    }
++    if (av > bv) {
++      return 1;
++    }
++  }
++  return 0;
 +}
 +
 +bool LoadOffuttPinnedKeys(EvpPkeyPtr* ed_out, EvpPkeyPtr* ml_out) {
@@ -604,7 +636,11 @@ index 07674e89..6975f8bc 100644
 +// the catalog epoch back. A network attacker can still block update checks
 +// entirely; that is indistinguishable from being offline.
 +bool VerifyOffuttFreshness(const OmahaParserData::App& app,
-+                           const OmahaRequestParams& params) {
++                           const OmahaRequestParams& params,
++                           uint64_t* verified_epoch_out) {
++  if (verified_epoch_out) {
++    *verified_epoch_out = 0;
++  }
 +  if (!ShouldRequireOffuttPqc()) {
 +    return true;
 +  }
@@ -654,6 +690,11 @@ index 07674e89..6975f8bc 100644
 +               << " (now " << now << "); refusing a stale or replayed response.";
 +    return false;
 +  }
++  if (expires_at - now > kOffuttMaxCatalogTtlSecs) {
++    LOG(ERROR) << "Offutt freshness statement lifetime exceeds maximum allowed "
++               << kOffuttMaxCatalogTtlSecs << " seconds; refusing.";
++    return false;
++  }
 +
 +  auto* prefs = SystemState::Get()->prefs();
 +  uint64_t max_epoch = 0;
@@ -668,11 +709,27 @@ index 07674e89..6975f8bc 100644
 +               << "; refusing a rolled-back catalog.";
 +    return false;
 +  }
++  if (verified_epoch_out) {
++    *verified_epoch_out = epoch;
++  }
++  return true;
++}
++
++void PersistOffuttMaxEpoch(uint64_t epoch) {
++  if (epoch == 0) {
++    return;
++  }
++  auto* prefs = SystemState::Get()->prefs();
++  uint64_t max_epoch = 0;
++  std::string stored;
++  if (prefs->GetString(kPrefsOffuttMaxEpoch, &stored) &&
++      !base::StringToUint64(stored, &max_epoch)) {
++    max_epoch = 0;
++  }
 +  if (epoch > max_epoch &&
 +      !prefs->SetString(kPrefsOffuttMaxEpoch, base::NumberToString(epoch))) {
 +    LOG(WARNING) << "Unable to persist Offutt catalog epoch " << epoch;
 +  }
-+  return true;
 +}
 +
 +bool VerifyOffuttHybridPqcResponse(const OmahaParserData::App& app,
@@ -716,7 +773,7 @@ index 07674e89..6975f8bc 100644
 +               << current_version << "', target '" << target_version << "').";
 +    return false;
 +  }
-+  if (target_parts <= current_parts) {
++  if (CompareOffuttVersions(target_parts, current_parts) <= 0) {
 +    LOG(ERROR) << "Refusing Offutt update to " << target_version
 +               << ": not newer than the running version " << current_version
 +               << ".";
@@ -811,14 +868,29 @@ index 07674e89..6975f8bc 100644
  bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
    if (parser_data_.apps.empty()) {
      completer->set_code(ErrorCode::kOmahaResponseInvalid);
-@@ -504,6 +976,15 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -504,6 +1033,30 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
                     [&params](const OmahaParserData::App& app) {
                       return app.id == params->GetAppId();
                     });
++  // TitaniumOS: when PQC pinning is required, enforce exactly one platform
++  // <app> element unconditionally (for both "ok" and "noupdate") BEFORE
++  // verifying freshness or allowing upstream prefs persistence.
++  if (ShouldRequireOffuttPqc()) {
++    if (parser_data_.apps.size() != 1 ||
++        parser_data_.apps[0].id != params->GetAppId()) {
++      LOG(ERROR) << "Rejecting Omaha response: expected exactly one platform "
++                 << "<app> element matching " << params->GetAppId() << ", got "
++                 << parser_data_.apps.size() << ".";
++      completer->set_code(ErrorCode::kOmahaResponseInvalid);
++      return false;
++    }
++  }
 +  // TitaniumOS: verify the offline-signed Offutt freshness statement on every
 +  // response, including "noupdate", before trusting or persisting any of it.
++  // Epoch persistence is deferred until all response checks pass.
++  uint64_t pending_offutt_epoch = 0;
 +  if (platform_app == parser_data_.apps.end() ||
-+      !VerifyOffuttFreshness(*platform_app, *params)) {
++      !VerifyOffuttFreshness(*platform_app, *params, &pending_offutt_epoch)) {
 +    LOG(ERROR) << "Rejecting Omaha response: Offutt freshness verification "
 +               << "failed.";
 +    completer->set_code(ErrorCode::kOmahaResponseInvalid);
@@ -827,7 +899,7 @@ index 07674e89..6975f8bc 100644
    if (platform_app == parser_data_.apps.end()) {
      LOG(WARNING) << "Platform App is missing.";
    } else {
-@@ -585,6 +1066,49 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -585,6 +1138,53 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
      }
    }
  
@@ -874,10 +946,14 @@ index 07674e89..6975f8bc 100644
 +    }
 +  }
 +
++  if (ShouldRequireOffuttPqc()) {
++    PersistOffuttMaxEpoch(pending_offutt_epoch);
++  }
++
    return true;
  }
  
-@@ -807,15 +1331,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
+@@ -807,15 +1407,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
      return;
    }
  

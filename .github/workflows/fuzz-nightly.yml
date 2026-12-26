@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
@@ -35,13 +37,17 @@ jobs:
             nftables \
             shellcheck \
             zstd
-          python3 -m pip install --no-cache-dir pytest hypothesis pillow pyyaml
+          python3 -m pip install --no-cache-dir "pytest>=8,<10" "hypothesis>=6,<7" "pillow>=10,<13" "pyyaml>=6,<7"
       - name: Run extended fuzzing
         env:
           HYPOTHESIS_MAX_EXAMPLES: "5000"
+          FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '180' }}
         run: |
-          secs="${{ github.event.inputs.fuzz_seconds || '180' }}"
-          bash scripts/run-tests.sh --strict --fuzz-seconds "$secs"
+          if [[ ! "$FUZZ_SECONDS" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid fuzz_seconds '$FUZZ_SECONDS'"
+            exit 1
+          fi
+          bash scripts/run-tests.sh --strict --fuzz-seconds "$FUZZ_SECONDS"
       - name: Upload fuzz crash reproducers
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

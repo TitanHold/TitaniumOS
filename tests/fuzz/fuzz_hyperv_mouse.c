@@ -56,12 +56,19 @@ static inline s64 div_s64_rem_sim(s64 dividend, s32 divisor, s32 *remainder) {
     return dividend / divisor;
 }
 
+static s32 clamp_s64_to_s32(s64 val, s32 lo, s32 hi) {
+    if (val < lo) return lo;
+    if (val > hi) return hi;
+    return (s32)val;
+}
+
 static s32 mousevsc_abs_to_rel(s32 value, const struct hid_field_sim *field,
                                s32 target_span, bool *have_prev,
                                s64 *prev_fp, s32 *rem_fp) {
     s64 min_val = field->logical_minimum;
     s64 max_val = field->logical_maximum;
     s64 span = max_val - min_val;
+    s64 max_fp = (s64)target_span * MOUSEVSC_FP_SCALE;
     s64 target_fp;
     s64 delta_fp;
 
@@ -72,6 +79,10 @@ static s32 mousevsc_abs_to_rel(s32 value, const struct hid_field_sim *field,
 
     target_fp = div64_s64_sim(((s64)value - min_val) *
                               (s64)target_span * MOUSEVSC_FP_SCALE, span);
+    if (target_fp < 0)
+        target_fp = 0;
+    else if (target_fp > max_fp)
+        target_fp = max_fp;
     if (!*have_prev) {
         *prev_fp = target_fp;
         *have_prev = true;
@@ -112,7 +123,9 @@ static void mousevsc_step_abs(struct mousevsc_sim *dev,
         delta_x = mousevsc_abs_to_rel(vx, fx, MOUSEVSC_REL_WIDTH,
                                       &dev->have_abs_x,
                                       &dev->prev_fp_x, &dev->rem_fp_x);
-        dev->pending_dx = (s32)((s64)dev->pending_dx + delta_x);
+        dev->pending_dx = clamp_s64_to_s32((s64)dev->pending_dx + delta_x,
+                                           -MOUSEVSC_REL_WIDTH,
+                                           MOUSEVSC_REL_WIDTH);
         dev->have_pending_abs = true;
     }
 
@@ -126,7 +139,9 @@ static void mousevsc_step_abs(struct mousevsc_sim *dev,
         delta_y = mousevsc_abs_to_rel(vy, fy, MOUSEVSC_REL_HEIGHT,
                                       &dev->have_abs_y,
                                       &dev->prev_fp_y, &dev->rem_fp_y);
-        dev->pending_dy = (s32)((s64)dev->pending_dy + delta_y);
+        dev->pending_dy = clamp_s64_to_s32((s64)dev->pending_dy + delta_y,
+                                           -MOUSEVSC_REL_HEIGHT,
+                                           MOUSEVSC_REL_HEIGHT);
         dev->have_pending_abs = true;
     }
 
@@ -138,14 +153,22 @@ static void mousevsc_step_abs(struct mousevsc_sim *dev,
         dev->have_pending_abs = false;
 
         s32 rem_x_tmp = 0, rem_y_tmp = 0;
-        s32 target_x = (s32)div_s64_rem_sim(dev->prev_fp_x, MOUSEVSC_FP_SCALE, &rem_x_tmp);
-        s32 target_y = (s32)div_s64_rem_sim(dev->prev_fp_y, MOUSEVSC_FP_SCALE, &rem_y_tmp);
+        s64 clamped_fp_x = dev->prev_fp_x;
+        s64 clamped_fp_y = dev->prev_fp_y;
+        s64 max_fp_x = (s64)MOUSEVSC_REL_WIDTH * MOUSEVSC_FP_SCALE;
+        s64 max_fp_y = (s64)MOUSEVSC_REL_HEIGHT * MOUSEVSC_FP_SCALE;
+        if (clamped_fp_x < 0) clamped_fp_x = 0;
+        else if (clamped_fp_x > max_fp_x) clamped_fp_x = max_fp_x;
+        if (clamped_fp_y < 0) clamped_fp_y = 0;
+        else if (clamped_fp_y > max_fp_y) clamped_fp_y = max_fp_y;
+        s32 target_x = (s32)div_s64_rem_sim(clamped_fp_x, MOUSEVSC_FP_SCALE, &rem_x_tmp);
+        s32 target_y = (s32)div_s64_rem_sim(clamped_fp_y, MOUSEVSC_FP_SCALE, &rem_y_tmp);
         bool near_edge = target_x < 96 ||
                          target_x > (MOUSEVSC_REL_WIDTH - 96) ||
                          target_y < 96 ||
                          target_y > (MOUSEVSC_REL_HEIGHT - 96);
-        bool jump = (dx > 128 || dx < -128 || dy > 128 || dy < -128);
-        bool need_resync = !dev->synced_origin || jump ||
+        bool need_resync = !dev->synced_origin ||
+                           dx > 128 || dx < -128 || dy > 128 || dy < -128 ||
                            ((dx || dy) && near_edge &&
                             (now_ms >= dev->last_report_ms) &&
                             (now_ms - dev->last_report_ms) > 200U);
@@ -189,6 +212,16 @@ int titaniumos_fuzz_self_test(void) {
     mousevsc_step_abs(&degenerate, &bad, 100, &bad, 100, 10);
     mousevsc_step_abs(&degenerate, &bad, 16384, &bad, 16384, 20);
     assert(degenerate.synced_origin);
+
+    /* 3. Extreme signed coordinates must clamp cleanly without overflow/UB */
+    struct mousevsc_sim extreme;
+    memset(&extreme, 0, sizeof(extreme));
+    struct hid_field_sim tiny = { .logical_minimum = 0, .logical_maximum = 1, .flags = 0 };
+    mousevsc_step_abs(&extreme, &tiny, -2147483648, &tiny, -2147483648, 10);
+    mousevsc_step_abs(&extreme, &tiny, 2147483647, &tiny, 2147483647, 20);
+    assert(extreme.synced_origin);
+    assert(extreme.cur_x >= 0 && extreme.cur_x <= MOUSEVSC_REL_WIDTH);
+    assert(extreme.cur_y >= 0 && extreme.cur_y <= MOUSEVSC_REL_HEIGHT);
     return 0;
 }
 

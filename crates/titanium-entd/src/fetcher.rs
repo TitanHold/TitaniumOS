@@ -261,20 +261,35 @@ pub fn build_tls13_pinned_config(
     Ok(Arc::new(config))
 }
 
+/// Connects to the first reachable socket address returned by DNS resolution so
+/// dual-stack hosts (AAAA + A) and multi-VIP endpoints fail over cleanly.
+fn connect_any_addr(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, FetchError> {
+    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(FetchError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "address resolution failed",
+        )));
+    }
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(FetchError::Io(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotConnected, "all addresses failed")
+    })))
+}
+
 /// Performs a bounded HTTP/1.1 `GET` over TLS 1.3 using the pinned org CA config.
 pub fn fetch_https_get(url: &str, tls_config: Arc<ClientConfig>) -> Result<Vec<u8>, FetchError> {
     let parsed = HttpsUrl::parse(url)?;
     let server_name = ServerName::try_from(parsed.host.clone())
         .map_err(|_| FetchError::InvalidServerName(parsed.host.clone()))?;
 
-    let addr = (parsed.host.as_str(), parsed.port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "address resolution failed")
-        })?;
-
-    let tcp = TcpStream::connect_timeout(&addr, DEFAULT_TIMEOUT)?;
+    let tcp = connect_any_addr(parsed.host.as_str(), parsed.port, DEFAULT_TIMEOUT)?;
     tcp.set_read_timeout(Some(DEFAULT_TIMEOUT))?;
     tcp.set_write_timeout(Some(DEFAULT_TIMEOUT))?;
 
@@ -477,6 +492,16 @@ mod tests {
         let (ca_der, _, _, _) = make_test_ca_and_leaf();
         let wrong_pin = "00".repeat(32);
         assert!(build_tls13_pinned_config(ca_der, &wrong_pin).is_err());
+    }
+
+    #[test]
+    fn connect_any_addr_succeeds_via_localhost_resolution() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream = connect_any_addr("localhost", port, Duration::from_secs(2))
+            .expect("localhost resolution should fall back across IPv6/IPv4 addresses");
+        drop(stream);
+        drop(listener);
     }
 
     #[test]

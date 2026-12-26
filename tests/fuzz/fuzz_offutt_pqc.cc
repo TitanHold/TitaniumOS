@@ -33,6 +33,7 @@ namespace {
 constexpr char kOffuttPayloadSigDomain[] = "offutt-payload-v2:";
 constexpr char kOffuttPayloadPqcSigDomain[] = "offutt-payload-pqc-v2:";
 constexpr char kOffuttFreshnessSigDomain[] = "offutt-freshness-v1:";
+constexpr int64_t kOffuttMaxCatalogTtlSecs = 30LL * 86400LL;
 #if HAVE_OPENSSL_HEADERS && defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x30500000L)
 constexpr char kOffuttPayloadMldsaContext[] = "offutt-payload-pqc-v2";
 constexpr char kOffuttFreshnessMldsaContext[] = "offutt-freshness-v1";
@@ -371,20 +372,39 @@ std::string NormalizeChannel(const std::string &channel) {
     return c;
 }
 
-// Mirrors ParseOffuttVersion(): exactly four dot-separated decimal parts.
+// Mirrors ParseOffuttVersion() / offutt-core ReleaseVersion::parse():
+// 1..=8 dot-separated ASCII-decimal uint64_t parts.
 bool ParseVersion(const std::string &text, std::vector<uint64_t> *out) {
     out->clear();
+    if (text.empty()) return false;
     size_t start = 0;
     while (true) {
         size_t dot = text.find('.', start);
         std::string part = text.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
         uint64_t v = 0;
-        if (part.empty() || part.size() > 9 || !ParseStrictUint64(part, &v)) return false;
+        if (part.empty() || !ParseStrictUint64(part, &v)) return false;
         out->push_back(v);
+        if (out->size() > 8) return false;
         if (dot == std::string::npos) break;
         start = dot + 1;
     }
-    return out->size() == 4;
+    return !out->empty();
+}
+
+// Mirrors offutt-core ReleaseVersion::cmp(): strip trailing zero segments.
+int CompareVersions(const std::vector<uint64_t> &a, const std::vector<uint64_t> &b) {
+    size_t alen = a.size();
+    size_t blen = b.size();
+    while (alen > 0 && a[alen - 1] == 0) alen--;
+    while (blen > 0 && b[blen - 1] == 0) blen--;
+    size_t max_len = alen > blen ? alen : blen;
+    for (size_t i = 0; i < max_len; i++) {
+        uint64_t av = i < alen ? a[i] : 0;
+        uint64_t bv = i < blen ? b[i] : 0;
+        if (av < bv) return -1;
+        if (av > bv) return 1;
+    }
+    return 0;
 }
 
 bool ParseStrictInt64(const std::string &s, int64_t *out) {
@@ -628,6 +648,8 @@ bool VerifyFreshnessSimulated(const MockOmahaAttrs &a, uint64_t *new_max_epoch) 
         return false;
     if (expires <= a.now_unix)
         return false;
+    if (expires - a.now_unix > kOffuttMaxCatalogTtlSecs)
+        return false;
     if (epoch < a.max_epoch)
         return false;
     *new_max_epoch = epoch;
@@ -664,7 +686,8 @@ bool VerifyOffuttAttrsSimulated(const MockOmahaAttrs &a) {
     // Strict version increase (update_engine has no downgrade protection).
     std::vector<uint64_t> cur, tgt;
     if (!ParseVersion(TrimAscii(a.current_version), &cur) ||
-        !ParseVersion(TrimAscii(a.manifest_version), &tgt) || tgt <= cur)
+        !ParseVersion(TrimAscii(a.manifest_version), &tgt) ||
+        CompareVersions(tgt, cur) <= 0)
         return false;
 
     const bool is_delta = a.is_delta_payload == "true";
@@ -978,6 +1001,7 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     }
 
     // Anti-rollback: target must be strictly newer and well formed.
+    // Shared golden vectors mirrored in Offutt `crates/offutt-core/src/version.rs`.
     {
         MockOmahaAttrs t = base_attrs;
         t.current_version = "2026.12.05.0";
@@ -987,14 +1011,36 @@ extern "C" int titaniumos_fuzz_self_test(void) {
         t.current_version = "16913.0.0";
         assert(!VerifyOffuttAttrsSimulated(t));
         t = base_attrs;
-        t.manifest_version = "2026.12.05.0.1";
+        t.manifest_version = "2026.12.05.0.1.2.3.4.5";  // 9 segments rejected
         sign_payload(&t);
         assert(!VerifyOffuttAttrsSimulated(t));
+        t = base_attrs;
+        t.current_version = "2026.12.05";
+        assert(!VerifyOffuttAttrsSimulated(t));  // trailing-zero equal rejected
+        t = base_attrs;
+        t.manifest_version = "2026.12.05.0.1";  // 5 segments valid
+        sign_payload(&t);
+        assert(VerifyOffuttAttrsSimulated(t));
+        t = base_attrs;
+        t.current_version = "16093.44.0";  // 3-part ChromiumOS valid
+        sign_payload(&t);
+        assert(!VerifyOffuttAttrsSimulated(t));  // 2026 < 16093
         std::vector<uint64_t> a_parts, b_parts;
+        for (const char *ok : {"1", "16093.44.0", "2026.12.05", "2026.12.05.0",
+                               "2026.12.05.0.1", "1.2.3.4.5.6.7.8",
+                               "18446744073709551615.0.0.0", "0.0.0.0"}) {
+            assert(ParseVersion(ok, &a_parts));
+        }
+        for (const char *bad : {"", ".1.2", "1.2.", "2026..05", "2026.12.-1.0",
+                                "2026.12.+1.0", "2026.12.05-beta",
+                                "1.2.3.4.5.6.7.8.9", "18446744073709551616.0.0.0",
+                                "2026.12. 5.0"}) {
+            assert(!ParseVersion(bad, &a_parts));
+        }
+        assert(ParseVersion("2026.12.05", &a_parts) && ParseVersion("2026.12.05.0", &b_parts));
+        assert(CompareVersions(a_parts, b_parts) == 0);
         assert(ParseVersion("2026.12.10.0", &a_parts) && ParseVersion("2026.12.9.9", &b_parts));
-        assert(b_parts < a_parts);
-        assert(!ParseVersion("2026.12.-1.0", &a_parts));
-        assert(!ParseVersion("2026..12.0", &a_parts));
+        assert(CompareVersions(b_parts, a_parts) < 0);
     }
 
     // Freshness: verified on every response, including noupdate.
@@ -1015,6 +1061,12 @@ extern "C" int titaniumos_fuzz_self_test(void) {
         f = base_attrs;
         f.offutt_expires = std::to_string(base_attrs.now_unix + 999999);
         assert(!VerifyFreshnessSimulated(f, &new_max));  // expiry not signed
+        f = base_attrs;
+        sign_freshness(&f, 9, f.now_unix + kOffuttMaxCatalogTtlSecs + 1);
+        assert(!VerifyFreshnessSimulated(f, &new_max));  // TTL exceeds 30d ceiling
+        f = base_attrs;
+        sign_freshness(&f, 9, f.now_unix + kOffuttMaxCatalogTtlSecs);
+        assert(VerifyFreshnessSimulated(f, &new_max) && new_max == 9);
         f = base_attrs;
         f.board = "amd64-generic";
         assert(!VerifyFreshnessSimulated(f, &new_max));  // other board
