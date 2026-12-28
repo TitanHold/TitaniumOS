@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Andrew D. Paolucci
-# Distributed under the terms of the MIT License.
+# Distributed under the terms of the Apache-2.0 License.
 
 EAPI=7
 
