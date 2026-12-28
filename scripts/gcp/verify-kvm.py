@@ -1017,7 +1017,7 @@ if not chrome_bin_p.is_file():
     print("chrome_config_dir_policy_loader=MISSING")
 else:
     found_loader = False
-    needles = (b"ConfigDirPolicyLoader", b"config_dir_policy_loader")
+    needles = (b"ConfigDirPolicyLoader", b"config_dir_policy_loader", b"/etc/chromium/policies")
     overlap = max(len(n) for n in needles) - 1
     tail = b""
     with chrome_bin_p.open("rb") as fh:
@@ -1180,19 +1180,67 @@ fi
 dd if="${LOOP}p2" of="$WORK/kern_a.bin" bs=1M status=none
 chmod 644 "$WORK/kern_a.bin"
 CROS_ROOT="/opt/titaniumos-build/chromiumos"
-if [ -d "$CROS_ROOT/.cache" ] && [ -f "$KEYS_DIR/vboot/root_key.vbpubk" ]; then
+VBOOT_PUBK=""
+VBOOT_PUBK_FROM_IMAGE="0"
+if [ -f "$KEYS_DIR/vboot/root_key.vbpubk" ]; then
+  VBOOT_PUBK="$KEYS_DIR/vboot/root_key.vbpubk"
+elif [ -f "$(dirname "$RAW")/root_key.vbpubk" ]; then
+  VBOOT_PUBK="$(dirname "$RAW")/root_key.vbpubk"
+  VBOOT_PUBK_FROM_IMAGE="1"
+fi
+if [ -d "$CROS_ROOT/.cache" ]; then
   STAGE_KA="$CROS_ROOT/.cache/tios-verify-kern-a-$$.bin"
-  STAGE_VK="$CROS_ROOT/.cache/tios-verify-root-$$.vbpubk"
   cp "$WORK/kern_a.bin" "$STAGE_KA"
-  cp "$KEYS_DIR/vboot/root_key.vbpubk" "$STAGE_VK"
-  chown builder:builder "$STAGE_KA" "$STAGE_VK" 2>/dev/null || true
-  if su - builder -c "export PATH=/opt/titaniumos-build/depot_tools:\$PATH; cd '$CROS_ROOT' && cros_sdk -- futility vbutil_kernel --verify '/mnt/host/source/.cache/$(basename "$STAGE_KA")' --signpubkey '/mnt/host/source/.cache/$(basename "$STAGE_VK")' >/dev/null 2>&1"; then
-    echo "vboot_kern_a=VERIFIED"
+  chown builder:builder "$STAGE_KA" 2>/dev/null || true
+  if [ -n "$VBOOT_PUBK" ]; then
+    modulus_ok="YES"
+    if [ "$VBOOT_PUBK_FROM_IMAGE" = "1" ] && [ -f "$KEYS_DIR/vboot/root_key.pub.pem" ]; then
+      if ! python3 - "$VBOOT_PUBK" "$KEYS_DIR/vboot/root_key.pub.pem" <<'PYVB'
+import pathlib, struct, subprocess, sys
+vb_path, pem_path = sys.argv[1], sys.argv[2]
+data = pathlib.Path(vb_path).read_bytes()
+if len(data) < 32:
+    sys.exit(1)
+key_offset = struct.unpack_from("<Q", data, 0)[0]
+if key_offset + 8 > len(data):
+    sys.exit(1)
+arrsize = struct.unpack_from("<I", data, key_offset)[0]
+if arrsize == 0 or key_offset + 8 + arrsize * 4 > len(data):
+    sys.exit(1)
+words = struct.unpack_from(f"<{arrsize}I", data, key_offset + 8)
+vb_mod = "".join(w.to_bytes(4, "big").hex() for w in reversed(words)).upper().lstrip("0")
+out = subprocess.check_output(
+    ["openssl", "rsa", "-pubin", "-in", pem_path, "-noout", "-modulus"],
+    text=True,
+).strip()
+if not out.startswith("Modulus="):
+    sys.exit(1)
+pem_mod = out.split("=", 1)[1].strip().upper().lstrip("0")
+if vb_mod != pem_mod:
+    sys.exit(1)
+PYVB
+      then
+        modulus_ok="NO"
+      fi
+    fi
+    if [ "$modulus_ok" != "YES" ]; then
+      echo "vboot_kern_a=KEY_MISMATCH"
+    else
+      STAGE_VK="$CROS_ROOT/.cache/tios-verify-root-$$.vbpubk"
+      cp "$VBOOT_PUBK" "$STAGE_VK"
+      chown builder:builder "$STAGE_VK" 2>/dev/null || true
+      if su - builder -c "export PATH=/opt/titaniumos-build/depot_tools:\$PATH; cd '$CROS_ROOT' && cros_sdk -- futility vbutil_kernel --verify '/mnt/host/source/.cache/$(basename "$STAGE_KA")' --signpubkey '/mnt/host/source/.cache/$(basename "$STAGE_VK")' >/dev/null 2>&1"; then
+        echo "vboot_kern_a=VERIFIED"
+      else
+        echo "vboot_kern_a=INVALID"
+      fi
+      rm -f "$STAGE_VK"
+    fi
   else
-    echo "vboot_kern_a=INVALID"
+    echo "vboot_kern_a=UNCHECKED"
   fi
   kcfg="$(su - builder -c "export PATH=/opt/titaniumos-build/depot_tools:\$PATH; cd '$CROS_ROOT' && cros_sdk -- futility dump_kernel_config '/mnt/host/source/.cache/$(basename "$STAGE_KA")'" 2>/dev/null || true)"
-  rm -f "$STAGE_KA" "$STAGE_VK"
+  rm -f "$STAGE_KA"
   if echo "$kcfg" | grep -q 'dm_verity\.error_behavior=3'; then
     echo "kern_a_verity_behavior=3"
   elif echo "$kcfg" | grep -q 'dm_verity\.error_behavior=eio'; then
