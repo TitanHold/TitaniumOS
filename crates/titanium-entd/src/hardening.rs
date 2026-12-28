@@ -154,6 +154,20 @@ fn is_valid_extension_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'a'..=b'p'))
 }
 
+/// Validates an extension update URL: HTTPS only, non-empty host, no whitespace/control/wildcards.
+fn is_valid_https_extension_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    !rest.is_empty()
+        && url.len() <= 2048
+        && !url.contains('*')
+        && !url.contains('<')
+        && !url.contains('>')
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !rest.starts_with('/')
+}
+
 /// Validates `ExtensionInstallAllowlist` so wildcard `"*"` or malformed entries
 /// cannot defeat `ExtensionInstallBlocklist: ["*"]` default-deny semantics (`ADR-ENT-007`).
 fn extension_allowlist_violation_reason(value: &Value) -> Option<&'static str> {
@@ -175,31 +189,139 @@ fn extension_allowlist_violation_reason(value: &Value) -> Option<&'static str> {
     None
 }
 
-/// Validates Chromium `ExtensionSettings` so wildcard `"*"` rules cannot bypass
-/// `ExtensionInstallBlocklist: ["*"]` default-deny semantics (`ADR-ENT-007`).
-fn extension_settings_violation_reason(value: &Value) -> Option<&'static str> {
-    let Some(map) = value.as_object() else {
-        return Some("ExtensionSettings must be a JSON object");
+/// Validates `ExtensionInstallForcelist` so every entry binds an explicit 32-char `[a-p]`
+/// extension ID with an optional `https://` update URL (no HTTP, whitespace, or wildcards).
+fn extension_forcelist_violation_reason(value: &Value) -> Option<&'static str> {
+    let Some(arr) = value.as_array() else {
+        return Some("ExtensionInstallForcelist must be a flat array of extension ID entries");
     };
-    let wildcard = map.get("*")?;
-    let Some(wildcard_obj) = wildcard.as_object() else {
-        return Some("ExtensionSettings['*'] must be a JSON object");
-    };
-    for (k, v) in wildcard_obj {
-        if k.eq_ignore_ascii_case("installation_mode") {
-            if k != "installation_mode" {
-                return Some(
-                    "non-canonical case variant of ExtensionSettings['*'].installation_mode is rejected",
-                );
+    for item in arr {
+        let Some(entry) = item.as_str() else {
+            return Some("ExtensionInstallForcelist must contain only strings");
+        };
+        match entry.split_once(';') {
+            None => {
+                if !is_valid_extension_id(entry) {
+                    return Some(
+                        "ExtensionInstallForcelist entry must be a 32-char lowercase [a-p] extension ID",
+                    );
+                }
             }
-            if !matches!(v.as_str(), Some("blocked" | "removed")) {
-                return Some(
-                    "ExtensionSettings['*'].installation_mode cannot weaken default-deny extension blocking",
-                );
+            Some((id, url)) => {
+                if !is_valid_extension_id(id) || !is_valid_https_extension_url(url) {
+                    return Some(
+                        "ExtensionInstallForcelist entry must be '<32-char-id>;https://<url>'",
+                    );
+                }
             }
         }
     }
     None
+}
+
+/// Validates `ExtensionInstallSources` so wildcard or non-HTTPS source patterns are rejected.
+fn extension_sources_violation_reason(value: &Value) -> Option<&'static str> {
+    let Some(arr) = value.as_array() else {
+        return Some("ExtensionInstallSources must be a flat array of HTTPS URL patterns");
+    };
+    for item in arr {
+        let Some(pattern) = item.as_str() else {
+            return Some("ExtensionInstallSources must contain only strings");
+        };
+        if pattern == "<all_urls>"
+            || !pattern.starts_with("https://")
+            || pattern.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Some(
+                "ExtensionInstallSources entries must be https:// patterns without whitespace/control chars",
+            );
+        }
+        let rest = &pattern["https://".len()..];
+        let host = rest.split('/').next().unwrap_or("");
+        if host.is_empty() || host == "*" || host == "*.*" {
+            return Some("ExtensionInstallSources rejects global wildcard host patterns");
+        }
+    }
+    None
+}
+
+/// Validates Chromium `ExtensionSettings` so wildcard `"*"` rules, `update_url:` scopes,
+/// or malformed entries cannot bypass `ExtensionInstallBlocklist: ["*"]` default-deny
+/// semantics (`ADR-ENT-007`).
+fn extension_settings_violation_reason(value: &Value) -> Option<&'static str> {
+    let Some(map) = value.as_object() else {
+        return Some("ExtensionSettings must be a JSON object");
+    };
+    for (scope, entry) in map {
+        if scope == "*" {
+            let Some(wildcard_obj) = entry.as_object() else {
+                return Some("ExtensionSettings['*'] must be a JSON object");
+            };
+            for (k, v) in wildcard_obj {
+                if k.eq_ignore_ascii_case("installation_mode") {
+                    if k != "installation_mode" {
+                        return Some(
+                            "non-canonical case variant of ExtensionSettings['*'].installation_mode is rejected",
+                        );
+                    }
+                    if !matches!(v.as_str(), Some("blocked" | "removed")) {
+                        return Some(
+                            "ExtensionSettings['*'].installation_mode cannot weaken default-deny extension blocking",
+                        );
+                    }
+                } else if k.eq_ignore_ascii_case("allowed_types")
+                    || k.eq_ignore_ascii_case("update_url")
+                    || k.eq_ignore_ascii_case("override_update_url")
+                {
+                    return Some(
+                        "ExtensionSettings['*'] cannot specify allowed_types, update_url, or override_update_url",
+                    );
+                }
+            }
+            continue;
+        }
+
+        if !is_valid_extension_id(scope) {
+            return Some(
+                "ExtensionSettings keys must be '*' or valid 32-char lowercase [a-p] extension IDs (update_url scopes rejected)",
+            );
+        }
+
+        let Some(ext_obj) = entry.as_object() else {
+            return Some("ExtensionSettings per-extension entries must be JSON objects");
+        };
+        for (k, v) in ext_obj {
+            if k.eq_ignore_ascii_case("update_url") || k.eq_ignore_ascii_case("override_update_url")
+            {
+                let canonical = if k.eq_ignore_ascii_case("update_url") {
+                    "update_url"
+                } else {
+                    "override_update_url"
+                };
+                if k != canonical {
+                    return Some(
+                        "non-canonical case variant of update_url/override_update_url in ExtensionSettings is rejected",
+                    );
+                }
+                let Some(url) = v.as_str() else {
+                    return Some(
+                        "ExtensionSettings update_url/override_update_url must be an https:// string",
+                    );
+                };
+                if !is_valid_https_extension_url(url) {
+                    return Some(
+                        "ExtensionSettings update_url/override_update_url must be a valid https:// URL",
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Validates `DnsOverHttpsMode` so enterprise policy cannot disable DoH (`"off"`).
+fn is_valid_doh_mode(value: &Value) -> bool {
+    matches!(value.as_str(), Some("secure" | "automatic"))
 }
 
 /// Strictly inspects a candidate policy object and returns all floor violations
@@ -242,6 +364,25 @@ pub fn collect_violations(policy: &Map<String, Value>) -> Vec<FloorViolation> {
             continue;
         }
 
+        if key.eq_ignore_ascii_case("DnsOverHttpsMode") {
+            if key != "DnsOverHttpsMode" {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!("secure").to_string(),
+                    reason: "non-canonical case variant of DnsOverHttpsMode is rejected",
+                });
+            } else if !is_valid_doh_mode(value) {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!("secure").to_string(),
+                    reason: "DnsOverHttpsMode cannot be weakened below 'automatic'/'secure'",
+                });
+            }
+            continue;
+        }
+
         if key.eq_ignore_ascii_case("ExtensionInstallBlocklist") {
             if key != "ExtensionInstallBlocklist" {
                 violations.push(FloorViolation {
@@ -251,15 +392,16 @@ pub fn collect_violations(policy: &Map<String, Value>) -> Vec<FloorViolation> {
                     reason: "non-canonical case variant of ExtensionInstallBlocklist is rejected",
                 });
             } else {
-                let has_wildcard = value
-                    .as_array()
-                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("*")));
+                let has_wildcard = is_flat_string_array(value)
+                    && value
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("*")));
                 if !has_wildcard {
                     violations.push(FloorViolation {
                         key: key.clone(),
                         attempted: value.to_string(),
                         enforced: json!(["*"]).to_string(),
-                        reason: "ExtensionInstallBlocklist must preserve default-deny [\"*\"]",
+                        reason: "ExtensionInstallBlocklist must be a string array preserving default-deny [\"*\"]",
                     });
                 }
             }
@@ -292,6 +434,44 @@ pub fn collect_violations(policy: &Map<String, Value>) -> Vec<FloorViolation> {
                 enforced: json!(null).to_string(),
                 reason: "legacy ExtensionInstallWhitelist is rejected; use ExtensionInstallAllowlist with explicit 32-char [a-p] IDs",
             });
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("ExtensionInstallForcelist") {
+            if key != "ExtensionInstallForcelist" {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!([]).to_string(),
+                    reason: "non-canonical case variant of ExtensionInstallForcelist is rejected",
+                });
+            } else if let Some(reason) = extension_forcelist_violation_reason(value) {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!([]).to_string(),
+                    reason,
+                });
+            }
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("ExtensionInstallSources") {
+            if key != "ExtensionInstallSources" {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!([]).to_string(),
+                    reason: "non-canonical case variant of ExtensionInstallSources is rejected",
+                });
+            } else if let Some(reason) = extension_sources_violation_reason(value) {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!([]).to_string(),
+                    reason,
+                });
+            }
             continue;
         }
 
@@ -385,9 +565,9 @@ pub fn enforce_hardening_floor(
     let violations = collect_violations(input);
     let mut out = input.clone();
 
-    // Remove all violating keys (including non-canonical case variants of SSLVersionMin).
+    // Remove all violating keys (including non-canonical case variants of SSLVersionMin / DnsOverHttpsMode).
     for v in &violations {
-        if v.key != "SSLVersionMin" {
+        if v.key != "SSLVersionMin" && v.key != "DnsOverHttpsMode" {
             out.remove(&v.key);
         }
     }
@@ -397,6 +577,14 @@ pub fn enforce_hardening_floor(
         Some(val) if ssl_version_rank(val) == Some(3) => {}
         _ => {
             out.insert("SSLVersionMin".to_string(), json!("tls1.2"));
+        }
+    }
+
+    // Preserve valid DoH mode ('secure' or 'automatic'); default/reset any downgrade to 'secure'.
+    match out.get("DnsOverHttpsMode") {
+        Some(val) if is_valid_doh_mode(val) => {}
+        _ => {
+            out.insert("DnsOverHttpsMode".to_string(), json!("secure"));
         }
     }
 

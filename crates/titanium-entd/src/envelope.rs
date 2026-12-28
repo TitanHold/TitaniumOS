@@ -43,6 +43,10 @@ pub const MAX_ACTION_TTL_SECS: i64 = 7 * 86_400;
 pub const MAX_CLOCK_SKEW_SECS: i64 = 300;
 /// Maximum permitted `grace_seconds` for `REBOOT_SCHEDULED` (24 hours).
 pub const MAX_REBOOT_GRACE_SECONDS: u32 = 86_400;
+/// Maximum permitted raw JSON byte length for an enterprise envelope (1 MiB).
+pub const MAX_ENVELOPE_JSON_BYTES: usize = 1024 * 1024;
+/// Maximum permitted JSON nesting depth when parsing enterprise envelopes.
+pub const MAX_JSON_DEPTH: usize = 32;
 
 pub const CANONICAL_CHANNELS: [&str; 4] = ["stable", "beta", "alpha", "canary"];
 
@@ -647,77 +651,121 @@ impl<T: Serialize> Serialize for SignedEnvelope<T> {
     }
 }
 
-/// JSON value deserializer that strictly rejects duplicate object keys at any nesting depth.
+/// JSON value deserializer that strictly rejects duplicate object keys at any nesting depth
+/// and enforces `MAX_JSON_DEPTH` to prevent stack exhaustion from hostile payloads.
 struct NoDupJsonValue(serde_json::Value);
+
+fn parse_no_dup_value<'de, D>(
+    deserializer: D,
+    depth: usize,
+) -> std::result::Result<serde_json::Value, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    if depth > MAX_JSON_DEPTH {
+        return Err(de::Error::custom(format!(
+            "JSON nesting depth exceeds maximum {MAX_JSON_DEPTH}"
+        )));
+    }
+
+    struct DepthVisitor(usize);
+
+    impl<'de> Visitor<'de> for DepthVisitor {
+        type Value = serde_json::Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any valid JSON value without duplicate object keys")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Bool(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+            serde_json::Number::from_f64(v)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+        }
+        fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v.to_owned()))
+        }
+        fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v))
+        }
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let next_depth = self.0 + 1;
+            if next_depth > MAX_JSON_DEPTH {
+                return Err(de::Error::custom(format!(
+                    "JSON nesting depth exceeds maximum {MAX_JSON_DEPTH}"
+                )));
+            }
+            let mut vec = Vec::new();
+            while let Some(elem) = seq.next_element_seed(DepthSeed(next_depth))? {
+                vec.push(elem);
+            }
+            Ok(serde_json::Value::Array(vec))
+        }
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let next_depth = self.0 + 1;
+            if next_depth > MAX_JSON_DEPTH {
+                return Err(de::Error::custom(format!(
+                    "JSON nesting depth exceeds maximum {MAX_JSON_DEPTH}"
+                )));
+            }
+            let mut out = serde_json::Map::new();
+            while let Some((k, v)) =
+                map.next_entry_seed(std::marker::PhantomData::<String>, DepthSeed(next_depth))?
+            {
+                if out.contains_key(&k) {
+                    return Err(de::Error::custom(format!(
+                        "duplicate JSON object key '{k}'"
+                    )));
+                }
+                out.insert(k, v);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+    }
+
+    deserializer.deserialize_any(DepthVisitor(depth))
+}
+
+struct DepthSeed(usize);
+
+impl<'de> de::DeserializeSeed<'de> for DepthSeed {
+    type Value = serde_json::Value;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        parse_no_dup_value(deserializer, self.0)
+    }
+}
 
 impl<'de> Deserialize<'de> for NoDupJsonValue {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        struct ValueVisitor;
-
-        impl<'de> Visitor<'de> for ValueVisitor {
-            type Value = NoDupJsonValue;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any valid JSON value without duplicate object keys")
-            }
-
-            fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
-                Ok(NoDupJsonValue(serde_json::Value::Bool(v)))
-            }
-            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                Ok(NoDupJsonValue(serde_json::Value::Number(v.into())))
-            }
-            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                Ok(NoDupJsonValue(serde_json::Value::Number(v.into())))
-            }
-            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
-                serde_json::Number::from_f64(v)
-                    .map(|n| NoDupJsonValue(serde_json::Value::Number(n)))
-                    .ok_or_else(|| de::Error::custom("non-finite JSON number"))
-            }
-            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
-                Ok(NoDupJsonValue(serde_json::Value::String(v.to_owned())))
-            }
-            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
-                Ok(NoDupJsonValue(serde_json::Value::String(v)))
-            }
-            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(NoDupJsonValue(serde_json::Value::Null))
-            }
-            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(NoDupJsonValue(serde_json::Value::Null))
-            }
-            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut vec = Vec::new();
-                while let Some(elem) = seq.next_element::<NoDupJsonValue>()? {
-                    vec.push(elem.0);
-                }
-                Ok(NoDupJsonValue(serde_json::Value::Array(vec)))
-            }
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut out = serde_json::Map::new();
-                while let Some((k, v)) = map.next_entry::<String, NoDupJsonValue>()? {
-                    if out.contains_key(&k) {
-                        return Err(de::Error::custom(format!(
-                            "duplicate JSON object key '{k}'"
-                        )));
-                    }
-                    out.insert(k, v.0);
-                }
-                Ok(NoDupJsonValue(serde_json::Value::Object(out)))
-            }
-        }
-
-        deserializer.deserialize_any(ValueVisitor)
+        parse_no_dup_value(deserializer, 0).map(NoDupJsonValue)
     }
 }
 
@@ -1132,6 +1180,12 @@ pub fn verify_action_envelope<'a>(
 }
 
 pub fn parse_any_envelope(raw_json: &str) -> Result<AnySignedEnvelope> {
+    if raw_json.len() > MAX_ENVELOPE_JSON_BYTES {
+        return Err(EnvelopeError::InvalidEnvelope(format!(
+            "envelope JSON length {} exceeds maximum {MAX_ENVELOPE_JSON_BYTES} bytes",
+            raw_json.len()
+        )));
+    }
     let parsed: NoDupJsonValue = serde_json::from_str(raw_json)?;
     let obj = parsed.0.as_object().ok_or_else(|| {
         EnvelopeError::InvalidEnvelope("envelope JSON root must be an object".into())
@@ -1287,16 +1341,44 @@ fn validate_ldaps_url(field: &str, val: &str) -> Result<()> {
 }
 
 fn validate_host_port(field: &str, val: &str) -> Result<()> {
-    if val.is_empty() || val.len() > 260 || val.chars().any(|c| c.is_control() || c.is_whitespace())
+    if val.is_empty()
+        || val.len() > 260
+        || !val.is_ascii()
+        || val.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(EnvelopeError::InvalidEnvelope(format!(
             "{field} must be a valid host:port without whitespace or control characters"
         )));
     }
-    let Some((host, port_str)) = val.rsplit_once(':') else {
-        return Err(EnvelopeError::InvalidEnvelope(format!(
-            "{field} must include ':port'"
-        )));
+    let (host, port_str) = if let Some(after_bracket) = val.strip_prefix('[') {
+        let Some((v6, tail)) = after_bracket.split_once(']') else {
+            return Err(EnvelopeError::InvalidEnvelope(format!(
+                "{field} has unclosed IPv6 bracket '{val}'"
+            )));
+        };
+        let Some(port_s) = tail.strip_prefix(':') else {
+            return Err(EnvelopeError::InvalidEnvelope(format!(
+                "{field} must include ':port'"
+            )));
+        };
+        if v6.is_empty() || v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(EnvelopeError::InvalidEnvelope(format!(
+                "{field} has invalid IPv6 host '{val}'"
+            )));
+        }
+        (v6, port_s)
+    } else {
+        let Some((host, port_s)) = val.rsplit_once(':') else {
+            return Err(EnvelopeError::InvalidEnvelope(format!(
+                "{field} must include ':port'"
+            )));
+        };
+        if host.contains(':') {
+            return Err(EnvelopeError::InvalidEnvelope(format!(
+                "{field} contains multiple colons outside IPv6 brackets '{val}'"
+            )));
+        }
+        (host, port_s)
     };
     if host.is_empty() || port_str.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
         return Err(EnvelopeError::InvalidEnvelope(format!(

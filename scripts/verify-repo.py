@@ -412,6 +412,9 @@ def check_package_masks_and_profiles(errors: list[str]) -> None:
         "chromeos-base/missive",
         "chromeos-base/private_computing",
         "chromeos-base/drivefs",
+        "chromeos-base/authpolicyd",
+        "chromeos-base/smbprovider",
+        "chromeos-base/smbfs",
         "chromeos-base/hiberman",
         "chromeos-base/p2p",
         "net-dns/avahi",
@@ -607,6 +610,10 @@ def check_required_files(errors: list[str]) -> None:
         "docs/EXCLUSIONS.md",
         "docs/PQC.md",
         "docs/UPDATES_AND_PATCHING.md",
+        "docs/ENTERPRISE_ARCHITECTURE.md",
+        "crates/titanium-entd/Cargo.toml",
+        "overlay-amd64-titanium/chromeos-base/titaniumos-entd/files/titanium-entd.conf",
+        "overlay-amd64-titanium/chromeos-base/titaniumos-entd/files/titanium-entd-seccomp.policy",
         "patches/chromiumos/SERIES",
         "patches/chromiumos/0001-oobe-local-offline-accounts.patch",
         "patches/chromiumos/0002-update-engine-offutt-pinning.patch",
@@ -776,6 +783,7 @@ def check_patch_series_docs(errors: list[str]) -> None:
     if not series_path.is_file():
         errors.append("Missing patches/chromiumos/SERIES")
         return
+    series_pairs: list[tuple[str, str]] = []
     series: list[str] = []
     for lineno, raw in enumerate(series_path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
@@ -785,6 +793,7 @@ def check_patch_series_docs(errors: list[str]) -> None:
         if len(parts) != 2 or not parts[1].endswith(".patch"):
             errors.append(f"SERIES line {lineno} must be '<repo-path> <patch-file>': {raw!r}")
             continue
+        series_pairs.append((parts[0], parts[1]))
         series.append(parts[1])
     on_disk = sorted(p.name for p in patch_dir.glob("*.patch"))
     for name in series:
@@ -820,12 +829,147 @@ def check_patch_series_docs(errors: list[str]) -> None:
             if m.group(1) not in series:
                 errors.append(f"{rel}: references unknown patch {m.group(1)}")
 
-    arch = REPO_ROOT / "docs" / "ARCHITECTURE.md"
-    if arch.is_file():
-        arch_text = arch.read_text(encoding="utf-8")
-        for name in series:
-            if name not in arch_text:
-                errors.append(f"docs/ARCHITECTURE.md does not document {name}")
+    expected_pairs = set(series_pairs)
+    mapping_re = re.compile(r"^\s*-\s*`([^`]+)`:\s*(.+)$")
+    for doc_rel in ("docs/ARCHITECTURE.md", "docs/UPDATES_AND_PATCHING.md"):
+        doc_path = REPO_ROOT / doc_rel
+        if not doc_path.is_file():
+            errors.append(f"Missing required patch doc: {doc_rel}")
+            continue
+        doc_text = doc_path.read_text(encoding="utf-8")
+        doc_pairs: set[tuple[str, str]] = set()
+        for line in doc_text.splitlines():
+            m = mapping_re.match(line)
+            if not m:
+                continue
+            repo_path, rest = m.group(1), m.group(2)
+            for pname in name_re.findall(rest):
+                doc_pairs.add((repo_path, pname))
+        missing_pairs = sorted(expected_pairs - doc_pairs)
+        extra_pairs = sorted(doc_pairs - expected_pairs)
+        for repo_path, pname in missing_pairs:
+            errors.append(f"{doc_rel} missing SERIES mapping: {repo_path} -> {pname}")
+        for repo_path, pname in extra_pairs:
+            errors.append(f"{doc_rel} has extra/mismapped SERIES entry: {repo_path} -> {pname}")
+
+
+def check_overlay_ebuilds(errors: list[str]) -> None:
+    """Enforce single revision, Apache-2.0 alignment, and FILESDIR references for titaniumos-* ebuilds."""
+    base_dir = REPO_ROOT / "overlay-amd64-titanium" / "chromeos-base"
+    if not base_dir.is_dir():
+        errors.append("Missing overlay-amd64-titanium/chromeos-base directory")
+        return
+    filesdir_ref_re = re.compile(r"\$\{FILESDIR\}/([A-Za-z0-9._/\-]+)")
+    for pkg_dir in sorted(p for p in base_dir.iterdir() if p.is_dir() and p.name.startswith("titaniumos-")):
+        ebuilds = sorted(pkg_dir.glob("*.ebuild"))
+        if len(ebuilds) != 1:
+            errors.append(
+                f"{pkg_dir.relative_to(REPO_ROOT).as_posix()}: expected exactly 1 ebuild, found {[e.name for e in ebuilds]}"
+            )
+            continue
+        ebuild = ebuilds[0]
+        rel = ebuild.relative_to(REPO_ROOT).as_posix()
+        text = ebuild.read_text(encoding="utf-8")
+        if pkg_dir.name == "titaniumos-base":
+            if 'LICENSE="metapackage"' not in text:
+                errors.append(f"{rel}: metapackage must declare LICENSE=\"metapackage\"")
+            if "MIT License" in text:
+                errors.append(f"{rel}: stale MIT license header found; align to Apache-2.0")
+        else:
+            if 'LICENSE="Apache-2.0"' not in text:
+                errors.append(f"{rel}: must declare LICENSE=\"Apache-2.0\"")
+            if 'LICENSE="MIT"' in text or "MIT License" in text:
+                errors.append(f"{rel}: stale MIT license declaration found; align to Apache-2.0")
+        files_dir = pkg_dir / "files"
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            if not any(tok in stripped for tok in ("doins ", "doexe ", "dosbin ", "cp ")):
+                continue
+            for m in filesdir_ref_re.finditer(stripped):
+                ref = m.group(1).rstrip("/")
+                if ref.endswith("*"):
+                    continue
+                target = files_dir / ref
+                if not target.exists():
+                    errors.append(f"{rel}: references missing FILESDIR path '{ref}'")
+
+
+def check_ci_workflows(errors: list[str]) -> None:
+    """Enforce explicit permissions and full 40-char commit SHA pinning in GitHub Actions."""
+    wf_dir = REPO_ROOT / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        errors.append("Missing .github/workflows directory")
+        return
+    uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
+    sha_pin_re = re.compile(r"@([0-9a-f]{40}|[0-9a-f]{64})$")
+    for wf in sorted(wf_dir.glob("*.yml")):
+        rel = wf.relative_to(REPO_ROOT).as_posix()
+        text = wf.read_text(encoding="utf-8")
+        if not re.search(r"^permissions:", text, re.MULTILINE):
+            errors.append(f"{rel}: missing top-level 'permissions:' declaration")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            m = uses_re.match(line)
+            if not m:
+                continue
+            ref = m.group(1).strip("\"'")
+            if ref.startswith("./"):
+                continue
+            if not sha_pin_re.search(ref):
+                errors.append(
+                    f"{rel}:{lineno}: action/workflow '{ref}' must be pinned to a full commit SHA (40 or 64 lowercase hex chars)"
+                )
+
+
+def check_titanium_entd_sandbox(errors: list[str]) -> None:
+    """Verify titanium-entd minijail0 sandbox flags and seccomp-bpf parity."""
+    conf_path = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-entd/files/titanium-entd.conf"
+    )
+    seccomp_path = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-entd/files/titanium-entd-seccomp.policy"
+    )
+    if not conf_path.is_file() or not seccomp_path.is_file():
+        return
+    conf = conf_path.read_text(encoding="utf-8")
+    for token in (
+        "/var/lib/titaniumos-ent/enrolled.json",
+        "-u titanium-ent -g titanium-ent",
+        "-c 0",
+        "-n",
+        "--uts",
+        "-S /usr/share/policy/titanium-entd-seccomp.policy",
+    ):
+        if token not in conf:
+            errors.append(f"titanium-entd.conf missing required sandbox token: {token}")
+    if "/bin/sh" in conf:
+        errors.append("titanium-entd.conf must not reference /bin/sh")
+
+    sec = seccomp_path.read_text(encoding="utf-8")
+    for line in (
+        "mmap: arg2 in ~PROT_EXEC || arg2 in ~PROT_WRITE",
+        "mprotect: arg2 in ~PROT_EXEC || arg2 in ~PROT_WRITE",
+        "socket: arg0 == AF_INET || arg0 == AF_INET6 || arg0 == AF_UNIX || arg0 == AF_NETLINK && arg2 == 0",
+        "io_uring_setup: return EPERM",
+        "io_uring_enter: return EPERM",
+        "io_uring_register: return EPERM",
+        "bpf: return EPERM",
+        "ptrace: return EPERM",
+        "kexec_load: return EPERM",
+        "kexec_file_load: return EPERM",
+        "mount: return EPERM",
+        "setuid: return EPERM",
+        "capset: return EPERM",
+        "execve: return EPERM",
+        "execveat: return EPERM",
+        "fork: return EPERM",
+        "vfork: return EPERM",
+    ):
+        if line not in sec:
+            errors.append(f"titanium-entd-seccomp.policy missing required rule: {line}")
 
 
 def check_no_ota_test_overrides(errors: list[str]) -> None:
@@ -870,6 +1014,9 @@ def main() -> int:
     check_pqc_defenses(errors)
     check_signing_key_strength(errors)
     check_patch_series_docs(errors)
+    check_overlay_ebuilds(errors)
+    check_ci_workflows(errors)
+    check_titanium_entd_sandbox(errors)
     check_no_ota_test_overrides(errors)
 
     if errors:
@@ -878,7 +1025,7 @@ def main() -> int:
         print(f"Verification failed with {len(errors)} error(s).", file=sys.stderr)
         return 1
 
-    print("[OK] TitaniumOS repository verification passed (JSON policies, GN args, XML manifest, Kconfig, masks/profiles, scripts, Offutt pinning, firewall, PQC, signing key strength, patch SERIES/docs parity, no OTA test overrides).")
+    print("[OK] TitaniumOS repository verification passed (JSON policies, GN args, XML manifest, Kconfig, masks/profiles, scripts, Offutt pinning, firewall, PQC, signing key strength, patch SERIES/docs parity, overlay ebuilds, CI workflows, entd sandbox, no OTA test overrides).")
     return 0
 
 

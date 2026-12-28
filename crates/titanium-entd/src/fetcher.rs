@@ -17,6 +17,9 @@ use thiserror::Error;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TOTAL_FETCH_DURATION: Duration = Duration::from_secs(30);
+const MAX_URL_BYTES: usize = 2048;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_COUNT: usize = 128;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap
 
 #[derive(Debug, Error)]
@@ -53,6 +56,10 @@ pub struct HttpsUrl {
 
 impl HttpsUrl {
     pub fn parse(raw: &str) -> Result<Self, FetchError> {
+        if raw.len() > MAX_URL_BYTES || !raw.is_ascii() || raw.contains('\\') {
+            return Err(FetchError::InvalidUrl(raw.to_string()));
+        }
+
         let rest = raw
             .strip_prefix("https://")
             .ok_or_else(|| FetchError::InvalidUrl(raw.to_string()))?;
@@ -70,11 +77,7 @@ impl HttpsUrl {
             None => (rest, "/".to_string()),
         };
 
-        if authority.is_empty()
-            || authority.contains('@')
-            || authority.contains('\\')
-            || authority.contains('?')
-        {
+        if authority.is_empty() || authority.contains('@') || authority.contains('?') {
             return Err(FetchError::InvalidUrl(raw.to_string()));
         }
 
@@ -82,6 +85,9 @@ impl HttpsUrl {
             let (v6, tail) = after_bracket
                 .split_once(']')
                 .ok_or_else(|| FetchError::InvalidUrl(raw.to_string()))?;
+            if v6.is_empty() {
+                return Err(FetchError::InvalidUrl(raw.to_string()));
+            }
             let port = if tail.is_empty() {
                 443
             } else {
@@ -92,6 +98,9 @@ impl HttpsUrl {
             };
             (v6.to_string(), port)
         } else if let Some((h, p)) = authority.rsplit_once(':') {
+            if h.contains(':') {
+                return Err(FetchError::InvalidUrl(raw.to_string()));
+            }
             let port = p
                 .parse::<u16>()
                 .ok()
@@ -261,9 +270,20 @@ pub fn build_tls13_pinned_config(
     Ok(Arc::new(config))
 }
 
+fn remaining_timeout(deadline: Instant) -> Result<Duration, FetchError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(FetchError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "HTTP fetch exceeded total deadline",
+        )));
+    }
+    Ok(DEFAULT_TIMEOUT.min(deadline.duration_since(now)))
+}
+
 /// Connects to the first reachable socket address returned by DNS resolution so
-/// dual-stack hosts (AAAA + A) and multi-VIP endpoints fail over cleanly.
-fn connect_any_addr(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, FetchError> {
+/// dual-stack hosts (AAAA + A) and multi-VIP endpoints fail over cleanly within `deadline`.
+fn connect_any_addr(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, FetchError> {
     let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(FetchError::Io(std::io::Error::new(
@@ -272,8 +292,17 @@ fn connect_any_addr(host: &str, port: u16, timeout: Duration) -> Result<TcpStrea
         )));
     }
     let mut last_err: Option<std::io::Error> = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
+    for (idx, addr) in addrs.iter().enumerate() {
+        let remaining = remaining_timeout(deadline)?;
+        // Cap per-address wait so a silently unreachable first address (e.g. IPv6 ::1
+        // on an IPv4-only listener on Windows) leaves headroom for remaining candidates.
+        let candidates_left = (addrs.len() - idx) as u32;
+        let fair_share = remaining
+            .checked_div(candidates_left)
+            .unwrap_or(remaining)
+            .max(Duration::from_millis(250))
+            .min(remaining);
+        match TcpStream::connect_timeout(addr, fair_share) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_err = Some(err),
         }
@@ -289,9 +318,11 @@ pub fn fetch_https_get(url: &str, tls_config: Arc<ClientConfig>) -> Result<Vec<u
     let server_name = ServerName::try_from(parsed.host.clone())
         .map_err(|_| FetchError::InvalidServerName(parsed.host.clone()))?;
 
-    let tcp = connect_any_addr(parsed.host.as_str(), parsed.port, DEFAULT_TIMEOUT)?;
-    tcp.set_read_timeout(Some(DEFAULT_TIMEOUT))?;
-    tcp.set_write_timeout(Some(DEFAULT_TIMEOUT))?;
+    let deadline = Instant::now() + MAX_TOTAL_FETCH_DURATION;
+    let tcp = connect_any_addr(parsed.host.as_str(), parsed.port, deadline)?;
+    let rw_timeout = remaining_timeout(deadline)?;
+    tcp.set_read_timeout(Some(rw_timeout))?;
+    tcp.set_write_timeout(Some(rw_timeout))?;
 
     let conn = ClientConnection::new(tls_config, server_name)?;
     let mut stream = StreamOwned::new(conn, tcp);
@@ -301,20 +332,39 @@ pub fn fetch_https_get(url: &str, tls_config: Arc<ClientConfig>) -> Result<Vec<u
         parsed.path_and_query,
         parsed.host_header()
     );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
+    let mut written = 0usize;
+    let req_bytes = req.as_bytes();
+    while written < req_bytes.len() {
+        let timeout = remaining_timeout(deadline)?;
+        stream.sock.set_write_timeout(Some(timeout))?;
+        match stream.write(&req_bytes[written..]) {
+            Ok(0) => {
+                return Err(FetchError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write HTTP request",
+                )));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(FetchError::Io(e)),
+        }
+    }
+    loop {
+        let timeout = remaining_timeout(deadline)?;
+        stream.sock.set_write_timeout(Some(timeout))?;
+        match stream.flush() {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(FetchError::Io(e)),
+        }
+    }
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     let mut saw_unexpected_eof = false;
-    let deadline = Instant::now() + MAX_TOTAL_FETCH_DURATION;
     loop {
-        if Instant::now() > deadline {
-            return Err(FetchError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "HTTP fetch exceeded total deadline",
-            )));
-        }
+        let timeout = remaining_timeout(deadline)?;
+        stream.sock.set_read_timeout(Some(timeout))?;
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -323,6 +373,7 @@ pub fn fetch_https_get(url: &str, tls_config: Arc<ClientConfig>) -> Result<Vec<u
                 }
                 raw.extend_from_slice(&buf[..n]);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             // Only tolerate missing close_notify if a complete Content-Length body arrived.
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 saw_unexpected_eof = true;
@@ -354,10 +405,13 @@ fn parse_http_ok_body_with_meta(raw: &[u8]) -> Result<(Vec<u8>, bool), FetchErro
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or(FetchError::MalformedHttp)?;
+    if header_end > MAX_HEADER_BYTES {
+        return Err(FetchError::MalformedHttp);
+    }
     let headers = std::str::from_utf8(&raw[..header_end]).map_err(|_| FetchError::MalformedHttp)?;
     let mut lines = headers.split("\r\n");
     let status_line = lines.next().ok_or(FetchError::MalformedHttp)?;
-    if status_line.contains('\r') || status_line.contains('\n') {
+    if status_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(FetchError::MalformedHttp);
     }
     let mut status_parts = status_line.split(' ');
@@ -377,8 +431,12 @@ fn parse_http_ok_body_with_meta(raw: &[u8]) -> Result<(Vec<u8>, bool), FetchErro
     }
 
     let mut content_length: Option<usize> = None;
+    let mut header_count = 0usize;
     for line in lines {
-        if line.contains('\r') || line.contains('\n') {
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT
+            || line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
             return Err(FetchError::MalformedHttp);
         }
         let Some((name, val)) = line.split_once(':') else {
@@ -498,7 +556,7 @@ mod tests {
     fn connect_any_addr_succeeds_via_localhost_resolution() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let stream = connect_any_addr("localhost", port, Duration::from_secs(2))
+        let stream = connect_any_addr("localhost", port, Instant::now() + Duration::from_secs(2))
             .expect("localhost resolution should fall back across IPv6/IPv4 addresses");
         drop(stream);
         drop(listener);

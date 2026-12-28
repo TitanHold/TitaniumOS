@@ -5,18 +5,23 @@
 
 use crate::hardening::{enforce_hardening_floor, FloorViolation};
 use serde_json::{Map, Value};
-use std::fs::{self, OpenOptions};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_ATOMIC_TMP_ATTEMPTS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum PolicyWriteError {
     #[error("parent directory missing for policy path: {0}")]
     MissingParent(String),
+    #[error("invalid target filename for atomic write: {0}")]
+    InvalidTarget(String),
     #[error("JSON serialization failed: {0}")]
     Serialize(#[from] serde_json::Error),
     #[error("I/O error writing managed policy: {0}")]
@@ -61,45 +66,94 @@ pub fn merge_policy_layers(layers: &PolicyLayers<'_>) -> MergedPolicy {
     MergedPolicy { policy, violations }
 }
 
-/// Atomically writes managed Chromium policy JSON using temp-file + fsync + rename.
+fn unique_tmp_suffix(path: &Path, seq: u64, attempt: usize) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update((attempt as u64).to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(path.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..8])
+}
+
+/// Atomically writes raw bytes using collision-safe temp file + fsync + rename + dir sync.
 ///
-/// Sets mode `0644` on Unix platforms so `chronos` can read the policy file written by
-/// `titanium-entd` without making it group/world-writable.
-pub fn write_policy_atomic(
+/// Designed to survive PID-1 namespaces (`minijail0 -p`) where leftover `.tmp` files
+/// from prior crashes could share the same PID and sequence counter.
+pub fn write_bytes_atomic(
     path: &Path,
-    policy: &Map<String, Value>,
+    payload: &[u8],
+    unix_mode: u32,
 ) -> Result<(), PolicyWriteError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| PolicyWriteError::MissingParent(path.display().to_string()))?;
 
-    fs::create_dir_all(parent)?;
-
-    let mut payload = serde_json::to_vec_pretty(&Value::Object(policy.clone()))?;
-    payload.push(b'\n');
-
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("90-enterprise.json");
-    let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| PolicyWriteError::InvalidTarget(path.display().to_string()))?;
+
+    if path.is_dir() {
+        return Err(PolicyWriteError::InvalidTarget(path.display().to_string()));
+    }
+
+    fs::create_dir_all(parent)?;
+
+    let mut last_err: Option<io::Error> = None;
+    let mut created: Option<(std::path::PathBuf, File)> = None;
+    for attempt in 0..MAX_ATOMIC_TMP_ATTEMPTS {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let suffix = unique_tmp_suffix(path, seq, attempt);
+        let tmp_path = parent.join(format!(".{file_name}.{suffix}.tmp"));
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(unix_mode);
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+
+        match opts.open(&tmp_path) {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(PolicyWriteError::Io(err)),
+        }
+    }
+
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        PolicyWriteError::Io(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted temporary filename attempts for atomic write",
+            )
+        }))
+    })?;
 
     let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+            file.set_permissions(fs::Permissions::from_mode(unix_mode))?;
         }
 
-        file.write_all(&payload)?;
+        file.write_all(payload)?;
         file.sync_all()?;
         drop(file);
 
@@ -107,6 +161,13 @@ pub fn write_policy_atomic(
         // and Windows (`MoveFileExW` / `SetFileInformationByHandle` with replace-existing),
         // so never delete `path` first (preserving the active policy file on rename failure).
         fs::rename(&tmp_path, path)?;
+
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     })();
 
@@ -116,6 +177,19 @@ pub fn write_policy_atomic(
     }
 
     Ok(())
+}
+
+/// Atomically writes managed Chromium policy JSON using temp-file + fsync + rename.
+///
+/// Sets mode `0644` on Unix platforms so `chronos` can read the policy file written by
+/// `titanium-entd` without making it group/world-writable.
+pub fn write_policy_atomic(
+    path: &Path,
+    policy: &Map<String, Value>,
+) -> Result<(), PolicyWriteError> {
+    let mut payload = serde_json::to_vec_pretty(&Value::Object(policy.clone()))?;
+    payload.push(b'\n');
+    write_bytes_atomic(path, &payload, 0o644)
 }
 
 #[cfg(test)]
