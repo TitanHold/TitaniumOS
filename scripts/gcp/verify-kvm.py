@@ -1234,7 +1234,17 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
-e2fsck -fy "${LOOP}p1" >/dev/null 2>&1 || true
+udevadm settle 2>/dev/null || true
+for _ in $(seq 1 30); do
+  [ -b "${LOOP}p1" ] && break
+  sleep 0.1
+done
+fsck_rc=0
+e2fsck -fy "${LOOP}p1" >/dev/null 2>&1 || fsck_rc=$?
+if [ "$fsck_rc" -gt 2 ]; then
+  echo "e2fsck -fy failed on ${LOOP}p1 with rc=${fsck_rc}" >&2
+  exit "$fsck_rc"
+fi
 mount "${LOOP}p1" "$WORK/s"
 rm -f "$WORK/s/encrypted.block" "$WORK/s/encrypted.key" "$WORK/s/encrypted.needs-finalization"
 sync
