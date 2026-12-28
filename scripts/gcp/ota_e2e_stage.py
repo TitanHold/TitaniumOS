@@ -102,6 +102,36 @@ int main(int argc, char** argv) {
 """
 
 
+def _write_secret_file(path: Path, data: bytes) -> None:
+    """Create a secret file with mode 0600 from creation time."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+    finally:
+        os.close(fd)
+
+
+def _shred_and_unlink(path: Path) -> None:
+    """Best-effort zero-overwrite before unlinking a temporary secret file."""
+    try:
+        if path.is_file():
+            size = path.stat().st_size
+            if size > 0:
+                with open(path, "r+b") as fh:
+                    fh.write(b"\x00" * size)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+    except OSError:
+        pass
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 class MlDsa87CrosSdkSigner:
     """Compile the tiny OpenSSL 3.5 ML-DSA-87 signer binary once inside cros_sdk and reuse it."""
 
@@ -146,8 +176,7 @@ class MlDsa87CrosSdkSigner:
         in_chroot = self._ensure_compiled()
         in_path = self._tmp_dir / "in.bin"
         sig_path = self._tmp_dir / "sig.bin"
-        in_path.write_bytes(self._sk_raw + context + message)
-        os.chmod(in_path, 0o600)
+        _write_secret_file(in_path, self._sk_raw + context + message)
         try:
             run_cmd = (
                 f"/build/amd64-titanium/lib64/ld-linux-x86-64.so.2 "
@@ -158,8 +187,8 @@ class MlDsa87CrosSdkSigner:
             subprocess.run(["cros_sdk", "--", "bash", "-c", run_cmd], cwd=self.cros_root, check=True, capture_output=True)
             return base64.b64encode(sig_path.read_bytes()).decode("ascii")
         finally:
-            in_path.unlink(missing_ok=True)
-            sig_path.unlink(missing_ok=True)
+            _shred_and_unlink(in_path)
+            _shred_and_unlink(sig_path)
 
 
 def sign_mldsa87_raw_in_cros_sdk(cros_root: str, mldsa_key_path: Path, message: bytes, context: bytes) -> str:
@@ -198,23 +227,26 @@ def sign_ed25519_openssl(ed25519_key_path: Path, message: bytes) -> str:
     with tempfile.TemporaryDirectory(prefix="tios-ed25519-") as td:
         os.chmod(td, 0o700)
         key_path = Path(td) / "ed25519.pem"
-        key_path.write_text(_normalize_ed25519_pkcs8_pem(ed25519_key_path.read_text(encoding="utf-8")), encoding="utf-8")
-        os.chmod(key_path, 0o600)
+        key_bytes = _normalize_ed25519_pkcs8_pem(ed25519_key_path.read_text(encoding="utf-8")).encode("utf-8")
+        _write_secret_file(key_path, key_bytes)
         msg_path = Path(td) / "msg.bin"
         sig_path = Path(td) / "sig.bin"
         msg_path.write_bytes(message)
-        subprocess.run(
-            [
-                "openssl", "pkeyutl", "-sign",
-                "-inkey", str(key_path),
-                "-rawin",
-                "-in", str(msg_path),
-                "-out", str(sig_path),
-            ],
-            check=True,
-            capture_output=True,
-        )
-        return base64.b64encode(sig_path.read_bytes()).decode("ascii")
+        try:
+            subprocess.run(
+                [
+                    "openssl", "pkeyutl", "-sign",
+                    "-inkey", str(key_path),
+                    "-rawin",
+                    "-in", str(msg_path),
+                    "-out", str(sig_path),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            return base64.b64encode(sig_path.read_bytes()).decode("ascii")
+        finally:
+            _shred_and_unlink(key_path)
 
 
 def build_offutt_v2_pqc_message(
@@ -380,13 +412,14 @@ def _prepare_offutt_keys(keys_dir: Path) -> tuple[dict[str, Path], Path | None]:
                 raise RuntimeError(f"TITANIUMOS_KEY_PASSPHRASE_FD={fd_val} supplied an empty passphrase.")
             pass_bytes = pass_lines[0]
             pass_file = tmp_dir / "passphrase"
-            pass_file.write_bytes(pass_bytes + b"\n")
-            os.chmod(pass_file, 0o600)
+            _write_secret_file(pass_file, pass_bytes + b"\n")
             passin = f"file:{pass_file}"
         else:
             passin = f"file:{file_val}"
         for k in encrypted:
             out_path = tmp_dir / paths[k].name
+            fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(fd)
             subprocess.run(
                 ["openssl", "pkey", "-in", str(paths[k]), "-passin", passin, "-out", str(out_path)],
                 check=True,
@@ -396,6 +429,9 @@ def _prepare_offutt_keys(keys_dir: Path) -> tuple[dict[str, Path], Path | None]:
             paths[k] = out_path
         return paths, tmp_dir
     except Exception:
+        for p in tmp_dir.iterdir():
+            if p.is_file():
+                _shred_and_unlink(p)
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
 
@@ -973,7 +1009,7 @@ def run_ota_e2e_stage(
     ser_boot1 = str(Path(out_dir) / "serial-ota-boot1.log")
     ser_boot2 = str(Path(out_dir) / "serial-ota-boot2.log")
     qemu_err_log = str(Path(out_dir) / "qemu-ota-stderr.log")
-    tpm_dir = f"/tmp/tios-ota-swtpm-{os.getpid()}"
+    tpm_dir = tempfile.mkdtemp(prefix="tios-ota-swtpm-")
     tpm_s = f"{tpm_dir}/sock"
 
     results: dict[str, object] = {}
@@ -1139,6 +1175,8 @@ def run_ota_e2e_stage(
             if rc_ip2 == 0 and "10.0.2." in ip_out2 and "CURRENT_OP=" in ip_out2:
                 break
             time.sleep(1.5)
+        else:
+            raise RuntimeError("Guest network or update_engine failed to become ready after boot 2")
         agent.run("stop crosdns >/dev/null 2>&1 || true; umount /etc/hosts >/dev/null 2>&1 || umount -l /etc/hosts >/dev/null 2>&1 || true")
         _ensure_guest_offutt_hosts(agent)
 
@@ -1156,6 +1194,8 @@ def run_ota_e2e_stage(
             raise AssertionError(f"Expected post-reboot version {version_n1}, got {ver_after}")
         if max_ep != "5":
             raise AssertionError(f"Expected offutt-max-catalog-epoch == '5' after reboot, got {max_ep!r}")
+        if " V" not in dm_st or " C" in dm_st:
+            raise AssertionError(f"Expected dm-verity vroot status to be verified (' V', not ' C'), got {dm_st.strip()!r}")
         results["slot_after"] = slot_after
         results["version_after"] = ver_after
         results["persisted_max_epoch"] = max_ep
@@ -1198,4 +1238,7 @@ def run_ota_e2e_stage(
             except OSError:
                 pass
         if decrypted_keys_dir is not None:
+            for p in decrypted_keys_dir.iterdir():
+                if p.is_file():
+                    _shred_and_unlink(p)
             shutil.rmtree(decrypted_keys_dir, ignore_errors=True)

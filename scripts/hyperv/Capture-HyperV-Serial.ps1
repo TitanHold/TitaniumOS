@@ -26,6 +26,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if ([string]::IsNullOrWhiteSpace($VmName) -or $VmName -match '[\*\?\[\]]') {
+    throw "Invalid -VmName '$VmName': must be non-empty and must not contain wildcard characters (*, ?, [, ])."
+}
+
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "This script must be run from an elevated (Administrator) PowerShell prompt."

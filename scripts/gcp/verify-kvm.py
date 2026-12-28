@@ -13,6 +13,7 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 from PIL import Image, ImageChops
 
@@ -75,10 +76,15 @@ def qmp(sock: socket.socket, cmd: str, args: dict | None = None):
                 raise RuntimeError(f"QMP error on {cmd}: {msg['error']}")
 
 
-def connect_qmp(sock_path: str, proc: subprocess.Popen | None = None) -> socket.socket:
+def connect_qmp(sock_path: str, proc: subprocess.Popen | None = None, stderr_log: str = "") -> socket.socket:
     for _ in range(60):
         if proc is not None and proc.poll() is not None:
-            err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            if stderr_log and os.path.exists(stderr_log):
+                err = pathlib.Path(stderr_log).read_text(encoding="utf-8", errors="replace")[-2000:]
+            elif proc.stderr:
+                err = proc.stderr.read().decode("utf-8", errors="replace")
+            else:
+                err = ""
             raise RuntimeError(f"QEMU exited prematurely (rc={proc.returncode}) before QMP ready: {err}")
         if os.path.exists(sock_path):
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -472,7 +478,9 @@ def launch_qemu(
                 "tpm-tis,tpmdev=tpm0",
             ]
         )
-    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    stderr_path = f"{serial_log}.qemu.stderr"
+    with open(stderr_path, "ab") as stderr_fh:
+        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_fh)
 
 
 def shutdown_qemu(proc: subprocess.Popen, sock: socket.socket) -> None:
@@ -1286,33 +1294,36 @@ sync
     )
     tpm_proc = None
     tpm_sock = ""
-    tpm_tamper_dir = f"/tmp/tios-swtpm-tamper-{os.getpid()}"
+    tpm_tamper_dir = tempfile.mkdtemp(prefix="tios-swtpm-tamper-") if use_swtpm else ""
     if use_swtpm:
         tpm_sock = f"{tpm_tamper_dir}/swtpm_tamper.sock"
         tpm_proc = start_swtpm(tpm_tamper_dir, tpm_sock)
     proc = launch_qemu(ovmf_code, tamper_vars, tamper_img, "raw", tamper_qmp, tamper_ser, tpm_sock=tpm_sock)
     try:
-        sock = connect_qmp(tamper_qmp, proc=proc)
+        sock = connect_qmp(tamper_qmp, proc=proc, stderr_log=f"{tamper_ser}.qemu.stderr")
         t0 = time.time()
         saw_verity_err = False
         ser_txt = ""
+        verity_re = re.compile(r"verity.*(corrupted|I/O error|eio)|EXT4-fs error|Kernel panic", re.I)
         while time.time() - t0 < 45:
-            if proc.poll() is not None:
+            ser_txt = pathlib.Path(tamper_ser).read_text(errors="replace") if os.path.exists(tamper_ser) else ""
+            if verity_re.search(ser_txt):
                 saw_verity_err = True
                 break
-            ser_txt = pathlib.Path(tamper_ser).read_text(errors="replace") if os.path.exists(tamper_ser) else ""
-            if re.search(r"verity.*(corrupted|I/O error|eio)|EXT4-fs error|Kernel panic", ser_txt, re.I):
-                saw_verity_err = True
+            if proc.poll() is not None:
                 break
             time.sleep(2)
+        if not saw_verity_err and os.path.exists(tamper_ser):
+            ser_txt = pathlib.Path(tamper_ser).read_text(errors="replace")
+            saw_verity_err = bool(verity_re.search(ser_txt))
         shutdown_qemu(proc, sock)
-        return saw_verity_err, ser_txt[-800:] if 'ser_txt' in locals() else ""
+        return saw_verity_err, ser_txt[-800:]
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
         stop_swtpm(tpm_proc)
-        if os.path.isdir(tpm_tamper_dir):
+        if tpm_tamper_dir and os.path.isdir(tpm_tamper_dir):
             shutil.rmtree(tpm_tamper_dir, ignore_errors=True)
         if os.path.exists(tamper_img):
             os.remove(tamper_img)
@@ -1854,6 +1865,8 @@ def run_local_oobe_verify(
         for err in failures:
             print(f"FAIL: {err}")
         return 1
+    with open(pathlib.Path(out_dir) / "encstateful-audit.txt", "a", encoding="utf-8") as fh:
+        fh.write("\nKVM_LOCAL_OOBE_ALL_GATES_PASS\n")
     print("KVM_LOCAL_OOBE_ALL_GATES_PASS")
     return 0
 
@@ -1961,7 +1974,7 @@ def main() -> int:
     qmp3 = f"{workdir}/qmp3.sock"
     ser3 = f"{out_dir}/serial-boot3.log"
 
-    tpm_dir = f"/tmp/tios-swtpm-{os.getpid()}"
+    tpm_dir = tempfile.mkdtemp(prefix="tios-swtpm-")
     tpm_sock12 = f"{tpm_dir}/swtpm12.sock"
     tpm_sock3 = f"{tpm_dir}/swtpm3.sock"
     use_swtpm = bool(args.swtpm or args.profile in ("base", "appliance"))
@@ -2384,6 +2397,8 @@ def main() -> int:
             for err in failures:
                 print(f"FAIL: {err}")
             return 1
+        with open(audit_path, "a", encoding="utf-8") as fh:
+            fh.write("\nKVM_ALL_GATES_PASS\n")
         print("KVM_ALL_GATES_PASS")
         return 0
     finally:

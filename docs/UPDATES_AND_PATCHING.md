@@ -220,7 +220,8 @@ equery-amd64-titanium list '*' > titaniumos-sbom.txt
 1. Validates [scripts/upstream-sources.json](../scripts/upstream-sources.json) schema (`schema_version == 1`), verifies all 7 active and 2 archived (`poll=false`) `upstreams`, verifies all 14 required `cvefeeds`, and asserts HTTPS-only URLs.
 2. Polls every active upstream fork/repo and all 14 CVE/firmware/microcode/hardware-CNA/graphics/hardening feeds.
 3. Clones `linux/security/vulns.git` (sparse checkout for the current year), filters recent CVEs against `excluded_kernel_prefixes`, and tags CVEs matching `enabled_driver_prefixes` in [scripts/hardware-baseline.json](../scripts/hardware-baseline.json) with `[HW-BASELINE]`.
-4. Publishes a Markdown triage summary to `GITHUB_STEP_SUMMARY`.
+4. Publishes a Markdown triage summary (HTML/Markdown-escaped) to `GITHUB_STEP_SUMMARY`, scanning both `{year - 1}` and `{year}` kernel CVE trees in January and capping HTTP feed reads at 2 MiB.
+5. Companion `.github/workflows/codeql.yml` performs CodeQL scanning across `python`, `rust` (`crates/titanium-entd`), and `actions` with least-privilege job-level `permissions:`.
 
 ---
 

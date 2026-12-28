@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -491,6 +492,9 @@ def check_package_masks_and_profiles(errors: list[str]) -> None:
 
 
 def check_shell_scripts(errors: list[str]) -> None:
+    strict = os.environ.get("TITANIUMOS_TEST_STRICT") == "1"
+    if strict and shutil.which("shellcheck") is None:
+        errors.append("Missing required strict-mode tool: shellcheck")
     sh_files = sorted(REPO_ROOT.rglob("*.sh")) + [
         REPO_ROOT
         / "overlay-amd64-titanium/sys-libs/hardened_malloc/files/with-hardened-malloc",
@@ -504,6 +508,8 @@ def check_shell_scripts(errors: list[str]) -> None:
         interp = "sh" if script.name in ("with-hardened-malloc", "autologin-prepare") else "bash"
         interp_path = shutil.which(interp)
         if interp_path is None:
+            if strict:
+                errors.append(f"Missing required strict-mode shell interpreter '{interp}' for {script.relative_to(REPO_ROOT).as_posix()}")
             continue
         rel_script = script.relative_to(REPO_ROOT).as_posix()
         res = subprocess.run([interp_path, "-n", rel_script], cwd=REPO_ROOT, capture_output=True, text=True)
@@ -811,7 +817,13 @@ def check_patch_series_docs(errors: list[str]) -> None:
     for name in on_disk:
         if name not in series:
             errors.append(f"Patch file not listed in SERIES: {name}")
-    numbers = sorted(int(n[:4]) for n in series if n[:4].isdigit())
+    numbers: list[int] = []
+    for n in series:
+        if not re.match(r"^\d{4}-", n):
+            errors.append(f"SERIES patch filename must begin with a 4-digit prefix ('NNNN-'): {n}")
+        else:
+            numbers.append(int(n[:4]))
+    numbers.sort()
     if numbers != list(range(1, len(numbers) + 1)):
         errors.append(f"SERIES patch numbers must be contiguous from 0001 (got {numbers})")
     if not numbers:
@@ -894,7 +906,9 @@ def check_overlay_ebuilds(errors: list[str]) -> None:
             stripped = line.strip()
             if stripped.startswith("#"):
                 continue
-            if not any(tok in stripped for tok in ("doins ", "doexe ", "dosbin ", "cp ")):
+            if not any(
+                tok in stripped for tok in ("doins ", "newins ", "doexe ", "newexe ", "dosbin ", "newsbin ", "cp ")
+            ):
                 continue
             for m in filesdir_ref_re.finditer(stripped):
                 ref = m.group(1).rstrip("/")
@@ -913,11 +927,14 @@ def check_ci_workflows(errors: list[str]) -> None:
         return
     uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
     sha_pin_re = re.compile(r"@([0-9a-f]{40}|[0-9a-f]{64})$")
-    for wf in sorted(wf_dir.glob("*.yml")):
+    wf_files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
+    for wf in wf_files:
         rel = wf.relative_to(REPO_ROOT).as_posix()
         text = wf.read_text(encoding="utf-8")
         if not re.search(r"^permissions:", text, re.MULTILINE):
             errors.append(f"{rel}: missing top-level 'permissions:' declaration")
+        if re.search(r"^\s*permissions:\s*['\"]?write-all['\"]?\s*(?:#.*)?$", text, re.MULTILINE | re.IGNORECASE):
+            errors.append(f"{rel}: forbidden broad 'permissions: write-all' declaration")
         for lineno, line in enumerate(text.splitlines(), 1):
             m = uses_re.match(line)
             if not m:

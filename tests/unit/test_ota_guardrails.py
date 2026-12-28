@@ -126,12 +126,15 @@ class RootfsCheckTests(unittest.TestCase):
         self.assertEqual(check.scan_rootfs(self.root), [])
 
     @unittest.skipUnless(STRICT or _can_symlink(), "os.symlink requires symlink privilege on Windows")
-    def test_dangling_and_looping_links_are_ignored_not_crashing(self) -> None:
+    def test_dangling_and_looping_links_fail_closed_without_crashing(self) -> None:
         store = self.root / "etc/ssl/certs"
         os.symlink("/does/not/exist.pem", store / "dangling.0")
         os.symlink("loop-b", store / "loop-a")
         os.symlink("loop-a", store / "loop-b")
-        self.assertEqual(check.scan_rootfs(self.root), [])
+        problems = check.scan_rootfs(self.root)
+        self.assertEqual(len(problems), 3, problems)
+        for p in problems:
+            self.assertIn("failing closed", p)
 
     @unittest.skipUnless(STRICT or _can_symlink(), "os.symlink requires symlink privilege on Windows")
     def test_absolute_symlink_ca_dir_resolves_inside_rootfs(self) -> None:
@@ -332,6 +335,10 @@ class VerifyKvmSnippetTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 os.chmod(rebrand, 0o755)
+                (rootfs / "usr/share/titaniumos/hardening").mkdir(parents=True)
+                hardening = rootfs / "usr/share/titaniumos/hardening/harden_rootfs_inits.sh"
+                hardening.write_text("#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n", encoding="utf-8")
+                os.chmod(hardening, 0o755)
                 (rootfs / "etc/lsb-release").write_text(
                     "CHROMEOS_RELEASE_NAME=Chromium OS\nCHROMEOS_RELEASE_VERSION=16913.0.0\n",
                     encoding="utf-8",

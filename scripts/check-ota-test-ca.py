@@ -100,7 +100,8 @@ def scan_ca_store(root: Path, fingerprints: set[str]) -> list[str]:
             dir_rel, resolved_dir = stack.pop()
             try:
                 dir_stat = resolved_dir.stat()
-            except OSError:
+            except OSError as exc:
+                problems.append(f"{dir_rel}: cannot stat CA store directory ({exc}); failing closed")
                 continue
             dir_id = (dir_stat.st_dev, dir_stat.st_ino)
             if dir_id in visited_dirs:
@@ -109,14 +110,18 @@ def scan_ca_store(root: Path, fingerprints: set[str]) -> list[str]:
 
             try:
                 names = sorted(os.listdir(resolved_dir))
-            except OSError:
+            except OSError as exc:
+                problems.append(f"{dir_rel}: cannot list CA store directory ({exc}); failing closed")
                 continue
 
             subdirs: list[tuple[PurePosixPath, Path]] = []
             for name in names:
                 rel = dir_rel / name
+                raw_entry = resolved_dir / name
                 target = resolve_in_root(root, rel)
                 if target is None:
+                    if raw_entry.is_symlink():
+                        problems.append(f"{rel}: unresolved or looping symlink inside CA store; failing closed")
                     continue
                 if target.is_dir():
                     subdirs.append((rel, target))
@@ -125,14 +130,19 @@ def scan_ca_store(root: Path, fingerprints: set[str]) -> list[str]:
                     continue
                 try:
                     file_size = target.stat().st_size
-                except OSError:
+                except OSError as exc:
+                    problems.append(f"{rel}: cannot stat certificate file ({exc}); failing closed")
                     continue
                 if file_size > MAX_CERT_FILE_BYTES:
                     problems.append(
                         f"{rel}: certificate file larger than {MAX_CERT_FILE_BYTES} bytes; refusing to trust it unchecked"
                     )
                     continue
-                data = target.read_bytes()
+                try:
+                    data = target.read_bytes()
+                except OSError as exc:
+                    problems.append(f"{rel}: cannot read certificate file ({exc}); failing closed")
+                    continue
                 if marker in data:
                     problems.append(f"{rel}: contains the OTA test CA name '{TEST_CA_COMMON_NAME}'")
                     continue
@@ -177,7 +187,7 @@ def scan_test_helpers(root: Path) -> list[str]:
 
 def scan_rootfs(root: Path, fingerprints: set[str] | None = None) -> list[str]:
     """Return every OTA test override found under `root` (empty list means clean)."""
-    fps = {fp.lower().replace(":", "") for fp in (fingerprints or set())}
+    fps = {fp.strip().lower().replace(":", "") for fp in (fingerprints or set())}
     return scan_ca_store(root, fps) + scan_hosts(root) + scan_test_helpers(root)
 
 

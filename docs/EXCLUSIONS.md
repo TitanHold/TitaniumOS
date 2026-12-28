@@ -8,7 +8,8 @@ TitaniumOS aggressively reduces ChromiumOS (`amd64-generic`) attack surface by d
 - **Masked in `profiles/base/package.mask`**:
   - `crash-reporter`, `google-breakpad`, `rlz`, `feedback`
   - `missive` (encrypted telemetry reporting queue), `featured` (Google Finch A/B flags), `private_computing` (PSM active-device pings), `drivefs` (Google Drive FUSE), `ml`, `odml`, `federated-service`
-  - `authpolicyd`, `smbprovider`, `smbfs` (Active Directory / Kerberos / SMB/CIFS attack surface)
+  - `authpolicyd`, `smbprovider`, `smbfs`, `kerberos`, `mit-krb5`, `samba` (Active Directory / Kerberos / SMB/CIFS attack surface)
+  - `userfeedback` (in addition to `feedback`)
   - `oobe_config`, `rmad` (enterprise forced re-enrollment & Chromebook RMA shims)
   - `diagnostics`, `hiberman` (unused since `CONFIG_HIBERNATION` is off)
   - `p2p`, `net-dns/avahi` (LAN broadcast discovery & P2P update listeners)
@@ -16,7 +17,7 @@ TitaniumOS aggressively reduces ChromiumOS (`amd64-generic`) attack surface by d
   - `modemmanager`, `hermes` (WWAN cellular daemons)
   - `rar2fs`, `fuse-zip`, `avfs` (automatic archive FUSE parsing on untrusted media)
 - **Network & Time De-Googling (`0005-degoogle-captive-portal-and-time.patch` + `chrony-nts.conf`)**:
-  - Disables `shill` captive portal probes and Google `tlsdate` probing, replacing time sync with NTS-authenticated `chrony` (`time.cloudflare.com`, `nts.netnod.se`).
+  - Disables `shill` captive portal probes and Google `tlsdate` probing, replacing time sync with NTS-authenticated `chrony` (`time.cloudflare.com`, `nts.netnod.se`, `ptbtime1.ptb.de`, `minsources 2`).
 
 ### 2. High-CVE Chromium & Ash Subsystems (`gn/chromium-titanium.args`)
 - `pdf_enable_v8 = false` & `pdf_enable_xfa = false` — removes PDFium JavaScript/XFA parsing while retaining static PDF viewing.
