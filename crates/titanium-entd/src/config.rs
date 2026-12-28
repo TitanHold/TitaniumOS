@@ -71,6 +71,12 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub policy_url: Option<String>,
     #[serde(default)]
+    pub actions_url: Option<String>,
+    #[serde(default)]
+    pub ack_base_url: Option<String>,
+    #[serde(default)]
+    pub syslog_tls_host: Option<String>,
+    #[serde(default)]
     pub org_tls_ca_pem_sha256: Option<String>,
     #[serde(default)]
     pub org_ed25519_key_id: Option<String>,
@@ -79,6 +85,7 @@ pub struct DaemonConfig {
 }
 
 /// Outcome of the daemon startup gate before opening any socket or timer.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartupDecision {
     /// Exit cleanly with status 0: zero sockets, zero outbound network, zero timers.

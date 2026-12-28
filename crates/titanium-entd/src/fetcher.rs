@@ -1,6 +1,8 @@
 //! Static `Tier A` HTTPS fetcher using pure-Rust `rustls` with TLS 1.3 and
 //! pinned organization CA SHA-256 fingerprint verification.
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
@@ -44,6 +46,8 @@ pub enum FetchError {
     HttpStatus(u16),
     #[error("HTTP response exceeded maximum allowed size ({0} bytes)")]
     ResponseTooLarge(usize),
+    #[error("invalid PEM certificate: {0}")]
+    InvalidPem(&'static str),
 }
 
 /// Parsed HTTPS URL components (no redirects, no plaintext HTTP, no credentials).
@@ -283,7 +287,11 @@ fn remaining_timeout(deadline: Instant) -> Result<Duration, FetchError> {
 
 /// Connects to the first reachable socket address returned by DNS resolution so
 /// dual-stack hosts (AAAA + A) and multi-VIP endpoints fail over cleanly within `deadline`.
-fn connect_any_addr(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, FetchError> {
+pub(crate) fn connect_any_addr(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<TcpStream, FetchError> {
     let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(FetchError::Io(std::io::Error::new(
@@ -312,8 +320,77 @@ fn connect_any_addr(host: &str, port: u16, deadline: Instant) -> Result<TcpStrea
     })))
 }
 
+/// Decodes the first X.509 certificate block from PEM text into DER bytes.
+///
+/// Rejects private key material so callers can never confuse key and CA files.
+pub fn parse_pem_cert_der(pem: &str) -> Result<CertificateDer<'static>, FetchError> {
+    if pem.contains("PRIVATE KEY") {
+        return Err(FetchError::InvalidPem("private key material rejected"));
+    }
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let start = pem
+        .find(BEGIN)
+        .ok_or(FetchError::InvalidPem("missing BEGIN CERTIFICATE marker"))?;
+    let rest = &pem[start + BEGIN.len()..];
+    let end = rest
+        .find(END)
+        .ok_or(FetchError::InvalidPem("missing END CERTIFICATE marker"))?;
+    let b64_compact: String = rest[..end]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if b64_compact.is_empty() {
+        return Err(FetchError::InvalidPem("empty certificate block"));
+    }
+    let der = BASE64
+        .decode(&b64_compact)
+        .map_err(|_| FetchError::InvalidPem("invalid base64 in PEM block"))?;
+    Ok(CertificateDer::from(der))
+}
+
 /// Performs a bounded HTTP/1.1 `GET` over TLS 1.3 using the pinned org CA config.
 pub fn fetch_https_get(url: &str, tls_config: Arc<ClientConfig>) -> Result<Vec<u8>, FetchError> {
+    fetch_https_request("GET", url, tls_config, None, None)
+}
+
+/// Performs a bounded HTTP/1.1 `POST` with `application/json` body over pinned TLS 1.3.
+pub fn fetch_https_post_json(
+    url: &str,
+    tls_config: Arc<ClientConfig>,
+    json_body: &[u8],
+) -> Result<Vec<u8>, FetchError> {
+    fetch_https_request(
+        "POST",
+        url,
+        tls_config,
+        Some("application/json"),
+        Some(json_body),
+    )
+}
+
+/// Performs a bounded HTTP/1.1 `POST` with `application/x-www-form-urlencoded` body over pinned TLS 1.3.
+pub fn fetch_https_post_form(
+    url: &str,
+    tls_config: Arc<ClientConfig>,
+    form_body: &[u8],
+) -> Result<Vec<u8>, FetchError> {
+    fetch_https_request(
+        "POST",
+        url,
+        tls_config,
+        Some("application/x-www-form-urlencoded"),
+        Some(form_body),
+    )
+}
+
+fn fetch_https_request(
+    method: &str,
+    url: &str,
+    tls_config: Arc<ClientConfig>,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<Vec<u8>, FetchError> {
     let parsed = HttpsUrl::parse(url)?;
     let server_name = ServerName::try_from(parsed.host.clone())
         .map_err(|_| FetchError::InvalidServerName(parsed.host.clone()))?;
@@ -327,13 +404,26 @@ pub fn fetch_https_get(url: &str, tls_config: Arc<ClientConfig>) -> Result<Vec<u
     let conn = ClientConnection::new(tls_config, server_name)?;
     let mut stream = StreamOwned::new(conn, tcp);
 
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: titanium-entd/0.1\r\n\r\n",
+    let mut req = format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: titanium-entd/0.1\r\n",
         parsed.path_and_query,
         parsed.host_header()
     );
+    if let Some(payload) = body {
+        let ct = content_type.unwrap_or("application/octet-stream");
+        req.push_str(&format!(
+            "Content-Type: {ct}\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
+    }
+    req.push_str("\r\n");
+
+    let mut req_bytes = req.into_bytes();
+    if let Some(payload) = body {
+        req_bytes.extend_from_slice(payload);
+    }
+
     let mut written = 0usize;
-    let req_bytes = req.as_bytes();
     while written < req_bytes.len() {
         let timeout = remaining_timeout(deadline)?;
         stream.sock.set_write_timeout(Some(timeout))?;
@@ -383,14 +473,14 @@ pub fn fetch_https_get(url: &str, tls_config: Arc<ClientConfig>) -> Result<Vec<u
         }
     }
 
-    let (body, has_content_length) = parse_http_ok_body_with_meta(&raw)?;
+    let (resp_body, has_content_length) = parse_http_ok_body_with_meta(&raw)?;
     if saw_unexpected_eof && !has_content_length {
         return Err(FetchError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "TLS stream closed without close_notify and no Content-Length header",
         )));
     }
-    Ok(body)
+    Ok(resp_body)
 }
 
 /// Parses an HTTP/1.1 response and returns the body strictly when status is `200`,
