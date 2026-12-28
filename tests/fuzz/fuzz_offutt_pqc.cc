@@ -42,6 +42,20 @@ constexpr size_t kOffuttMaxFieldBytes = 255;
 constexpr size_t kMlDsa87PublicKeyBytes = 2592;
 constexpr size_t kMlDsa87SignatureBytes = 4627;
 
+std::string TrimAscii(const std::string &s) {
+    size_t start = 0;
+    while (start < s.size() &&
+           (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        start++;
+    }
+    size_t end = s.size();
+    while (end > start &&
+           (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        end--;
+    }
+    return s.substr(start, end - start);
+}
+
 bool IsAllowedOffuttUpdateUrl(const std::string &update_url) {
     return update_url.rfind("https://offutt.ca/", 0) == 0;
 }
@@ -128,20 +142,6 @@ bool IsAllowedOffuttUrlWithMirror(const std::string &url,
     }
     std::string mirror = LoadVerifiedEnterpriseMirrorUrlSimulated(conf_present, conf_text, now_epoch);
     return !mirror.empty() && url.rfind(mirror, 0) == 0;
-}
-
-std::string TrimAscii(const std::string &s) {
-    size_t start = 0;
-    while (start < s.size() &&
-           (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
-        start++;
-    }
-    size_t end = s.size();
-    while (end > start &&
-           (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
-        end--;
-    }
-    return s.substr(start, end - start);
 }
 
 bool ShouldRequireOffuttPqcSimulated(bool conf_present, const std::string &conf_text) {
