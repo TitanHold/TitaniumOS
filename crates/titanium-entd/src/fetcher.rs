@@ -22,7 +22,7 @@ const MAX_TOTAL_FETCH_DURATION: Duration = Duration::from_secs(30);
 const MAX_URL_BYTES: usize = 2048;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADER_COUNT: usize = 128;
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap
+pub(crate) const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap
 
 #[derive(Debug, Error)]
 pub enum FetchError {

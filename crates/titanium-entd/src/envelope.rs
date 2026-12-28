@@ -653,7 +653,7 @@ impl<T: Serialize> Serialize for SignedEnvelope<T> {
 
 /// JSON value deserializer that strictly rejects duplicate object keys at any nesting depth
 /// and enforces `MAX_JSON_DEPTH` to prevent stack exhaustion from hostile payloads.
-struct NoDupJsonValue(serde_json::Value);
+pub(crate) struct NoDupJsonValue(pub(crate) serde_json::Value);
 
 fn parse_no_dup_value<'de, D>(
     deserializer: D,
@@ -765,7 +765,7 @@ impl<'de> Deserialize<'de> for NoDupJsonValue {
     where
         D: Deserializer<'de>,
     {
-        parse_no_dup_value(deserializer, 0).map(NoDupJsonValue)
+        parse_no_dup_value(deserializer, 1).map(NoDupJsonValue)
     }
 }
 

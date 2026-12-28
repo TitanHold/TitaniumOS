@@ -218,22 +218,23 @@ fn encode_ber_int(val: i32) -> Vec<u8> {
     encode_ber_tlv(0x02, &bytes[start..])
 }
 
-/// Encodes an LDAPv3 Simple BindRequest (`APPLICATION 0`).
+/// Encodes an LDAPv3 Simple BindRequest (`APPLICATION 0`) into a `Zeroizing` buffer.
 #[must_use]
 pub fn encode_simple_bind_request(
     msg_id: i32,
     bind_dn: &str,
     password: &Zeroizing<String>,
-) -> Vec<u8> {
-    let mut bind_body = Vec::new();
+) -> Zeroizing<Vec<u8>> {
+    let cred_tlv = Zeroizing::new(encode_ber_tlv(0x80, password.as_bytes()));
+    let mut bind_body = Zeroizing::new(Vec::new());
     bind_body.extend_from_slice(&encode_ber_int(3)); // LDAPv3
     bind_body.extend_from_slice(&encode_ber_tlv(0x04, bind_dn.as_bytes()));
-    bind_body.extend_from_slice(&encode_ber_tlv(0x80, password.as_bytes())); // simple auth
-    let bind_req = encode_ber_tlv(0x60, &bind_body);
+    bind_body.extend_from_slice(&cred_tlv); // simple auth
+    let bind_req = Zeroizing::new(encode_ber_tlv(0x60, &bind_body));
 
-    let mut msg_body = encode_ber_int(msg_id);
+    let mut msg_body = Zeroizing::new(encode_ber_int(msg_id));
     msg_body.extend_from_slice(&bind_req);
-    encode_ber_tlv(0x30, &msg_body)
+    Zeroizing::new(encode_ber_tlv(0x30, &msg_body))
 }
 
 /// Encodes an LDAPv3 UnbindRequest (`APPLICATION 2`).
@@ -455,6 +456,9 @@ pub fn authenticate_and_resolve_groups(
     ad_account_state: Option<&AdAccountState>,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>, LdapsError> {
+    if bind_dn.trim().is_empty() || password.is_empty() {
+        return Err(LdapsError::BindRejected(49));
+    }
     if endpoints.is_empty() {
         return Err(LdapsError::AllEndpointsFailed(
             "no endpoints configured".into(),

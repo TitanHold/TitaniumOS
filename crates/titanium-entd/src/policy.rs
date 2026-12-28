@@ -5,7 +5,8 @@
 
 use crate::envelope::{AuthPolicy, NetworkOncPolicy, OffuttPolicy, PolicyPayload, TelemetryPolicy};
 use crate::hardening::{enforce_hardening_floor, FloorViolation};
-use crate::usbguard::{render_usbguard_dropin, UsbGuardRuleError};
+use crate::usbguard::{render_usbguard_dropin, validate_usbguard_rule, UsbGuardRuleError};
+use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -168,6 +169,8 @@ pub struct EffectiveEnterprisePolicy {
     pub auth: AuthPolicy,
     pub network_onc: NetworkOncPolicy,
     pub offutt: OffuttPolicy,
+    /// Expiry of the matched bundle(s) carrying `offutt.mirror_url` (minimum across matched bundles).
+    pub offutt_expires_at: Option<DateTime<Utc>>,
     pub telemetry: TelemetryPolicy,
     pub usbguard_rules: Vec<String>,
     pub usbguard_dropin: String,
@@ -268,7 +271,7 @@ pub fn resolve_and_merge_policy_bundles(
         return Err(PolicyMergeError::NoMatchingBundles);
     }
 
-    matched.sort_by_key(|(sa, _)| sa.sort_key());
+    matched.sort_by_key(|(sa, bundle)| (sa.sort_key(), bundle.policy_epoch));
 
     let mut browser_raw = Map::new();
     let mut applied_scopes = Vec::new();
@@ -277,6 +280,7 @@ pub fn resolve_and_merge_policy_bundles(
     let mut auth = first.auth.clone();
     let mut network_onc = first.network_onc.clone();
     let mut offutt = first.offutt.clone();
+    let mut offutt_expires_at = first.offutt.mirror_url.as_ref().map(|_| first.expires_at);
     let mut telemetry = first.telemetry.clone();
     let mut usb_seen = BTreeSet::new();
     let mut usb_rules = Vec::new();
@@ -289,7 +293,7 @@ pub fn resolve_and_merge_policy_bundles(
         }
         if idx > 0 {
             // Security-monotonic auth bounds: password/PIN floors can only tighten (max),
-            // idle lock tightens to smallest non-zero timeout.
+            // PIN unlock can only tighten (AND), idle lock tightens to smallest non-zero timeout.
             auth.session_modes_allowed = bundle.auth.session_modes_allowed.clone();
             auth.offline_lease_ttl_hours = auth
                 .offline_lease_ttl_hours
@@ -297,7 +301,7 @@ pub fn resolve_and_merge_policy_bundles(
             auth.min_password_length = auth
                 .min_password_length
                 .max(bundle.auth.min_password_length);
-            auth.allow_pin_unlock = bundle.auth.allow_pin_unlock;
+            auth.allow_pin_unlock &= bundle.auth.allow_pin_unlock;
             auth.pin_min_length = auth.pin_min_length.max(bundle.auth.pin_min_length);
             auth.idle_lock_seconds = match (auth.idle_lock_seconds, bundle.auth.idle_lock_seconds) {
                 (0, b) => b,
@@ -316,11 +320,18 @@ pub fn resolve_and_merge_policy_bundles(
             network_onc = bundle.network_onc.clone();
             offutt = bundle.offutt.clone();
             offutt.min_allowed_version = raised_min;
+            if bundle.offutt.mirror_url.is_some() {
+                offutt_expires_at = Some(match offutt_expires_at {
+                    Some(prev) => prev.min(bundle.expires_at),
+                    None => bundle.expires_at,
+                });
+            }
             telemetry = bundle.telemetry.clone();
         }
         for rule in &bundle.usbguard_allowlist_rules {
-            if usb_seen.insert(rule.clone()) {
-                usb_rules.push(rule.clone());
+            let normalized = validate_usbguard_rule(rule)?;
+            if usb_seen.insert(normalized.clone()) {
+                usb_rules.push(normalized);
             }
         }
     }
@@ -337,6 +348,7 @@ pub fn resolve_and_merge_policy_bundles(
         auth,
         network_onc,
         offutt,
+        offutt_expires_at,
         telemetry,
         usbguard_rules: usb_rules,
         usbguard_dropin,

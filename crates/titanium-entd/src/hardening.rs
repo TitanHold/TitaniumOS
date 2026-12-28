@@ -60,6 +60,14 @@ pub fn immutable_floor_entries() -> BTreeMap<&'static str, Value> {
     );
     floor.insert("CrashReportingEnabled", json!(false));
     floor.insert("RlzEnabled", json!(false));
+    floor.insert("ChromeVariations", json!(2));
+    floor.insert("SSLErrorOverrideAllowed", json!(false));
+    floor.insert("EnableSha1ForLocalAnchors", json!(false));
+    floor.insert("CloudProfileReportingEnabled", json!(false));
+    floor.insert("HeartbeatEnabled", json!(false));
+    floor.insert("LogUploadEnabled", json!(false));
+    floor.insert("SystemLogUploadEnabled", json!(false));
+    floor.insert("HttpAllowlist", json!([]));
     // Cryptohome recovery escrow block
     floor.insert("CryptohomeRecoveryEnabled", json!(false));
     floor.insert("RecoveryFactorBehavior", json!("not_allowed"));
@@ -237,9 +245,23 @@ fn extension_sources_violation_reason(value: &Value) -> Option<&'static str> {
             );
         }
         let rest = &pattern["https://".len()..];
-        let host = rest.split('/').next().unwrap_or("");
-        if host.is_empty() || host == "*" || host == "*.*" {
-            return Some("ExtensionInstallSources rejects global wildcard host patterns");
+        let authority = rest.split('/').next().unwrap_or("");
+        let host = if let Some(after) = authority.strip_prefix('[') {
+            after.split_once(']').map(|(v6, _)| v6).unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        let is_tld_wildcard = host.starts_with("*.") && host.matches('.').count() == 1;
+        if host.is_empty()
+            || host == "*"
+            || host == "*.*"
+            || host == "**"
+            || host.contains("**")
+            || is_tld_wildcard
+        {
+            return Some(
+                "ExtensionInstallSources rejects global or TLD-only wildcard host patterns",
+            );
         }
     }
     None
@@ -268,6 +290,15 @@ fn extension_settings_violation_reason(value: &Value) -> Option<&'static str> {
                         return Some(
                             "ExtensionSettings['*'].installation_mode cannot weaken default-deny extension blocking",
                         );
+                    }
+                } else if k.eq_ignore_ascii_case("install_sources") {
+                    if k != "install_sources" {
+                        return Some(
+                            "non-canonical case variant of ExtensionSettings['*'].install_sources is rejected",
+                        );
+                    }
+                    if let Some(reason) = extension_sources_violation_reason(v) {
+                        return Some(reason);
                     }
                 } else if k.eq_ignore_ascii_case("allowed_types")
                     || k.eq_ignore_ascii_case("update_url")
@@ -322,6 +353,38 @@ fn extension_settings_violation_reason(value: &Value) -> Option<&'static str> {
 /// Validates `DnsOverHttpsMode` so enterprise policy cannot disable DoH (`"off"`).
 fn is_valid_doh_mode(value: &Value) -> bool {
     matches!(value.as_str(), Some("secure" | "automatic"))
+}
+
+/// Validates `DnsOverHttpsTemplates` so every template uses HTTPS with a non-empty host.
+fn doh_templates_violation_reason(value: &Value) -> Option<&'static str> {
+    let Some(raw) = value.as_str() else {
+        return Some("DnsOverHttpsTemplates must be a string of https:// URI templates");
+    };
+    if raw.trim().is_empty() {
+        return Some("DnsOverHttpsTemplates must not be empty");
+    }
+    for tmpl in raw.split_whitespace() {
+        let Some(rest) = tmpl.strip_prefix("https://") else {
+            return Some("DnsOverHttpsTemplates entries must start with https://");
+        };
+        if !tmpl.is_ascii()
+            || tmpl
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '@' | '\\'))
+        {
+            return Some("DnsOverHttpsTemplates contains invalid characters");
+        }
+        let authority = rest.split('/').next().unwrap_or("");
+        let host = if let Some(after) = authority.strip_prefix('[') {
+            after.split_once(']').map(|(v6, _)| v6).unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        if host.is_empty() || host.contains('*') {
+            return Some("DnsOverHttpsTemplates entry missing valid host");
+        }
+    }
+    None
 }
 
 /// Strictly inspects a candidate policy object and returns all floor violations
@@ -380,6 +443,38 @@ pub fn collect_violations(policy: &Map<String, Value>) -> Vec<FloorViolation> {
                     reason: "DnsOverHttpsMode cannot be weakened below 'automatic'/'secure'",
                 });
             }
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("DnsOverHttpsTemplates") {
+            if key != "DnsOverHttpsTemplates" {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!(null).to_string(),
+                    reason: "non-canonical case variant of DnsOverHttpsTemplates is rejected",
+                });
+            } else if let Some(reason) = doh_templates_violation_reason(value) {
+                violations.push(FloorViolation {
+                    key: key.clone(),
+                    attempted: value.to_string(),
+                    enforced: json!(null).to_string(),
+                    reason,
+                });
+            }
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("SSLErrorOverrideAllowedForOrigins")
+            || key.eq_ignore_ascii_case("CloudManagementEnrollmentToken")
+            || key.eq_ignore_ascii_case("CloudManagementEnrollmentMandatory")
+        {
+            violations.push(FloorViolation {
+                key: key.clone(),
+                attempted: value.to_string(),
+                enforced: json!(null).to_string(),
+                reason: "SSL error overrides and Google cloud enrollment tokens are blocked",
+            });
             continue;
         }
 

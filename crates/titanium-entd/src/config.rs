@@ -2,7 +2,7 @@
 
 use crate::policy::{write_bytes_atomic, PolicyWriteError};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
 use thiserror::Error;
@@ -159,20 +159,34 @@ impl DaemonConfig {
     }
 }
 
-enum ReadBoundedError {
+pub(crate) enum ReadBoundedError {
     NotFound,
     TooLarge,
     Io(io::Error),
 }
 
-fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadBoundedError> {
-    let file = match File::open(path) {
+pub(crate) fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadBoundedError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // libc::O_NOFOLLOW | libc::O_NONBLOCK avoids symlink following and FIFO blocking.
+        opts.custom_flags(0o400000 | 0o4000);
+    }
+    let file = match opts.open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(ReadBoundedError::NotFound)
         }
         Err(err) => return Err(ReadBoundedError::Io(err)),
     };
+    if !file.metadata().map_err(ReadBoundedError::Io)?.is_file() {
+        return Err(ReadBoundedError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to read non-regular file",
+        )));
+    }
     let mut buf = Vec::new();
     let mut limited = file.take((max_bytes as u64).saturating_add(1));
     limited
@@ -185,7 +199,7 @@ fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ReadBoundedErr
 }
 
 /// Persistent monotonic anti-rollback/anti-replay state stored under
-/// `/var/lib/titaniumos-ent/state.json` (mode `0600`).
+/// `/var/lib/titaniumos-ent/state/state.json` (mode `0600`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DaemonState {
     #[serde(default)]
@@ -198,6 +212,8 @@ pub struct DaemonState {
     pub last_enroll_epoch: u64,
     #[serde(default)]
     pub last_policy_epoch: u64,
+    #[serde(default)]
+    pub last_policy_epochs_by_scope: BTreeMap<String, u64>,
     #[serde(default)]
     pub last_action_seq: u64,
 }
@@ -234,6 +250,25 @@ impl DaemonState {
             });
         }
         self.last_policy_epoch = candidate;
+        Ok(())
+    }
+
+    /// Monotonically advances `last_policy_epoch` for a given scope (allows equal epoch).
+    pub fn advance_scope_policy_epoch(
+        &mut self,
+        scope: &str,
+        candidate: u64,
+    ) -> Result<(), StateError> {
+        let current = self
+            .last_policy_epochs_by_scope
+            .get(scope)
+            .copied()
+            .unwrap_or(0);
+        if candidate < current {
+            return Err(StateError::EpochRegression { current, candidate });
+        }
+        self.last_policy_epochs_by_scope
+            .insert(scope.to_string(), candidate);
         Ok(())
     }
 

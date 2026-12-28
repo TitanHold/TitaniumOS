@@ -5,8 +5,10 @@
 //! for consumption by a privileged D-Bus bridge (`session_manager` / `update_engine` / `powerd`).
 
 use crate::actions::{ActionExecutor, ActionStatus};
-use crate::envelope::PolicyPayload;
+use crate::envelope::{OffuttPolicy, PolicyPayload};
+use crate::fetcher::HttpsUrl;
 use crate::policy::write_bytes_atomic;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -57,25 +59,29 @@ impl RuntimePaths {
         let mut paths = Self::from_roots(
             Path::new("/var/lib/titaniumos-ent"),
             Path::new("/run/titaniumos"),
-            PathBuf::from("/etc/usbguard/rules.d/90-enterprise.conf"),
+            PathBuf::from("/run/titaniumos/usbguard/90-enterprise.conf"),
         );
         paths.enrolled_config_path = enrolled_config_path;
+        paths.state_path = PathBuf::from("/var/lib/titaniumos-ent/state/state.json");
         paths
     }
 }
 
-/// Renders `/run/titaniumos/offutt/enterprise-mirror.conf` consumed by
-/// `PATCH-OTA-MIRROR` in `0002-update-engine-offutt-pinning.patch`.
-///
-/// Returns `None` if `mirror_url` is absent or fails strict `https://` validation.
-#[must_use]
-pub fn render_enterprise_mirror_conf(policy: &PolicyPayload) -> Option<String> {
-    let raw_url = policy.offutt.mirror_url.as_deref()?;
-    if !raw_url.starts_with("https://")
-        || raw_url.len() > 512
+/// Validates and normalizes an enterprise mirror URL to match `PATCH-OTA-MIRROR`.
+fn normalize_enterprise_mirror_url(raw_url: &str) -> Option<String> {
+    if raw_url.len() > 512
+        || !raw_url.is_ascii()
         || raw_url
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '?' | '#' | '\\'))
+    {
+        return None;
+    }
+    let parsed = HttpsUrl::parse(raw_url).ok()?;
+    if parsed.host.is_empty()
+        || parsed.host.starts_with('.')
+        || parsed.host.ends_with('.')
+        || parsed.host.contains("..")
     {
         return None;
     }
@@ -84,8 +90,39 @@ pub fn render_enterprise_mirror_conf(policy: &PolicyPayload) -> Option<String> {
     } else {
         format!("{raw_url}/")
     };
-    let expires_epoch = policy.expires_at.timestamp();
+    if normalized.len() > 512
+        || normalized.contains("/../")
+        || normalized.ends_with("/..")
+        || !normalized.starts_with("https://")
+    {
+        return None;
+    }
+    let rest = &normalized["https://".len()..];
+    if rest.find('/').is_none_or(|idx| idx == 0) {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Renders `/run/titaniumos/offutt/enterprise-mirror.conf` from an effective merged
+/// `OffuttPolicy` and its bound expiry/epoch.
+#[must_use]
+pub fn render_enterprise_mirror_conf_effective(
+    offutt: &OffuttPolicy,
+    expires_at: DateTime<Utc>,
+    policy_epoch: u64,
+) -> Option<String> {
+    let raw_url = offutt.mirror_url.as_deref()?;
+    let normalized = normalize_enterprise_mirror_url(raw_url)?;
+    let expires_epoch = expires_at.timestamp();
     if expires_epoch <= 0 {
+        return None;
+    }
+    if !offutt
+        .channel
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
         return None;
     }
 
@@ -94,16 +131,25 @@ pub fn render_enterprise_mirror_conf(policy: &PolicyPayload) -> Option<String> {
          ENTERPRISE_MIRROR_VERIFIED=true\n\
          OFFUTT_MIRROR_URL={normalized}\n\
          OFFUTT_MIRROR_EXPIRES_EPOCH={expires_epoch}\n\
-         OFFUTT_POLICY_EPOCH={}\n\
+         OFFUTT_POLICY_EPOCH={policy_epoch}\n\
          OFFUTT_CHANNEL={}\n",
-        policy.policy_epoch, policy.offutt.channel
+        offutt.channel
     );
-    if let Some(ref min_ver) = policy.offutt.min_allowed_version {
-        if min_ver.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if let Some(ref min_ver) = offutt.min_allowed_version {
+        if !min_ver.is_empty() && min_ver.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             out.push_str(&format!("OFFUTT_MIN_ALLOWED_VERSION={min_ver}\n"));
         }
     }
     Some(out)
+}
+
+/// Renders `/run/titaniumos/offutt/enterprise-mirror.conf` consumed by
+/// `PATCH-OTA-MIRROR` in `0002-update-engine-offutt-pinning.patch`.
+///
+/// Returns `None` if `mirror_url` is absent or fails strict `https://` validation.
+#[must_use]
+pub fn render_enterprise_mirror_conf(policy: &PolicyPayload) -> Option<String> {
+    render_enterprise_mirror_conf_effective(&policy.offutt, policy.expires_at, policy.policy_epoch)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

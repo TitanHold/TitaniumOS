@@ -258,6 +258,7 @@ fn runtime_sync_once_fetches_verifies_emits_dropins_acks_and_ships_syslog() {
         last_enroll_epoch: 1,
         last_policy_epoch: 0,
         last_action_seq: 0,
+        ..DaemonState::default()
     }
     .save_atomic(&paths.state_path)
     .unwrap();

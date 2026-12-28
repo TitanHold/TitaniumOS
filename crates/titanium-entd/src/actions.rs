@@ -269,6 +269,7 @@ mod tests {
             last_enroll_epoch: 1,
             last_policy_epoch: 42,
             last_action_seq: 18,
+            ..DaemonState::default()
         };
         let mut exec = MockExecutor::default();
 
@@ -399,6 +400,7 @@ mod tests {
             last_enroll_epoch: 1,
             last_policy_epoch: 1,
             last_action_seq: 0,
+            ..DaemonState::default()
         };
         let mut exec = MockExecutor::default();
 
