@@ -2277,7 +2277,7 @@ def main() -> int:
             print(f"UNKNOWN_CMDLINE: {ln}")
 
         crash_re = re.compile(
-            r"(cros-disks|cras|vm_concierge|vhost_user_starter|update-engine|usbguard|chronyd|u2fd|traced_probes|traced|heartd)"
+            r"(cros-disks|cras|vm_concierge|vhost_user_starter|update-engine|usbguard|chronyd|titanium-entd|u2fd|traced_probes|traced|heartd)"
             r".*(respawning too fast|terminated with status [1-9]|post-start process.*terminated|segfault|FATAL|ABRT)",
             re.IGNORECASE,
         )

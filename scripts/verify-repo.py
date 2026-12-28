@@ -710,6 +710,9 @@ def check_pqc_defenses(errors: list[str]) -> None:
         "!app.packages.empty() || app.postinstall_action.has_value()",
         "platform_app_count != 1",
         'u.rfind("https://offutt.ca/", 0) == 0',
+        "kEnterpriseMirrorConfPath",
+        "OFFUTT_MIRROR_EXPIRES_EPOCH",
+        "ENTERPRISE_MIRROR_VERIFIED",
     ):
         if token not in patch_text:
             errors.append(f"0002-update-engine-offutt-pinning.patch missing {token}")

@@ -332,15 +332,16 @@ index 07674e89..6975f8bc 100644
  #include <base/strings/stringprintf.h>
  #include <base/time/time.h>
  #include <brillo/key_value_store.h>
-@@ -252,6 +266,19 @@ void OmahaRequestAction::PerformAction() {
+@@ -252,6 +266,20 @@ void OmahaRequestAction::PerformAction() {
    // Set X-Goog-Update headers.
    auto* system_state = SystemState::Get();
    const auto* params = system_state->request_params();
 +  // TitaniumOS / Offutt hardening:
-+  // 1. Refuse non-Offutt HTTPS update endpoints unconditionally.
-+  // 2. Enforce pinned hybrid PQC verification headers for offutt.ca.
++  // 1. Refuse non-Offutt HTTPS update endpoints unconditionally (except a
++  //    verified, unexpired enterprise mirror written by titanium-entd).
++  // 2. Enforce pinned hybrid PQC verification headers for Offutt updates.
 +  const std::string& update_url = params->update_url();
-+  if (update_url.rfind("https://offutt.ca/", 0) != 0) {
++  if (!IsAllowedOffuttUrl(update_url)) {
 +    LOG(ERROR) << "Refusing non-Offutt update endpoint: " << update_url;
 +    processor_->ActionComplete(this, ErrorCode::kOmahaRequestError);
 +    return;
@@ -362,7 +363,7 @@ index 07674e89..6975f8bc 100644
  
      if (i < app->postinstall_action->is_delta_payloads.size()) {
        out_package.is_delta =
-@@ -490,6 +520,505 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
+@@ -490,6 +523,546 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
    }
  }
  
@@ -370,6 +371,10 @@ index 07674e89..6975f8bc 100644
 +
 +constexpr char kOffuttUpdateEngineConfPath[] =
 +    "/etc/titaniumos/update_engine.conf";
++// PATCH-OTA-MIRROR: written atomically by titanium-entd only after dual
++// Ed25519 + FIPS 204 ML-DSA-87 verification of titanium-policy-v1.
++constexpr char kEnterpriseMirrorConfPath[] =
++    "/run/titaniumos/offutt/enterprise-mirror.conf";
 +// v2 payload signatures bind app ID, board, channel, version and delta source
 +// (see Offutt docs/PROTOCOL.md).
 +constexpr char kOffuttPayloadSigDomain[] = "offutt-payload-v2:";
@@ -394,8 +399,45 @@ index 07674e89..6975f8bc 100644
 +    std::unique_ptr<EVP_SIGNATURE, decltype(&EVP_SIGNATURE_free)>;
 +using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
 +
++std::string LoadVerifiedEnterpriseMirrorUrl() {
++  brillo::KeyValueStore store;
++  if (!store.Load(base::FilePath(kEnterpriseMirrorConfPath))) {
++    return std::string();
++  }
++  bool verified = false;
++  if (!store.GetBoolean("ENTERPRISE_MIRROR_VERIFIED", &verified) || !verified) {
++    return std::string();
++  }
++  std::string expires_str;
++  if (!store.GetString("OFFUTT_MIRROR_EXPIRES_EPOCH", &expires_str)) {
++    return std::string();
++  }
++  int64_t expires_epoch = 0;
++  if (!base::StringToInt64(expires_str, &expires_epoch) ||
++      expires_epoch <= static_cast<int64_t>(base::Time::Now().ToTimeT())) {
++    return std::string();
++  }
++  std::string mirror_url;
++  if (!store.GetString("OFFUTT_MIRROR_URL", &mirror_url) ||
++      mirror_url.empty() || mirror_url.size() > 512 ||
++      mirror_url.rfind("https://", 0) != 0 || mirror_url.back() != '/') {
++    return std::string();
++  }
++  for (unsigned char c : mirror_url) {
++    if (c <= 0x20 || c >= 0x7f || c == '@' || c == '?' || c == '#' ||
++        c == '\\') {
++      return std::string();
++    }
++  }
++  return mirror_url;
++}
++
 +bool IsAllowedOffuttUrl(const std::string& url) {
-+  return url.rfind("https://offutt.ca/", 0) == 0;
++  if (url.rfind("https://offutt.ca/", 0) == 0) {
++    return true;
++  }
++  std::string mirror = LoadVerifiedEnterpriseMirrorUrl();
++  return !mirror.empty() && url.rfind(mirror, 0) == 0;
 +}
 +
 +bool VerifyOffuttPayloadDownloadUrls(const OmahaResponse& response) {
@@ -1097,17 +1139,29 @@ index 1ea8af14..ec305796 100644
        << "Unable to finalize the hash.";
    if (!buffer_.empty()) {
      LOG(INFO) << "Discarding " << buffer_.size() << " unused downloaded bytes";
-@@ -1681,6 +1682,25 @@ ErrorCode DeltaPerformer::VerifyPayload(
+@@ -1681,6 +1682,37 @@ ErrorCode DeltaPerformer::VerifyPayload(
        ErrorCode::kPayloadHashMismatchError,
        payload_hash_calculator_.raw_hash() == update_check_response_hash);
  
 +  // TitaniumOS (gap list F6): the payload must also match the SHA-512 that Offutt signed with
 +  // ML-DSA-87, so a SHA-256 collision alone cannot pass.
 +  if (payload_) {
++    std::string enterprise_mirror_prefix;
++    brillo::KeyValueStore mirror_store;
++    bool mirror_verified = false;
++    if (mirror_store.Load(
++            base::FilePath("/run/titaniumos/offutt/enterprise-mirror.conf")) &&
++        mirror_store.GetBoolean("ENTERPRISE_MIRROR_VERIFIED",
++                                &mirror_verified) &&
++        mirror_verified) {
++      mirror_store.GetString("OFFUTT_MIRROR_URL", &enterprise_mirror_prefix);
++    }
 +    const bool has_offutt_url = std::any_of(
 +        payload_->payload_urls.begin(), payload_->payload_urls.end(),
-+        [](const std::string& u) {
-+          return u.rfind("https://offutt.ca/", 0) == 0;
++        [&enterprise_mirror_prefix](const std::string& u) {
++          return u.rfind("https://offutt.ca/", 0) == 0 ||
++                 (!enterprise_mirror_prefix.empty() &&
++                  u.rfind(enterprise_mirror_prefix, 0) == 0);
 +        });
 +    if (!payload_->offutt_sha512.empty() || has_offutt_url) {
 +      TEST_AND_RETURN_VAL(ErrorCode::kDownloadPayloadVerificationError,
