@@ -871,7 +871,7 @@ if [[ -f "${RAW_IMAGE}" ]]; then
     rm -rf "${VBOOT_STAGE}"
     mkdir -p "${VBOOT_STAGE}"
     chmod 0700 "${VBOOT_STAGE}"
-    if sudo mount -t tmpfs -o "mode=0700,uid=$(id -u),gid=$(id -g),nosuid,nodev,size=64m" tmpfs "${VBOOT_STAGE}"; then
+    if sudo mount -t tmpfs -o "mode=0700,uid=$(id -u),gid=$(id -g),nosuid,nodev,size=256m" tmpfs "${VBOOT_STAGE}"; then
       VBOOT_TMPFS_MOUNTED="true"
       chmod 0700 "${VBOOT_STAGE}"
     elif [[ "${TITANIUMOS_ALLOW_DISK_TMP:-false}" == "true" ]]; then
