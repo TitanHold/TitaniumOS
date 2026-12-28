@@ -66,7 +66,13 @@ int main(int argc, char **argv) {
                     run_buffer(buf, sz);
                     if (corpus_count == max_cap) {
                         max_cap *= 2;
-                        corpus = realloc(corpus, max_cap * sizeof(*corpus));
+                        struct corpus_entry *grown = realloc(corpus, max_cap * sizeof(*corpus));
+                        if (!grown) {
+                            free(buf);
+                            fclose(f);
+                            break;
+                        }
+                        corpus = grown;
                     }
                     corpus[corpus_count].data = buf;
                     corpus[corpus_count].size = sz;
@@ -86,7 +92,13 @@ int main(int argc, char **argv) {
                 run_buffer(buf, sz);
                 if (corpus_count == max_cap) {
                     max_cap *= 2;
-                    corpus = realloc(corpus, max_cap * sizeof(*corpus));
+                    struct corpus_entry *grown = realloc(corpus, max_cap * sizeof(*corpus));
+                    if (!grown) {
+                        free(buf);
+                        fclose(f);
+                        continue;
+                    }
+                    corpus = grown;
                 }
                 corpus[corpus_count].data = buf;
                 corpus[corpus_count].size = sz;
@@ -105,14 +117,15 @@ int main(int argc, char **argv) {
         if (parsed >= 0) iters = (size_t)parsed;
     }
 
-    uint8_t *work = malloc(8192);
+    enum { MAX_SEED_BYTES = 32768 };
+    uint8_t *work = malloc(MAX_SEED_BYTES + 1024);
     if (!work) return 1;
 
     for (size_t it = 0; it < iters; it++) {
         size_t len = 0;
         if (corpus_count > 0 && (next_u32() % 4) != 0) {
             struct corpus_entry *base = &corpus[next_u32() % corpus_count];
-            len = base->size > 4096 ? 4096 : base->size;
+            len = base->size > MAX_SEED_BYTES ? MAX_SEED_BYTES : base->size;
             if (len > 0) memcpy(work, base->data, len);
             uint32_t ops = 1 + (next_u32() % 6);
             for (uint32_t k = 0; k < ops; k++) {
@@ -121,7 +134,7 @@ int main(int argc, char **argv) {
                     work[next_u32() % len] ^= (uint8_t)(1U << (next_u32() % 8));
                 } else if (kind == 1 && len > 0) {
                     work[next_u32() % len] = (uint8_t)next_u32();
-                } else if (kind == 2 && len < 4096) {
+                } else if (kind == 2 && len < MAX_SEED_BYTES) {
                     size_t pos = len ? (next_u32() % (len + 1)) : 0;
                     memmove(work + pos + 1, work + pos, len - pos);
                     work[pos] = (uint8_t)next_u32();

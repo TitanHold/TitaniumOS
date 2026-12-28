@@ -1410,7 +1410,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     } else {
         attrs.update_url = fields[0];
         if (!fields[1].empty() || !fields[2].empty()) {
-            attrs.packages.push_back({"payload.bin", fields[1], fields[2], {}});
+            std::string pkg_url = IsAllowedOffuttUpdateUrl(fields[0])
+                                      ? fields[0]
+                                      : std::string("https://offutt.ca/payloads/payload.bin");
+            attrs.packages.push_back({"payload.bin", fields[1], fields[2], {pkg_url}});
         }
         attrs.action_sha256 = fields[3];
         attrs.offutt_sha512 = fields[4];
