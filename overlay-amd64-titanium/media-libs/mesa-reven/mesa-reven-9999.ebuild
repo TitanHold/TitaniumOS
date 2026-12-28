@@ -7,7 +7,9 @@ CROS_WORKON_PROJECT="chromiumos/third_party/mesa"
 CROS_WORKON_EGIT_BRANCH="chromeos-reven"
 CROS_WORKON_LOCALNAME="mesa-reven"
 
-inherit flag-o-matic meson cros-toolchain-funcs cros-workon
+PYTHON_COMPAT=( python3_11 )
+
+inherit flag-o-matic meson python-any-r1 cros-toolchain-funcs cros-workon
 
 DESCRIPTION="The Mesa 3D Graphics Library"
 HOMEPAGE="http://mesa3d.org/"
@@ -36,10 +38,10 @@ COMMON_DEPEND="
 	dev-libs/expat:=
 	sys-libs/zlib:=
 	llvm? ( virtual/libelf:= )
-	virtual/libudev:=
+	vulkan? ( virtual/libudev:= )
 	x11-libs/libva:=
 	zstd? ( app-arch/zstd )
-	>=x11-libs/libdrm-2.4.60:=
+	>=x11-libs/libdrm-2.4.121:=
 "
 
 RDEPEND="${COMMON_DEPEND}
@@ -50,14 +52,52 @@ DEPEND="${COMMON_DEPEND}
 	dev-libs/libxml2:=
 	x11-base/xorg-proto:=
 	llvm? ( sys-devel/llvm:= )
-	wayland? ( >=dev-libs/wayland-protocols-1.8:= )
+	wayland? ( >=dev-libs/wayland-protocols-1.41:= )
 "
+
+if [[ "${PV}" == "9999" ]]; then
+	MESA_CLC_DEP=">=dev-util/mesa_clc-26.1"
+else
+	MESA_CLC_DEP="dev-util/mesa_clc:$(ver_cut 1-2)"
+fi
 
 BDEPEND="
 	virtual/pkgconfig
 	sys-devel/bison
 	sys-devel/flex
+	vulkan? ( dev-util/glslang )
+	video_cards_intel? ( ${MESA_CLC_DEP} )
+	video_cards_iris? ( ${MESA_CLC_DEP} )
+	$(python_gen_any_dep '
+		dev-python/mako[${PYTHON_USEDEP}]
+		dev-python/packaging[${PYTHON_USEDEP}]
+		dev-python/pyyaml[${PYTHON_USEDEP}]
+	')
 "
+
+python_check_deps() {
+	python_has_version -b \
+		"dev-python/mako[${PYTHON_USEDEP}]" \
+		"dev-python/packaging[${PYTHON_USEDEP}]" \
+		"dev-python/pyyaml[${PYTHON_USEDEP}]"
+}
+
+pkg_setup() {
+	python-any-r1_pkg_setup
+	cros-workon_pkg_setup
+}
+
+src_prepare() {
+	default
+
+	# Use mesa_clc and vtn_bindgen2 corresponding to our version.
+	local clc_ver
+	clc_ver="$(ver_cut 1-2 "$(<VERSION)")"
+	sed -i \
+		-e "s:find_program('mesa_clc':find_program('mesa_clc-$(ver_cut 1-2)', 'mesa_clc-${clc_ver}', 'mesa_clc':" \
+		-e "s:find_program('vtn_bindgen2':find_program('vtn_bindgen2-$(ver_cut 1-2)', 'vtn_bindgen2-${clc_ver}', 'vtn_bindgen2':" \
+		meson.build || die
+}
 
 driver_list() {
 	local drivers="$(sort -u <<< "${1// /$'\n'}")"
@@ -83,7 +123,7 @@ src_configure() {
 
 	# Configurable gallium drivers
 	if use gallium; then
-		gallium_enable video_cards_llvmpipe swrast
+		gallium_enable video_cards_llvmpipe llvmpipe
 
 		# Intel code
 		gallium_enable video_cards_intel crocus
@@ -110,33 +150,32 @@ src_configure() {
 		fi
 	fi
 
-	LLVM_ENABLE=false
+	if use video_cards_intel || use video_cards_iris; then
+		emesonargs+=( -Dmesa-clc=system )
+	fi
+
 	if use llvm; then
 		emesonargs+=( -Dshared-llvm=disabled )
 		export LLVM_CONFIG=${SYSROOT}/usr/lib/llvm/bin/llvm-config-host
-		LLVM_ENABLE=true
-	fi
-
-	if use kvm_guest; then
-		emesonargs+=( -Ddri-search-path=/opt/google/cros-containers/lib )
 	fi
 
 	emesonargs+=(
-		-Dexecmem=false
 		-Dglx=disabled
-		-Dllvm="${LLVM_ENABLE}"
+		$(meson_feature llvm)
+		-Damd-use-llvm=false
+		-Ddisplay-info=disabled
+		-Dunversion-libgallium=true
 		# Set platforms empty to get only surfaceless. This works better
 		# than explicitly setting surfaceless because it forces it to be
 		# the default. b/206629705
 		-Dplatforms=''
 		-Dshader-cache-default=false
-		$(meson_use libglvnd glvnd)
+		$(meson_feature libglvnd glvnd)
 		$(meson_feature egl)
 		$(meson_feature gbm)
 		$(meson_feature gles1)
 		$(meson_feature gles2)
 		$(meson_feature zstd)
-		$(meson_use selinux)
 		-Dgallium-drivers="$(driver_list "${GALLIUM_DRIVERS[*]}")"
 		-Dvulkan-drivers="$(driver_list "${VULKAN_DRIVERS[*]}")"
 		--buildtype $(usex debug debug release)
