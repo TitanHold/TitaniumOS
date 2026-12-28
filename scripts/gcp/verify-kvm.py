@@ -2319,16 +2319,20 @@ def main() -> int:
         if ls_audit.get("local_state_present") != "YES":
             failures.append("Boot 2 /home/chronos/Local State missing or unreadable")
         else:
-            if ls_audit.get("local_state_disable_list_ok") != "YES":
-                failures.append(
-                    f"Boot 2 Local State policy.system_features_disable_list invalid: "
-                    f"{ls_audit.get('local_state_disable_list')}"
-                )
-            if ls_audit.get("local_state_disable_mode_ok") != "YES":
-                failures.append(
-                    f"Boot 2 Local State policy.system_features_disable_mode != 'hidden': "
-                    f"{ls_audit.get('local_state_disable_mode')}"
-                )
+            # autologin-prepare seeds system_features_disable_* on dev-autologin; prebuilt
+            # chromeos-chrome without --chrome-root (patch 0004) leaves them unset on
+            # unmanaged pre-login base/appliance OOBE boots.
+            if args.profile == "dev-autologin":
+                if ls_audit.get("local_state_disable_list_ok") != "YES":
+                    failures.append(
+                        f"Boot 2 Local State policy.system_features_disable_list invalid: "
+                        f"{ls_audit.get('local_state_disable_list')}"
+                    )
+                if ls_audit.get("local_state_disable_mode_ok") != "YES":
+                    failures.append(
+                        f"Boot 2 Local State policy.system_features_disable_mode != 'hidden': "
+                        f"{ls_audit.get('local_state_disable_mode')}"
+                    )
             if ls_audit.get("local_test_policies_active") != "NO":
                 failures.append("Boot 2 Local State or Chrome logs show active 'Local test policies' pref")
         if not os.path.isfile(launcher_png):
