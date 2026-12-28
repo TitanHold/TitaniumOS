@@ -7,6 +7,7 @@ chromeos-base/crash-reporter
 chromeos-base/google-breakpad
 chromeos-base/rlz
 chromeos-base/feedback
+chromeos-base/userfeedback
 
 # Telemetry queues, Google Drive, & on-device ML pipelines
 # (Note: chromeos-base/featured is overridden by a library-only ebuild in
@@ -22,6 +23,9 @@ chromeos-base/federated-service
 chromeos-base/authpolicyd
 chromeos-base/smbprovider
 chromeos-base/smbfs
+chromeos-base/kerberos
+app-crypt/mit-krb5
+net-fs/samba
 chromeos-base/rmad
 chromeos-base/diagnostics
 chromeos-base/hiberman

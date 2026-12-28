@@ -44,7 +44,7 @@ pub fn immutable_floor_entries() -> BTreeMap<&'static str, Value> {
     floor.insert("PrivacySandboxAdMeasurementEnabled", json!(false));
     floor.insert("PrivacySandboxAdTopicsEnabled", json!(false));
     floor.insert("PrivacySandboxSiteEnabledAdsEnabled", json!(false));
-    floor.insert("GoogleLocationServicesEnabled", json!(false));
+    floor.insert("GoogleLocationServicesEnabled", json!(0));
     floor.insert("ContextualGoogleIntegrationsEnabled", json!(false));
     floor.insert("WallpaperGooglePhotosIntegrationEnabled", json!(false));
     floor.insert("EssentialSearchEnabled", json!(false));

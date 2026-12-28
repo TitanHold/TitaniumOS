@@ -43,9 +43,10 @@ board_finalize_base_image() {
 	sudo "${rebrand_script}" "${root_fs_dir}" || die "TitaniumOS rootfs branding failed"
 
 	local hardening_script="${root_fs_dir}/usr/share/titaniumos/hardening/harden_rootfs_inits.sh"
-	if [[ -x "${hardening_script}" ]]; then
-		sudo "${hardening_script}" "${root_fs_dir}" || die "TitaniumOS rootfs init hardening failed"
+	if [[ ! -x "${hardening_script}" ]]; then
+		die "board_finalize_base_image: missing executable ${hardening_script} (is chromeos-base/titaniumos-hardening installed?)"
 	fi
+	sudo "${hardening_script}" "${root_fs_dir}" || die "TitaniumOS rootfs init hardening failed"
 
 	# Dev-only OTA end-to-end KVM test trust & serial command channel (docs/OTA-E2E-TEST-DESIGN.md).
 	# Triple-gated in build-image.sh and re-checked here against the dev-autologin autologin-prepare binary
@@ -61,24 +62,26 @@ board_finalize_base_image() {
 		local ca_file="titaniumos-ota-test-ca.pem"
 		sudo mkdir -p "${ca_dir}" || die
 		sudo install -m 0644 "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT}" "${ca_dir}/${ca_file}" || die
+		local h_new h_old
+		h_new="$(openssl x509 -noout -subject_hash -in "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT}")" || die "openssl subject_hash failed on OTA test CA"
+		h_old="$(openssl x509 -noout -subject_hash_old -in "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT}")" || die "openssl subject_hash_old failed on OTA test CA"
 		local h
-		for h in \
-			"$(openssl x509 -noout -subject_hash -in "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT}")" \
-			"$(openssl x509 -noout -subject_hash_old -in "${TITANIUMOS_OTA_TEST_CA_IN_CHROOT}")"; do
-			[[ -n "${h}" ]] || continue
+		for h in "${h_new}" "${h_old}"; do
+			if [[ ! "${h}" =~ ^[0-9a-fA-F]{8}$ ]]; then
+				die "board_finalize_base_image: invalid X.509 subject hash '${h}' for OTA test CA"
+			fi
 			sudo ln -sfn "${ca_file}" "${ca_dir}/${h}.0" || die
 		done
 		if [[ -L "${root_fs_dir}/etc/hosts" ]]; then
 			sudo rm -f "${root_fs_dir}/etc/hosts" || die
 		fi
-		{
-			if [[ -f "${root_fs_dir}/etc/hosts" ]]; then
-				cat "${root_fs_dir}/etc/hosts"
-			else
-				printf '127.0.0.1 localhost\n::1 localhost\n'
-			fi
-			printf '10.0.2.100 offutt.ca\n'
-		} | sudo tee "${root_fs_dir}/etc/hosts" >/dev/null || die
+		local existing_hosts
+		if [[ -f "${root_fs_dir}/etc/hosts" ]]; then
+			existing_hosts="$(cat "${root_fs_dir}/etc/hosts")" || die
+		else
+			existing_hosts=$'127.0.0.1 localhost\n::1 localhost'
+		fi
+		printf '%s\n10.0.2.100 offutt.ca\n' "${existing_hosts}" | sudo tee "${root_fs_dir}/etc/hosts" >/dev/null || die
 		sudo chmod 0644 "${root_fs_dir}/etc/hosts" || die
 		sudo tee "${root_fs_dir}/etc/init/titaniumos-ota-e2e-serial.conf" >/dev/null <<'OTASER' || die
 description "Dev-only OTA E2E KVM serial command agent on /dev/ttyS1"

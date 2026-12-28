@@ -12,6 +12,7 @@ IUSE="titaniumos_autologin"
 
 RDEPEND="
 	chromeos-base/chromeos-chrome
+	chromeos-base/chromeos-login
 	chromeos-base/titaniumos-cups-stub
 "
 

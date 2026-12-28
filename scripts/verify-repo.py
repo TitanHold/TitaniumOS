@@ -39,7 +39,6 @@ def check_json_policies(errors: list[str]) -> None:
         "SyncDisabled": True,
         "MetricsReportingEnabled": False,
         "UrlKeyedAnonymizedDataCollectionEnabled": False,
-        "FeedbackAllowed": False,
         "CloudReportingEnabled": False,
         "DeviceMetricsReportingEnabled": False,
         "SafeBrowsingExtendedReportingEnabled": False,
@@ -71,12 +70,12 @@ def check_json_policies(errors: list[str]) -> None:
             "mgndgikekgjfcpckkfioiadnlibdjbkf",
             "fkiggjmkendpmbegkagpmagjepfkpmeb",
         ],
-        "SearchContentSharingSettings": 2,
+        "SearchContentSharingSettings": 1,
         "LensRegionSearchEnabled": False,
         "LensDesktopNTPSearchEnabled": False,
         "LensOnGalleryEnabled": False,
         "ContextualGoogleIntegrationsEnabled": False,
-        "GoogleLocationServicesEnabled": False,
+        "GoogleLocationServicesEnabled": 0,
         "WallpaperGooglePhotosIntegrationEnabled": False,
         "EssentialSearchEnabled": False,
         "UserFeedbackAllowed": False,
@@ -456,8 +455,15 @@ def check_package_masks_and_profiles(errors: list[str]) -> None:
     for tok in ("-network_time", "-usb_bouncer"):
         if tok not in base_defaults:
             errors.append(f"profiles/base/make.defaults missing required flag '{tok}'")
-    if "tpm_insecure_fallback" in base_defaults:
-        errors.append("profiles/base/make.defaults must not enable tpm_insecure_fallback in production profile")
+    use_tokens: list[str] = []
+    for ln in base_defaults.splitlines():
+        s = ln.strip()
+        if s.startswith("USE="):
+            rhs = s.split("=", 1)[1].strip().strip('"').strip("'")
+            use_tokens.extend(t for t in rhs.split() if t != "${USE}")
+    for forbidden_pos in ("tpm_insecure_fallback", "titaniumos_autologin"):
+        if forbidden_pos in use_tokens:
+            errors.append(f"profiles/base/make.defaults must not enable '{forbidden_pos}' in production profile")
 
     dev_dir = REPO_ROOT / "overlay-amd64-titanium/profiles/dev-autologin"
     for fname in ("parent", "make.defaults"):

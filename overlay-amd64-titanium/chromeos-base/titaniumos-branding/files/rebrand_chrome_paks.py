@@ -83,6 +83,7 @@ PROTECTED_SPAN_RE = re.compile(
     r"|\$i18n\{[^}]+\}"
     r"|\$[0-9]+"
     r"|\{[A-Z0-9_]+\s*,\s*(?:plural|select|selectordinal)\s*,"
+    r"|\b[a-z0-9_-]+\s*\{"
     r"|\{[0-9]+,[^}]+\}"
     r"|\b(?:chromedriver|chromoting|chromevox_[a-z0-9_]+|chromevox-[a-z0-9_-]+|chromeosflex_[a-z0-9_]*|chromeos-[a-z0-9_-]+|chrome-[a-z0-9_-]+|chrome_[a-z0-9_]+|chromium_[a-z0-9_]+)\b"
     r"|\bchrome\s+(?:spheres?|architectural|finish|plated|metallic)\b"
@@ -330,7 +331,9 @@ def rebrand_en_us_pak(pak_path: Path) -> int:
     # Verify outer gzip round-trip
     if is_gzip:
         parse_datapack_v5(gzip.decompress(out_bytes))
-    pak_path.write_bytes(out_bytes)
+    tmp_path = pak_path.with_suffix(pak_path.suffix + ".tmp")
+    tmp_path.write_bytes(out_bytes)
+    tmp_path.replace(pak_path)
     return changed
 
 
@@ -447,7 +450,8 @@ def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
         if rid not in item_dict:
             raise KeyError(f"Expected resource id {rid} missing from {pak_path}")
         cur_payload = item_dict[rid]
-        if cur_payload[:4] == b"\x28\xb5\x2f\xfd":
+        is_zstd = cur_payload[:4] == b"\x28\xb5\x2f\xfd"
+        if is_zstd:
             decomp = subprocess.run(
                 ["zstd", "-d", "-q", "--stdout"], input=cur_payload, capture_output=True, check=True
             ).stdout
@@ -456,7 +460,7 @@ def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
         if b"<svg" not in decomp and marker not in decomp:
             raise ValueError(f"Unexpected payload for rid={rid} in {pak_path}")
         new_svg = (assets_dir / "logos" / svg_name).read_bytes()
-        item_dict[rid] = zstd_compress_chrome_frame(new_svg)
+        item_dict[rid] = zstd_compress_chrome_frame(new_svg) if is_zstd else new_svg
         svg_replaced += 1
 
     # Surgically replace only the <g id="google-g"> group inside multidevice-setup-icons-32

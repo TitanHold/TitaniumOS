@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Andrew D. Paolucci
- * Distributed under the terms of the MIT License.
+ * Distributed under the terms of the Apache-2.0 License.
  *
  * Minimal fail-closed libcups.so.2 ABI stub for TitaniumOS.
  * Satisfies prebuilt chromeos-chrome DT_NEEDED: libcups.so.2 while keeping

@@ -8,13 +8,14 @@ HOMEPAGE="https://titaniumos.org/features"
 LICENSE="Apache-2.0"
 SLOT="0"
 KEYWORDS="amd64"
-IUSE="+usbguard"
+IUSE="+usbguard +hardened_malloc"
 
 RDEPEND="
 	net-misc/chrony
 	sys-apps/kmod
 	sys-apps/upstart
 	sys-process/procps
+	hardened_malloc? ( sys-libs/hardened_malloc )
 	usbguard? ( sys-apps/usbguard )
 "
 

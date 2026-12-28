@@ -621,17 +621,30 @@ class ShellBehaviorTests(unittest.TestCase):
                     "TITANIUMOS_SHM_DIR": str(unwritable_shm),
                     "TMPDIR": str(disk_tmp),
                 }
-                fb_res = subprocess.run(
+                # Without explicit opt-in, unavailable /dev/shm must fail closed.
+                deny_res = subprocess.run(
                     ["bash", str(ENC_KEYS_SH), str(keys_fb)],
                     input="\nDiskFallback1!\nDiskFallback1!\n",
                     text=True,
                     env=fb_env,
                     capture_output=True,
                 )
+                self.assertNotEqual(deny_res.returncode, 0)
+                self.assertIn("refusing to stage plaintext signing keys on disk", deny_res.stderr)
+
+                # With TITANIUMOS_ALLOW_DISK_TMP=true, warn and shred regular files on failure.
+                fb_env_allow = {**fb_env, "TITANIUMOS_ALLOW_DISK_TMP": "true"}
+                fb_res = subprocess.run(
+                    ["bash", str(ENC_KEYS_SH), str(keys_fb)],
+                    input="\nDiskFallback1!\nDiskFallback1!\n",
+                    text=True,
+                    env=fb_env_allow,
+                    capture_output=True,
+                )
                 if unwritable_shm.exists():
                     unwritable_shm.chmod(0o755)
                 self.assertNotEqual(fb_res.returncode, 0)
-                self.assertIn("Warning: /dev/shm is not available; using disk-backed temporary directory", fb_res.stderr)
+                self.assertIn("using disk-backed temporary directory", fb_res.stderr)
                 shredded = shred_log.read_text(encoding="utf-8")
                 self.assertIn(f"{disk_tmp}/", shredded)
                 self.assertIn("uefi/db.key", shredded)

@@ -52,26 +52,34 @@ src_install() {
 	# under /usr/share/titaniumos/offutt and install PQC keys into /usr/share/update_engine
 	# without colliding with update_engine on /etc/update_engine.conf or update-payload-key.pub.pem.
 	local keys_dir="${TITANIUMOS_OFFUTT_KEYS_DIR:-${FILESDIR}}"
+	local require_keys="false"
+	[[ -n "${TITANIUMOS_OFFUTT_KEYS_DIR:-}" ]] && require_keys="true"
 	insinto /usr/share/titaniumos/offutt
 	if [[ -f "${keys_dir}/update-payload-key.pub.pem" ]]; then
 		doins "${keys_dir}/update-payload-key.pub.pem"
+	elif [[ "${require_keys}" == "true" ]]; then
+		die "Missing update-payload-key.pub.pem in ${keys_dir}"
 	fi
 	if [[ -f "${keys_dir}/offutt-ed25519.pub" ]]; then
 		doins "${keys_dir}/offutt-ed25519.pub"
 		insinto /usr/share/update_engine
 		doins "${keys_dir}/offutt-ed25519.pub"
+	elif [[ "${require_keys}" == "true" ]]; then
+		die "Missing offutt-ed25519.pub in ${keys_dir}"
 	fi
 	if [[ -f "${keys_dir}/offutt-mldsa87.pub" ]]; then
 		insinto /usr/share/titaniumos/offutt
 		doins "${keys_dir}/offutt-mldsa87.pub"
 		insinto /usr/share/update_engine
 		doins "${keys_dir}/offutt-mldsa87.pub"
+	elif [[ "${require_keys}" == "true" ]]; then
+		die "Missing offutt-mldsa87.pub in ${keys_dir}"
 	fi
 }
 
 pkg_postinst() {
-	local ue_dir="${ROOT%/}/usr/share/update_engine"
-	local key_src="${ROOT%/}/usr/share/titaniumos/offutt/update-payload-key.pub.pem"
+	local ue_dir="${EROOT%/}/usr/share/update_engine"
+	local key_src="${EROOT%/}/usr/share/titaniumos/offutt/update-payload-key.pub.pem"
 	if [[ -f "${key_src}" ]]; then
 		mkdir -p "${ue_dir}" || die
 		cp -f "${key_src}" "${ue_dir}/update-payload-key.pub.pem" || die

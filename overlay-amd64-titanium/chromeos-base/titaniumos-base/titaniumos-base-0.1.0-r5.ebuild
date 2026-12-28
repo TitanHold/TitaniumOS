@@ -15,7 +15,7 @@ RDEPEND="
 	chromeos-base/titaniumos-browser-policy
 	titaniumos_autologin? ( chromeos-base/titaniumos-autologin )
 	chromeos-base/titaniumos-branding
-	chromeos-base/titaniumos-net-vm-isolation
+	chromeos-base/titaniumos-net-vm-isolation[crosvm_strict_isolation=]
 	offutt_updates? ( chromeos-base/titaniumos-offutt-config )
 	hardened_malloc? ( sys-libs/hardened_malloc )
 "
