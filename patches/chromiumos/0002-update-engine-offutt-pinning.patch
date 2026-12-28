@@ -353,7 +353,7 @@ index 07674e89..6975f8bc 100644
    auto* update_attempter = system_state->update_attempter();
    bool interactive = params->interactive() || !update_attempter->IsUpdating();
    http_fetcher_->SetHeader(kXGoogleUpdateInteractivity,
-@@ -365,6 +392,9 @@ bool OmahaRequestAction::ParsePackage(OmahaParserData::App* app,
+@@ -365,6 +393,9 @@ bool OmahaRequestAction::ParsePackage(OmahaParserData::App* app,
      }
  
      out_package.fp = package.fp;
@@ -363,7 +363,7 @@ index 07674e89..6975f8bc 100644
  
      if (i < app->postinstall_action->is_delta_payloads.size()) {
        out_package.is_delta =
-@@ -490,6 +523,546 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
+@@ -490,6 +521,546 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
    }
  }
  
@@ -430,14 +430,6 @@ index 07674e89..6975f8bc 100644
 +    }
 +  }
 +  return mirror_url;
-+}
-+
-+bool IsAllowedOffuttUrl(const std::string& url) {
-+  if (url.rfind("https://offutt.ca/", 0) == 0) {
-+    return true;
-+  }
-+  std::string mirror = LoadVerifiedEnterpriseMirrorUrl();
-+  return !mirror.empty() && url.rfind(mirror, 0) == 0;
 +}
 +
 +bool VerifyOffuttPayloadDownloadUrls(const OmahaResponse& response) {
@@ -907,10 +899,18 @@ index 07674e89..6975f8bc 100644
 +
 +}  // namespace
 +
++bool IsAllowedOffuttUrl(const std::string& url) {
++  if (url.rfind("https://offutt.ca/", 0) == 0) {
++    return true;
++  }
++  std::string mirror = LoadVerifiedEnterpriseMirrorUrl();
++  return !mirror.empty() && url.rfind(mirror, 0) == 0;
++}
++
  bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
    if (parser_data_.apps.empty()) {
      completer->set_code(ErrorCode::kOmahaResponseInvalid);
-@@ -504,6 +1033,30 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -504,6 +1075,30 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
                     [&params](const OmahaParserData::App& app) {
                       return app.id == params->GetAppId();
                     });
@@ -941,7 +941,7 @@ index 07674e89..6975f8bc 100644
    if (platform_app == parser_data_.apps.end()) {
      LOG(WARNING) << "Platform App is missing.";
    } else {
-@@ -585,6 +1138,53 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -585,6 +1180,53 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
      }
    }
  
@@ -995,7 +995,7 @@ index 07674e89..6975f8bc 100644
    return true;
  }
  
-@@ -807,15 +1407,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
+@@ -807,15 +1449,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
      return;
    }
  
@@ -1020,7 +1020,7 @@ diff --git a/update_engine/cros/omaha_request_action.h b/update_engine/cros/omah
 index 7a3d98a3..df07f3e6 100644
 --- a/update_engine/cros/omaha_request_action.h
 +++ b/update_engine/cros/omaha_request_action.h
-@@ -314,6 +314,10 @@ class OmahaRequestAction : public Action<OmahaRequestAction>,
+@@ -314,6 +314,12 @@ class OmahaRequestAction : public Action<OmahaRequestAction>,
    int ping_roll_call_days_;
  
    std::string session_id_;
@@ -1030,6 +1030,8 @@ index 7a3d98a3..df07f3e6 100644
 +  bool require_pqc_hybrid_sig_ = true;
  };
  
++bool IsAllowedOffuttUrl(const std::string& url);
++
  }  // namespace chromeos_update_engine
 diff --git a/update_engine/cros/omaha_response.h b/update_engine/cros/omaha_response.h
 index a82147cc..4f2ba177 100644
@@ -1139,29 +1141,19 @@ index 1ea8af14..ec305796 100644
        << "Unable to finalize the hash.";
    if (!buffer_.empty()) {
      LOG(INFO) << "Discarding " << buffer_.size() << " unused downloaded bytes";
-@@ -1681,6 +1682,37 @@ ErrorCode DeltaPerformer::VerifyPayload(
+@@ -1681,6 +1682,27 @@ ErrorCode DeltaPerformer::VerifyPayload(
        ErrorCode::kPayloadHashMismatchError,
        payload_hash_calculator_.raw_hash() == update_check_response_hash);
  
 +  // TitaniumOS (gap list F6): the payload must also match the SHA-512 that Offutt signed with
-+  // ML-DSA-87, so a SHA-256 collision alone cannot pass.
++  // ML-DSA-87, so a SHA-256 collision alone cannot pass. OmahaRequestAction::ParseResponse
++  // guarantees offutt_sha512 is populated for both https://offutt.ca/ and any verified
++  // PATCH-OTA-MIRROR enterprise mirror.
 +  if (payload_) {
-+    std::string enterprise_mirror_prefix;
-+    brillo::KeyValueStore mirror_store;
-+    bool mirror_verified = false;
-+    if (mirror_store.Load(
-+            base::FilePath("/run/titaniumos/offutt/enterprise-mirror.conf")) &&
-+        mirror_store.GetBoolean("ENTERPRISE_MIRROR_VERIFIED",
-+                                &mirror_verified) &&
-+        mirror_verified) {
-+      mirror_store.GetString("OFFUTT_MIRROR_URL", &enterprise_mirror_prefix);
-+    }
 +    const bool has_offutt_url = std::any_of(
 +        payload_->payload_urls.begin(), payload_->payload_urls.end(),
-+        [&enterprise_mirror_prefix](const std::string& u) {
-+          return u.rfind("https://offutt.ca/", 0) == 0 ||
-+                 (!enterprise_mirror_prefix.empty() &&
-+                  u.rfind(enterprise_mirror_prefix, 0) == 0);
++        [](const std::string& u) {
++          return u.rfind("https://offutt.ca/", 0) == 0;
 +        });
 +    if (!payload_->offutt_sha512.empty() || has_offutt_url) {
 +      TEST_AND_RETURN_VAL(ErrorCode::kDownloadPayloadVerificationError,
@@ -1177,7 +1169,7 @@ index 1ea8af14..ec305796 100644
    // NOLINTNEXTLINE(whitespace/braces)
    auto [payload_verifier, perform_verification] = CreatePayloadVerifier();
    if (!perform_verification) {
-@@ -1718,6 +1738,7 @@ void DeltaPerformer::DiscardBuffer(bool do_advance_offset,
+@@ -1718,6 +1740,7 @@ void DeltaPerformer::DiscardBuffer(bool do_advance_offset,
  
    // Hash the content.
    payload_hash_calculator_.Update(buffer_.data(), buffer_.size());
@@ -1185,7 +1177,7 @@ index 1ea8af14..ec305796 100644
    signed_hash_calculator_.Update(buffer_.data(), signed_hash_buffer_size);
  
    // Swap content with an empty vector to ensure that all memory is released.
-@@ -1783,6 +1804,7 @@ bool DeltaPerformer::ResetUpdateProgress(PrefsInterface* prefs, bool quick) {
+@@ -1783,6 +1806,7 @@ bool DeltaPerformer::ResetUpdateProgress(PrefsInterface* prefs, bool quick) {
      prefs->SetInt64(kPrefsUpdateStateNextDataOffset, -1);
      prefs->SetInt64(kPrefsUpdateStateNextDataLength, 0);
      prefs->SetString(kPrefsUpdateStateSHA256Context, "");
@@ -1193,7 +1185,7 @@ index 1ea8af14..ec305796 100644
      prefs->SetString(kPrefsUpdateStateSignedSHA256Context, "");
      prefs->SetString(kPrefsUpdateStateSignatureBlob, "");
      prefs->SetInt64(kPrefsManifestMetadataSize, -1);
-@@ -1808,6 +1830,9 @@ bool DeltaPerformer::CheckpointUpdateProgress(bool force) {
+@@ -1808,6 +1832,9 @@ bool DeltaPerformer::CheckpointUpdateProgress(bool force) {
      ResetUpdateProgress(prefs_, true);
      TEST_AND_RETURN_FALSE(prefs_->SetString(
          kPrefsUpdateStateSHA256Context, payload_hash_calculator_.GetContext()));
@@ -1203,7 +1195,7 @@ index 1ea8af14..ec305796 100644
      TEST_AND_RETURN_FALSE(
          prefs_->SetString(kPrefsUpdateStateSignedSHA256Context,
                            signed_hash_calculator_.GetContext()));
-@@ -1871,6 +1896,14 @@ bool DeltaPerformer::PrimeUpdateState() {
+@@ -1871,6 +1898,14 @@ bool DeltaPerformer::PrimeUpdateState() {
        prefs_->GetString(kPrefsUpdateStateSHA256Context, &hash_context) &&
        payload_hash_calculator_.SetContext(hash_context));
  
