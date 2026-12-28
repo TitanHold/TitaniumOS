@@ -302,6 +302,12 @@ def check_manifest(errors: list[str]) -> None:
         errors.append("local_manifest.xml must include TitaniumOS project")
     if "hardened_malloc" not in projects:
         errors.append("local_manifest.xml must include GrapheneOS hardened_malloc project")
+    else:
+        hm_rev = projects["hardened_malloc"].get("revision", "")
+        if not re.match(r"^[0-9a-f]{40}$", hm_rev):
+            errors.append(
+                f"local_manifest.xml hardened_malloc must be pinned to a full 40-char commit SHA (got {hm_rev!r})"
+            )
 
 
 def check_kernel_config(errors: list[str]) -> None:
@@ -778,8 +784,63 @@ def check_signing_key_strength(errors: list[str]) -> None:
 
     cmdline_path = REPO_ROOT / "kernel/cmdline-hardening.txt"
     if cmdline_path.is_file():
-        if "dm_verity.error_behavior=eio" not in cmdline_path.read_text(encoding="utf-8"):
-            errors.append("kernel/cmdline-hardening.txt must specify dm_verity.error_behavior=eio")
+        cmdline_lines = {
+            ln.strip()
+            for ln in cmdline_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        }
+        for req_karg in (
+            "dm_verity.error_behavior=eio",
+            "random.trust_cpu=off",
+            "random.trust_bootloader=off",
+            "module.sig_enforce=1",
+            "l1d_flush=on",
+            "kvm-intel.nested=0",
+            "kvm-amd.nested=0",
+            "kvm-intel.vmentry_l1d_flush=always",
+            "kvm.mitigate_smt_rsb=1",
+        ):
+            if req_karg not in cmdline_lines:
+                errors.append(f"kernel/cmdline-hardening.txt missing required hardening arg: {req_karg}")
+
+    sysctl_path = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-hardening/files/99-titaniumos-kspp.conf"
+    )
+    if sysctl_path.is_file():
+        sysctl_text = sysctl_path.read_text(encoding="utf-8")
+        for req_sysctl in (
+            "vm.mmap_min_addr = 65536",
+            "kernel.randomize_va_space = 2",
+            "kernel.oops_limit = 100",
+            "kernel.warn_limit = 100",
+            "net.ipv4.tcp_timestamps = 0",
+            "net.ipv4.conf.all.arp_filter = 1",
+            "net.ipv4.conf.all.arp_ignore = 2",
+            "net.ipv4.conf.all.drop_gratuitous_arp = 1",
+            "net.ipv4.conf.all.shared_media = 0",
+            "net.ipv6.conf.all.use_tempaddr = 2",
+            "-net.mptcp.enabled = 0",
+        ):
+            if req_sysctl not in sysctl_text:
+                errors.append(f"99-titaniumos-kspp.conf missing required sysctl: {req_sysctl}")
+
+    chrony_path = (
+        REPO_ROOT
+        / "overlay-amd64-titanium/chromeos-base/titaniumos-hardening/files/chrony-nts.conf"
+    )
+    if chrony_path.is_file():
+        chrony_lines = [
+            ln.strip()
+            for ln in chrony_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        nts_servers = [ln for ln in chrony_lines if ln.startswith("server ") and ln.endswith(" nts")]
+        if len(nts_servers) < 5:
+            errors.append(f"chrony-nts.conf must configure at least 5 NTS servers (found {len(nts_servers)})")
+        for req_chrony in ("minsources 3", "authselectmode require", "noclientlog", "rtconutc"):
+            if req_chrony not in chrony_lines:
+                errors.append(f"chrony-nts.conf missing required directive: {req_chrony}")
 
     kconfig_text = (
         REPO_ROOT / "kernel/configs/titaniumos-amd64-hardening.config"

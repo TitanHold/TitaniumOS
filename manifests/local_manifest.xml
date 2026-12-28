@@ -26,5 +26,5 @@
   <project path="src/third_party/hardened_malloc"
            name="hardened_malloc"
            remote="grapheneos"
-           revision="refs/tags/13" />
+           revision="caa826e2fa07c731d599dc47ed1814b5c08cdd97" />
 </manifest>

@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/TitanHold/TitaniumOS/main/manifests
 repo sync -j"$(nproc)"
 ```
 
-> **Note — Deterministic build configuration (release tags pin exact manifest revisions):** During Alpha development, `manifests/local_manifest.xml` tracks `revision="main"` for `TitaniumOS` (and `refs/tags/13` for `hardened_malloc`) on top of ChromiumOS `stable`. Tagged releases snapshot commit-pinned `repo manifest -r` revisions across every checkout (see [docs/UPDATES_AND_PATCHING.md](UPDATES_AND_PATCHING.md) §3.1).
+> **Note — Deterministic build configuration (release tags pin exact manifest revisions):** During Alpha development, `manifests/local_manifest.xml` tracks `revision="main"` for `TitaniumOS` (and commit SHA `caa826e2fa07c731d599dc47ed1814b5c08cdd97` for `hardened_malloc`) on top of ChromiumOS `stable`. Tagged releases snapshot commit-pinned `repo manifest -r` revisions across every checkout (see [docs/UPDATES_AND_PATCHING.md](UPDATES_AND_PATCHING.md) §3.1).
 
 ## 2. Generate & Encrypt Offline Signing Keys
 
