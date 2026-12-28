@@ -484,17 +484,7 @@ def launch_qemu(
 
 
 def shutdown_qemu(proc: subprocess.Popen, sock: socket.socket) -> None:
-    try:
-        qmp(sock, "system_powerdown")
-        proc.wait(timeout=30)
-    except Exception:
-        try:
-            qmp(sock, "quit")
-        except Exception:
-            proc.kill()
-        proc.wait(timeout=15)
-    finally:
-        sock.close()
+    return shutdown_qemu_clean(proc, sock)
 
 
 def inspect_encstateful(raw_disk: str, label: str, tpm_dir: str = "") -> dict:
@@ -1244,7 +1234,7 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
-e2fsck -fp "${LOOP}p1" >/dev/null 2>&1 || true
+e2fsck -fy "${LOOP}p1" >/dev/null 2>&1 || true
 mount "${LOOP}p1" "$WORK/s"
 rm -f "$WORK/s/encrypted.block" "$WORK/s/encrypted.key" "$WORK/s/encrypted.needs-finalization"
 sync
