@@ -82,6 +82,10 @@ pub struct SignedActionReceipt {
 pub fn action_ack_path(action_id: &str) -> Result<String, ActionError> {
     if action_id.is_empty()
         || action_id.len() > 128
+        || action_id == "."
+        || action_id == ".."
+        || action_id.starts_with('.')
+        || action_id.ends_with('.')
         || action_id.contains("..")
         || !action_id
             .bytes()
@@ -107,9 +111,10 @@ pub fn sign_receipt(
 }
 
 /// Executes a verified action envelope, updates monotonic `state.last_action_seq`,
-/// and emits a signed receipt plus optional RFC 5424 security audit line.
+/// persists state via `persist_state` BEFORE invoking `executor`, and emits a signed
+/// receipt plus optional RFC 5424 security audit line.
 #[allow(clippy::too_many_arguments)]
-pub fn process_signed_action<E: ActionExecutor>(
+pub fn process_signed_action_with_persist<E: ActionExecutor, F>(
     envelope: &SignedActionEnvelope,
     org_ed_vk: &VerifyingKey,
     org_mldsa_pk: &ml_dsa_87::PublicKey,
@@ -120,7 +125,11 @@ pub fn process_signed_action<E: ActionExecutor>(
     os_version: &str,
     hostname: &str,
     telemetry_tier: TelemetryTier,
-) -> Result<SignedActionReceipt, ActionError> {
+    persist_state: F,
+) -> Result<SignedActionReceipt, ActionError>
+where
+    F: FnOnce(&DaemonState) -> Result<(), ActionError>,
+{
     let expected_org = state
         .org_id
         .as_deref()
@@ -153,8 +162,10 @@ pub fn process_signed_action<E: ActionExecutor>(
     }
     let ack_path = action_ack_path(&payload.action_id)?;
 
-    // Advance monotonic sequence BEFORE side effects so crash-loops cannot replay an action.
+    // Advance AND durably persist monotonic sequence BEFORE side effects so crash-loops
+    // cannot replay an action.
     state.last_action_seq = payload.action_seq;
+    persist_state(state)?;
 
     let reason = payload.params.reason.as_deref();
     let status = match payload.action {
@@ -208,6 +219,35 @@ pub fn process_signed_action<E: ActionExecutor>(
         device_signature_ed25519_b64,
         syslog_event,
     })
+}
+
+/// Convenience wrapper for `process_signed_action_with_persist` without an external persist hook.
+#[allow(clippy::too_many_arguments)]
+pub fn process_signed_action<E: ActionExecutor>(
+    envelope: &SignedActionEnvelope,
+    org_ed_vk: &VerifyingKey,
+    org_mldsa_pk: &ml_dsa_87::PublicKey,
+    device_signing_key: &SigningKey,
+    state: &mut DaemonState,
+    executor: &mut E,
+    now: DateTime<Utc>,
+    os_version: &str,
+    hostname: &str,
+    telemetry_tier: TelemetryTier,
+) -> Result<SignedActionReceipt, ActionError> {
+    process_signed_action_with_persist(
+        envelope,
+        org_ed_vk,
+        org_mldsa_pk,
+        device_signing_key,
+        state,
+        executor,
+        now,
+        os_version,
+        hostname,
+        telemetry_tier,
+        |_| Ok(()),
+    )
 }
 
 #[cfg(test)]

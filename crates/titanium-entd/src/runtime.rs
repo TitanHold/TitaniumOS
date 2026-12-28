@@ -2,7 +2,7 @@
 //! hybrid PQC envelope verification, atomic drop-in emission, bounded action
 //! execution with signed receipts, and `RFC 5425` Syslog-over-TLS 1.3 reporting.
 
-use crate::actions::{process_signed_action, ActionError, ActionExecutor};
+use crate::actions::{process_signed_action_with_persist, ActionError, ActionExecutor};
 use crate::config::{
     read_bounded, DaemonConfig, DaemonState, ReadBoundedError, StartupDecision, StateError,
     MAX_CONFIG_BYTES,
@@ -385,12 +385,13 @@ pub fn sync_once(
     if let Some(actions_url) = cfg.actions_url.as_deref() {
         let dev_sk = load_device_ed25519_signing_key(&paths.device_ed25519_key_path)?;
         let action_bytes = fetch_https_get(actions_url, std::sync::Arc::clone(&tls_cfg))?;
-        let action_envs = parse_action_envelopes(&action_bytes)?;
+        let mut action_envs = parse_action_envelopes(&action_bytes)?;
+        action_envs.sort_by_key(|e| e.payload.action_seq);
         for env in &action_envs {
             if env.payload.action_seq <= state.last_action_seq {
                 continue;
             }
-            let signed_receipt = process_signed_action(
+            let signed_receipt = match process_signed_action_with_persist(
                 env,
                 &org_ed_vk,
                 &org_ml_pk,
@@ -401,8 +402,21 @@ pub fn sync_once(
                 os_version,
                 hostname,
                 eff.telemetry.tier,
-            )?;
-            state.save_atomic(&paths.state_path)?;
+                |s| {
+                    s.save_atomic(&paths.state_path).map_err(|_| {
+                        ActionError::InvalidBinding("failed to persist state before action")
+                    })
+                },
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!(
+                        "titanium-entd: skipping action seq={} id={}: {err}",
+                        env.payload.action_seq, env.payload.action_id
+                    );
+                    continue;
+                }
+            };
             actions_executed += 1;
 
             if let Some(ack_base) = cfg.ack_base_url.as_deref() {
@@ -412,15 +426,19 @@ pub fn sync_once(
                     signed_receipt.ack_path
                 );
                 let body = serde_json::to_vec(&signed_receipt)?;
-                fetch_https_post_json(&ack_url, std::sync::Arc::clone(&tls_cfg), &body)?;
-                receipts_acked += 1;
+                match fetch_https_post_json(&ack_url, std::sync::Arc::clone(&tls_cfg), &body) {
+                    Ok(_) => receipts_acked += 1,
+                    Err(err) => eprintln!("titanium-entd: receipt ack failed for {ack_url}: {err}"),
+                }
             }
             if eff.telemetry.syslog_tls_enabled {
                 if let (Some(host), Some(line)) =
                     (syslog_host, signed_receipt.syslog_event.as_deref())
                 {
-                    send_rfc5424_over_tls(host, std::sync::Arc::clone(&tls_cfg), line)?;
-                    syslog_sent += 1;
+                    match send_rfc5424_over_tls(host, std::sync::Arc::clone(&tls_cfg), line) {
+                        Ok(()) => syslog_sent += 1,
+                        Err(err) => eprintln!("titanium-entd: syslog send failed: {err}"),
+                    }
                 }
             }
         }
@@ -460,6 +478,9 @@ pub fn sync_once(
 }
 
 /// Runs periodic sync loop (or single pass when `once` is true).
+///
+/// In daemon mode (`!once`), transient errors are logged and retried with bounded
+/// exponential backoff so temporary network outages at boot never kill the daemon.
 pub fn run_daemon_loop(
     paths: &RuntimePaths,
     subject: &SubjectContext,
@@ -470,11 +491,24 @@ pub fn run_daemon_loop(
     once: bool,
 ) -> Result<SyncReport, RuntimeError> {
     let clamped = interval_secs.clamp(MIN_SYNC_INTERVAL_SECS, MAX_SYNC_INTERVAL_SECS);
+    let mut backoff_secs = 15u64.min(clamped);
     loop {
-        let report = sync_once(paths, subject, executor, Utc::now(), os_version, hostname)?;
-        if once || matches!(report, SyncReport::Unmanaged { .. }) {
-            return Ok(report);
+        match sync_once(paths, subject, executor, Utc::now(), os_version, hostname) {
+            Ok(report) => {
+                backoff_secs = 15u64.min(clamped);
+                if once || matches!(report, SyncReport::Unmanaged { .. }) {
+                    return Ok(report);
+                }
+                thread::sleep(Duration::from_secs(clamped));
+            }
+            Err(err) if once => return Err(err),
+            Err(err) => {
+                eprintln!(
+                    "titanium-entd: transient sync failure (retrying in {backoff_secs}s): {err}"
+                );
+                thread::sleep(Duration::from_secs(backoff_secs));
+                backoff_secs = (backoff_secs.saturating_mul(2)).min(clamped);
+            }
         }
-        thread::sleep(Duration::from_secs(clamped));
     }
 }

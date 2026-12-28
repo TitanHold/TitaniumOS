@@ -253,7 +253,28 @@ pub fn encode_group_search_request(
     schema: LdapsSchema,
     user_dn_or_uid: &str,
 ) -> Vec<u8> {
+    encode_group_search_request_ext(msg_id, base_dn, schema, user_dn_or_uid, false)
+}
+
+/// Encodes a minimal LDAPv3 SearchRequest with optional AD nested-group
+/// `LDAP_MATCHING_RULE_IN_CHAIN` (`1.2.840.113556.1.4.1941`) and RFC 2307
+/// `(&(objectClass=posixGroup)(memberUid=<uid>))` filters.
+#[must_use]
+pub fn encode_group_search_request_ext(
+    msg_id: i32,
+    base_dn: &str,
+    schema: LdapsSchema,
+    user_dn_or_uid: &str,
+    ad_nested_groups: bool,
+) -> Vec<u8> {
     let filter_tlv = match schema {
+        LdapsSchema::AdMemberof if ad_nested_groups => {
+            // extensibleMatch [9]: matchingRule = 1.2.840.113556.1.4.1941, type = member, matchValue = user_dn
+            let mut body = encode_ber_tlv(0x81, b"1.2.840.113556.1.4.1941");
+            body.extend_from_slice(&encode_ber_tlv(0x82, b"member"));
+            body.extend_from_slice(&encode_ber_tlv(0x83, user_dn_or_uid.as_bytes()));
+            encode_ber_tlv(0xa9, &body)
+        }
         LdapsSchema::AdMemberof => {
             // equalityMatch: member = user_dn_or_uid
             let mut body = encode_ber_tlv(0x04, b"member");
@@ -261,10 +282,14 @@ pub fn encode_group_search_request(
             encode_ber_tlv(0xa3, &body)
         }
         LdapsSchema::Rfc2307Posix => {
-            // equalityMatch: memberUid = user_dn_or_uid
-            let mut body = encode_ber_tlv(0x04, b"memberUid");
-            body.extend_from_slice(&encode_ber_tlv(0x04, user_dn_or_uid.as_bytes()));
-            encode_ber_tlv(0xa3, &body)
+            // AND [0]: (&(objectClass=posixGroup)(memberUid=user_dn_or_uid))
+            let mut oc = encode_ber_tlv(0x04, b"objectClass");
+            oc.extend_from_slice(&encode_ber_tlv(0x04, b"posixGroup"));
+            let mut mu = encode_ber_tlv(0x04, b"memberUid");
+            mu.extend_from_slice(&encode_ber_tlv(0x04, user_dn_or_uid.as_bytes()));
+            let mut and_body = encode_ber_tlv(0xa3, &oc);
+            and_body.extend_from_slice(&encode_ber_tlv(0xa3, &mu));
+            encode_ber_tlv(0xa0, &and_body)
         }
     };
     let attrs = encode_ber_tlv(0x30, &encode_ber_tlv(0x04, b"cn"));
@@ -520,17 +545,41 @@ pub fn authenticate_and_resolve_groups(
         tls.flush()?;
 
         let mut groups = Vec::new();
+        let mut entry_count = 0usize;
+        const MAX_LDAP_ENTRIES: usize = 1024;
         loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(LdapsError::MalformedBer("LDAP search exceeded deadline"));
+            }
+            let _ = tls.sock.set_read_timeout(Some(rem));
             let frame = read_ldap_frame(&mut tls)?;
             let (tag, body) = decode_ldap_op(&frame)?;
             match tag {
-                0x64 => groups.extend(decode_search_entry_cn(body)), // SearchResultEntry
-                0x65 => break,                                       // SearchResultDone
+                0x64 => {
+                    entry_count += 1;
+                    if entry_count > MAX_LDAP_ENTRIES {
+                        return Err(LdapsError::MalformedBer(
+                            "LDAP search exceeded max entry cap",
+                        ));
+                    }
+                    groups.extend(decode_search_entry_cn(body));
+                }
+                0x73 => continue, // SearchResultReference (AD ForestDnsZones/DomainDnsZones referrals)
+                0x65 => {
+                    let rc = decode_result_code(body)?;
+                    if rc != 0 {
+                        return Err(LdapsError::BindRejected(rc));
+                    }
+                    break;
+                }
                 _ => return Err(LdapsError::MalformedBer("unexpected search response tag")),
             }
         }
 
         let _ = tls.write_all(&encode_unbind_request(3));
+        let _ = tls.flush();
+        tls.conn.send_close_notify();
         let _ = tls.flush();
         groups.sort();
         groups.dedup();

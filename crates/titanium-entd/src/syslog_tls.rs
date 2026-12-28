@@ -76,9 +76,7 @@ pub fn send_rfc5424_over_tls(
 ) -> Result<(), SyslogTlsError> {
     if rfc5424_line.is_empty()
         || rfc5424_line.len() > MAX_SYSLOG_LINE_BYTES
-        || rfc5424_line
-            .bytes()
-            .any(|b| b == b'\r' || b == b'\n' || b == 0)
+        || rfc5424_line.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err(SyslogTlsError::InvalidMessage);
     }

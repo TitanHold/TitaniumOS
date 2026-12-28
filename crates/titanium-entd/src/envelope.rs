@@ -11,7 +11,7 @@ use std::fmt;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signature as Ed25519Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use fips204::ml_dsa_87;
 use fips204::traits::{SerDes, Verifier as MlDsaVerifier};
 use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
@@ -990,7 +990,7 @@ fn verify_ed25519_b64(
     let sig = Ed25519Signature::from_slice(&raw)
         .map_err(|e| EnvelopeError::InvalidSignature(format!("invalid Ed25519 sig bytes: {e}")))?;
     verifying_key
-        .verify(data, &sig)
+        .verify_strict(data, &sig)
         .map_err(|e| EnvelopeError::InvalidSignature(format!("Ed25519 verify failed: {e}")))
 }
 
@@ -1257,9 +1257,9 @@ fn validate_time_bounds(
             )));
         }
         let remaining_secs = expires_at.signed_duration_since(now).num_seconds();
-        if remaining_secs > max_ttl_secs {
+        if remaining_secs > max_ttl_secs.saturating_add(MAX_CLOCK_SKEW_SECS) {
             return Err(EnvelopeError::InvalidEnvelope(format!(
-                "expires_at is {remaining_secs}s in the future (max bound {max_ttl_secs}s)"
+                "expires_at is {remaining_secs}s in the future (max bound {max_ttl_secs}s + skew {MAX_CLOCK_SKEW_SECS}s)"
             )));
         }
     }
@@ -1289,14 +1289,21 @@ fn validate_org_id(org_id: &str) -> Result<()> {
 }
 
 fn validate_safe_id(field: &str, val: &str) -> Result<()> {
-    if val.is_empty() || val.len() > 128 {
+    if val.is_empty()
+        || val.len() > 128
+        || val == "."
+        || val == ".."
+        || val.starts_with('.')
+        || val.ends_with('.')
+        || val.contains("..")
+    {
         return Err(EnvelopeError::InvalidEnvelope(format!(
-            "{field} must be 1..=128 ASCII characters"
+            "{field} must be 1..=128 ASCII characters without '.'/'..' traversal"
         )));
     }
     if !val
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
         return Err(EnvelopeError::InvalidEnvelope(format!(
             "{field} '{val}' contains disallowed characters"
@@ -1318,10 +1325,13 @@ fn validate_https_url(field: &str, val: &str) -> Result<()> {
     if !val.starts_with("https://")
         || val.len() <= "https://".len()
         || val.len() > 2048
-        || val.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !val.is_ascii()
+        || val
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '#' | '\\'))
     {
         return Err(EnvelopeError::InvalidEnvelope(format!(
-            "{field} must be a valid https:// URL without whitespace or control characters"
+            "{field} must be a valid ASCII https:// URL without userinfo, fragment, or control chars"
         )));
     }
     Ok(())

@@ -4,11 +4,12 @@
 //! Server AD FS OIDC Application Groups using zero external crates beyond the
 //! existing locked `titanium-entd` dependencies.
 
+use crate::envelope::NoDupJsonValue;
 use crate::fetcher::{fetch_https_post_form, FetchError};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signature as Ed25519Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -81,6 +82,9 @@ impl PkcePair {
     }
 }
 
+/// Maximum permitted raw OIDC ID token size (32 KiB).
+pub const MAX_OIDC_JWT_BYTES: usize = 32 * 1024;
+
 /// Validates an OIDC issuer URL (HTTPS-only, FQDN required, rejects QuickConnect & bare IP).
 pub fn validate_oidc_issuer(issuer: &str) -> Result<String, OidcError> {
     let Some(rest) = issuer.strip_prefix("https://") else {
@@ -98,14 +102,23 @@ pub fn validate_oidc_issuer(issuer: &str) -> Result<String, OidcError> {
     let host_port = rest.split('/').next().unwrap_or("");
     let host = if let Some(after) = host_port.strip_prefix('[') {
         after.split_once(']').map(|(v6, _)| v6).unwrap_or("")
+    } else if let Some((h, p)) = host_port.split_once(':') {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(OidcError::InvalidIssuer(issuer.to_string()));
+        }
+        if p.parse::<u16>().ok().filter(|&v| v > 0).is_none() {
+            return Err(OidcError::InvalidIssuer(issuer.to_string()));
+        }
+        h
     } else {
-        host_port.split(':').next().unwrap_or("")
+        host_port
     };
-    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
-        return Err(OidcError::InvalidIssuer(issuer.to_string()));
-    }
-    let lower_host = host.to_ascii_lowercase();
-    if lower_host.ends_with(".quickconnect.to") || lower_host == "quickconnect.to" {
+    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower_host.is_empty()
+        || lower_host.parse::<IpAddr>().is_ok()
+        || lower_host.ends_with(".quickconnect.to")
+        || lower_host == "quickconnect.to"
+    {
         return Err(OidcError::InvalidIssuer(issuer.to_string()));
     }
     Ok(issuer.trim_end_matches('/').to_string())
@@ -173,13 +186,48 @@ struct JwsHeader {
     alg: String,
     #[serde(default)]
     kid: Option<String>,
+    #[serde(default)]
+    crit: Option<serde_json::Value>,
+}
+
+/// OIDC `aud` claim supporting both single string and array of strings per RFC 7519 §4.1.3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OidcAudience {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl OidcAudience {
+    #[must_use]
+    pub fn contains(&self, expected: &str) -> bool {
+        match self {
+            Self::Single(s) => s == expected,
+            Self::Multiple(list) => list.iter().any(|s| s == expected),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Multiple(list) => list.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Validated OIDC ID-token claims.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OidcIdTokenClaims {
     pub iss: String,
-    pub aud: String,
+    pub aud: OidcAudience,
+    #[serde(default)]
+    pub azp: Option<String>,
     pub sub: String,
     pub exp: i64,
     #[serde(default)]
@@ -219,6 +267,11 @@ pub fn normalize_enterprise_identity(
         .to_ascii_lowercase();
     if local.is_empty()
         || local.len() > 32
+        || local == "."
+        || local == ".."
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
         || !local.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })
@@ -249,6 +302,9 @@ pub fn verify_eddsa_id_token(
     expected_nonce: &str,
     now: DateTime<Utc>,
 ) -> Result<OidcIdTokenClaims, OidcError> {
+    if jwt.len() > MAX_OIDC_JWT_BYTES {
+        return Err(OidcError::InvalidToken("JWT exceeds 32 KiB limit"));
+    }
     let mut parts = jwt.split('.');
     let (Some(hdr_b64), Some(pay_b64), Some(sig_b64), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -261,9 +317,15 @@ pub fn verify_eddsa_id_token(
     let hdr_bytes = B64URL
         .decode(hdr_b64)
         .map_err(|_| OidcError::InvalidToken("invalid base64url header"))?;
-    let header: JwsHeader = serde_json::from_slice(&hdr_bytes)?;
+    let hdr_nd: NoDupJsonValue = serde_json::from_slice(&hdr_bytes)?;
+    let header: JwsHeader = serde_json::from_value(hdr_nd.0)?;
     if header.alg != "EdDSA" {
         return Err(OidcError::UnsupportedAlgorithm(header.alg));
+    }
+    if header.crit.is_some() {
+        return Err(OidcError::InvalidToken(
+            "unsupported critical (crit) JWS header parameter",
+        ));
     }
     let kid = header
         .kid
@@ -280,13 +342,14 @@ pub fn verify_eddsa_id_token(
     let sig = Ed25519Signature::from_slice(&sig_bytes).map_err(|_| OidcError::BadSignature)?;
     let signing_input = format!("{hdr_b64}.{pay_b64}");
     jwk.verifying_key
-        .verify(signing_input.as_bytes(), &sig)
+        .verify_strict(signing_input.as_bytes(), &sig)
         .map_err(|_| OidcError::BadSignature)?;
 
     let pay_bytes = B64URL
         .decode(pay_b64)
         .map_err(|_| OidcError::InvalidToken("invalid base64url payload"))?;
-    let claims: OidcIdTokenClaims = serde_json::from_slice(&pay_bytes)?;
+    let pay_nd: NoDupJsonValue = serde_json::from_slice(&pay_bytes)?;
+    let claims: OidcIdTokenClaims = serde_json::from_value(pay_nd.0)?;
     validate_id_token_claims(
         &claims,
         expected_issuer,
@@ -311,8 +374,18 @@ pub fn validate_id_token_claims(
             claims.iss
         )));
     }
-    if claims.aud != expected_audience {
+    if !claims.aud.contains(expected_audience) {
         return Err(OidcError::ClaimRejected("audience mismatch".into()));
+    }
+    if claims.aud.len() > 1 && claims.azp.as_deref() != Some(expected_audience) {
+        return Err(OidcError::ClaimRejected(
+            "multi-audience ID token requires matching azp claim".into(),
+        ));
+    }
+    if claims.sub.trim().is_empty() || expected_nonce.is_empty() {
+        return Err(OidcError::ClaimRejected(
+            "sub and expected nonce must be non-empty".into(),
+        ));
     }
     let nonce_ok: bool = claims
         .nonce
@@ -323,17 +396,17 @@ pub fn validate_id_token_claims(
         return Err(OidcError::ClaimRejected("nonce mismatch".into()));
     }
     let now_ts = now.timestamp();
-    if now_ts >= claims.exp + MAX_OIDC_CLOCK_SKEW_SECS {
+    if now_ts >= claims.exp.saturating_add(MAX_OIDC_CLOCK_SKEW_SECS) {
         return Err(OidcError::ClaimRejected("ID token expired".into()));
     }
     if let Some(nbf) = claims.nbf {
-        if now_ts + MAX_OIDC_CLOCK_SKEW_SECS < nbf {
+        if now_ts.saturating_add(MAX_OIDC_CLOCK_SKEW_SECS) < nbf {
             return Err(OidcError::ClaimRejected(
                 "ID token not yet valid (nbf)".into(),
             ));
         }
     }
-    if claims.iat > now_ts + MAX_OIDC_CLOCK_SKEW_SECS {
+    if claims.iat > now_ts.saturating_add(MAX_OIDC_CLOCK_SKEW_SECS) {
         return Err(OidcError::ClaimRejected(
             "ID token iat too far in future".into(),
         ));
@@ -350,13 +423,13 @@ pub fn exchange_authorization_code(
     code: &str,
     pkce: &PkcePair,
 ) -> Result<String, OidcError> {
-    let form = format!(
+    let form = Zeroizing::new(format!(
         "grant_type=authorization_code&client_id={}&redirect_uri={}&code={}&code_verifier={}",
         percent_encode_component(client_id),
         percent_encode_component(redirect_uri),
         percent_encode_component(code),
         percent_encode_component(pkce.verifier()),
-    );
+    ));
     let body = fetch_https_post_form(token_endpoint, tls_config, form.as_bytes())?;
     let val: serde_json::Value = serde_json::from_slice(&body)?;
     val.get("id_token")

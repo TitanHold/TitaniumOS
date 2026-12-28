@@ -12,18 +12,40 @@ use titanium_entd::runtime::{run_daemon_loop, DEFAULT_SYNC_INTERVAL_SECS_FALLBAC
 const DEFAULT_CONFIG_PATH: &str = "/var/lib/titaniumos-ent/enrolled.json";
 const DEFAULT_OS_VERSION: &str = "0.0.0.0";
 
+fn read_os_version() -> String {
+    std::fs::read_to_string("/etc/lsb-release")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|ln| ln.strip_prefix("CHROMEOS_RELEASE_VERSION="))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_OS_VERSION.to_string())
+}
+
+fn read_hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "titaniumos".to_string())
+}
+
 struct CliArgs {
     config_path: PathBuf,
     state_dir: Option<PathBuf>,
     run_dir: Option<PathBuf>,
+    usbguard_path: Option<PathBuf>,
     sync_interval_secs: u64,
     once: bool,
 }
 
-fn parse_args() -> CliArgs {
+fn parse_args() -> Result<CliArgs, String> {
     let mut config_path = PathBuf::from(DEFAULT_CONFIG_PATH);
     let mut state_dir = None;
     let mut run_dir = None;
+    let mut usbguard_path = None;
     let mut sync_interval_secs = DEFAULT_SYNC_INTERVAL_SECS_FALLBACK;
     let mut once = false;
 
@@ -31,44 +53,61 @@ fn parse_args() -> CliArgs {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--config") => {
-                if let Some(val) = args.next() {
-                    config_path = PathBuf::from(val);
-                }
+                let val = args.next().ok_or("--config requires a path argument")?;
+                config_path = PathBuf::from(val);
             }
             Some("--state-dir") => {
-                if let Some(val) = args.next() {
-                    state_dir = Some(PathBuf::from(val));
-                }
+                let val = args.next().ok_or("--state-dir requires a path argument")?;
+                state_dir = Some(PathBuf::from(val));
             }
             Some("--run-dir") => {
-                if let Some(val) = args.next() {
-                    run_dir = Some(PathBuf::from(val));
-                }
+                let val = args.next().ok_or("--run-dir requires a path argument")?;
+                run_dir = Some(PathBuf::from(val));
+            }
+            Some("--usbguard-path") => {
+                let val = args
+                    .next()
+                    .ok_or("--usbguard-path requires a path argument")?;
+                usbguard_path = Some(PathBuf::from(val));
             }
             Some("--sync-interval") => {
-                if let Some(val) = args.next().and_then(|v| v.to_str().map(str::to_owned)) {
-                    if let Ok(parsed) = val.parse::<u64>() {
-                        sync_interval_secs = parsed;
-                    }
-                }
+                let val = args
+                    .next()
+                    .and_then(|v| v.to_str().map(str::to_owned))
+                    .ok_or("--sync-interval requires a numeric seconds argument")?;
+                sync_interval_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --sync-interval value '{val}'"))?;
             }
             Some("--once") => {
                 once = true;
             }
-            _ => {}
+            other => {
+                return Err(format!(
+                    "unknown argument: {}",
+                    other.unwrap_or("<non-utf8>")
+                ));
+            }
         }
     }
-    CliArgs {
+    Ok(CliArgs {
         config_path,
         state_dir,
         run_dir,
+        usbguard_path,
         sync_interval_secs,
         once,
-    }
+    })
 }
 
 fn main() -> ExitCode {
-    let cli = parse_args();
+    let cli = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("titanium-entd: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
     let cfg = match DaemonConfig::load_or_unmanaged(&cli.config_path) {
         StartupDecision::FastExitUnmanaged { reason } => {
             // Strict ADR-ENT-001 fast exit: zero sockets, zero outbound network, zero timers.
@@ -78,14 +117,28 @@ fn main() -> ExitCode {
         StartupDecision::RunManaged(cfg) => cfg,
     };
 
-    let mut paths = match (cli.state_dir.as_deref(), cli.run_dir.as_deref()) {
-        (Some(sd), Some(rd)) => RuntimePaths::from_roots(
-            sd,
-            rd,
-            PathBuf::from("/etc/usbguard/rules.d/90-enterprise.conf"),
-        ),
-        _ => RuntimePaths::production(cli.config_path.clone()),
-    };
+    let mut paths = RuntimePaths::production(cli.config_path.clone());
+    if let Some(sd) = cli.state_dir.as_deref() {
+        let usb = cli
+            .usbguard_path
+            .clone()
+            .unwrap_or_else(|| paths.usbguard_dropin_path.clone());
+        let rd = cli
+            .run_dir
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("/run/titaniumos"));
+        paths = RuntimePaths::from_roots(sd, rd, usb);
+    } else if let Some(rd) = cli.run_dir.as_deref() {
+        let usb = cli
+            .usbguard_path
+            .clone()
+            .unwrap_or_else(|| rd.join("usbguard/90-enterprise.conf"));
+        paths = RuntimePaths::from_roots(std::path::Path::new("/var/lib/titaniumos-ent"), rd, usb);
+        paths.state_path = PathBuf::from("/var/lib/titaniumos-ent/state/state.json");
+    }
+    if let Some(usb) = cli.usbguard_path {
+        paths.usbguard_dropin_path = usb;
+    }
     paths.enrolled_config_path = cli.config_path;
 
     let subject = SubjectContext {
@@ -93,12 +146,14 @@ fn main() -> ExitCode {
         ..SubjectContext::default()
     };
     let mut executor = SpoolActionExecutor::new(paths.action_spool_dir.clone());
+    let os_version = read_os_version();
+    let hostname = read_hostname();
     match run_daemon_loop(
         &paths,
         &subject,
         &mut executor,
-        DEFAULT_OS_VERSION,
-        "titaniumos",
+        &os_version,
+        &hostname,
         cli.sync_interval_secs,
         cli.once,
     ) {

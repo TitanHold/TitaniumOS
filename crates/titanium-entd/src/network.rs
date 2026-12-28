@@ -4,6 +4,7 @@
 //! RFC1918 isolation (`table inet titaniumos_fw`) and rejects insecure Wi-Fi/EAP/TLS configs.
 
 use crate::envelope::{DohMode, NetworkOncPolicy, TunnelMode};
+use crate::fetcher::parse_pem_cert_der;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -106,11 +107,15 @@ fn validate_cidr(raw: &str) -> Result<ParsedCidr, NetworkPolicyError> {
             return Err(NetworkPolicyError::ForbiddenCidr(raw.to_string()));
         }
         let candidate = v6_range(v6, prefix);
-        let forbidden_v6: [(Ipv6Addr, u8); 5] = [
+        let forbidden_v6: [(Ipv6Addr, u8); 9] = [
             (Ipv6Addr::UNSPECIFIED, 128),
+            (Ipv6Addr::UNSPECIFIED, 96),
             (Ipv6Addr::LOCALHOST, 128),
             (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
+            (Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
+            (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 64),
             (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+            (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
             (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
         ];
         if forbidden_v6
@@ -132,6 +137,11 @@ fn validate_cidr(raw: &str) -> Result<ParsedCidr, NetworkPolicyError> {
 /// Uses a separate table (`inet titaniumos_ent_endpoints`) so guest `crosvm`/`vmtap*`
 /// RFC1918 isolation inside `table inet titaniumos_fw` is never modified or punctured.
 pub fn compile_enterprise_nftables_set(cidrs: &[String]) -> Result<String, NetworkPolicyError> {
+    if cidrs.len() > 256 {
+        return Err(NetworkPolicyError::InvalidCidr(
+            "allowed_enterprise_cidrs exceeds maximum 256 entries".into(),
+        ));
+    }
     let mut v4_set = BTreeSet::new();
     let mut v6_set = BTreeSet::new();
     for raw in cidrs {
@@ -148,11 +158,14 @@ pub fn compile_enterprise_nftables_set(cidrs: &[String]) -> Result<String, Netwo
     let mut out = String::from(
         "#!/usr/sbin/nft -f\n\
          # Managed by titanium-entd (host-only enterprise endpoint sets; guest isolation untouched)\n\
+         table inet titaniumos_ent_endpoints\n\
+         flush table inet titaniumos_ent_endpoints\n\
          table inet titaniumos_ent_endpoints {\n",
     );
     out.push_str("  set enterprise_allowed_endpoints_v4 {\n");
     out.push_str("    type ipv4_addr\n");
     out.push_str("    flags interval\n");
+    out.push_str("    auto-merge\n");
     if !v4_set.is_empty() {
         let joined: Vec<&str> = v4_set.iter().map(String::as_str).collect();
         out.push_str(&format!("    elements = {{ {} }}\n", joined.join(", ")));
@@ -162,6 +175,7 @@ pub fn compile_enterprise_nftables_set(cidrs: &[String]) -> Result<String, Netwo
     out.push_str("  set enterprise_allowed_endpoints_v6 {\n");
     out.push_str("    type ipv6_addr\n");
     out.push_str("    flags interval\n");
+    out.push_str("    auto-merge\n");
     if !v6_set.is_empty() {
         let joined: Vec<&str> = v6_set.iter().map(String::as_str).collect();
         out.push_str(&format!("    elements = {{ {} }}\n", joined.join(", ")));
@@ -200,6 +214,11 @@ pub fn validate_and_compile_onc(onc: &NetworkOncPolicy) -> Result<Value, Network
         {
             return Err(NetworkPolicyError::InvalidCaPem(
                 "missing X.509 CERTIFICATE PEM boundaries",
+            ));
+        }
+        if parse_pem_cert_der(pem).is_err() {
+            return Err(NetworkPolicyError::InvalidCaPem(
+                "malformed X.509 CERTIFICATE PEM content",
             ));
         }
         let guid = "titaniumos-org-ca".to_string();
@@ -268,6 +287,7 @@ pub fn validate_and_compile_onc(onc: &NetworkOncPolicy) -> Result<Value, Network
         }));
     }
 
+    let mut tunnel_cfg: Option<Value> = None;
     match onc.tunnel.mode {
         TunnelMode::None => {
             if onc.tunnel.warp_org.is_some() || onc.tunnel.wireguard_endpoint.is_some() {
@@ -282,9 +302,13 @@ pub fn validate_and_compile_onc(onc: &NetworkOncPolicy) -> Result<Value, Network
                     "tunnel.mode=warp requires warp_org",
                 ));
             };
-            if org.is_empty() || org.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            if org.is_empty()
+                || !org.is_ascii()
+                || org.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
                 return Err(NetworkPolicyError::InvalidTunnel("invalid warp_org"));
             }
+            tunnel_cfg = Some(json!({ "Mode": "warp", "WarpOrg": org }));
         }
         TunnelMode::Wireguard => {
             let Some(ref ep) = onc.tunnel.wireguard_endpoint else {
@@ -292,6 +316,11 @@ pub fn validate_and_compile_onc(onc: &NetworkOncPolicy) -> Result<Value, Network
                     "tunnel.mode=wireguard requires wireguard_endpoint",
                 ));
             };
+            if !ep.is_ascii() || ep.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(NetworkPolicyError::InvalidTunnel(
+                    "invalid wireguard_endpoint characters",
+                ));
+            }
             let Some((h, p)) = ep.rsplit_once(':') else {
                 return Err(NetworkPolicyError::InvalidTunnel(
                     "wireguard_endpoint must be host:port",
@@ -302,8 +331,16 @@ pub fn validate_and_compile_onc(onc: &NetworkOncPolicy) -> Result<Value, Network
                     "invalid wireguard_endpoint host or port",
                 ));
             }
+            tunnel_cfg = Some(json!({ "Mode": "wireguard", "Endpoint": ep }));
         }
-        TunnelMode::Ikev2 => {}
+        TunnelMode::Ikev2 => {
+            if onc.tunnel.warp_org.is_some() || onc.tunnel.wireguard_endpoint.is_some() {
+                return Err(NetworkPolicyError::InvalidTunnel(
+                    "tunnel.mode=ikev2 must not set warp_org or wireguard_endpoint",
+                ));
+            }
+            tunnel_cfg = Some(json!({ "Mode": "ikev2" }));
+        }
     }
 
     let doh_mode_str = match onc.doh_mode {
@@ -311,15 +348,20 @@ pub fn validate_and_compile_onc(onc: &NetworkOncPolicy) -> Result<Value, Network
         DohMode::Automatic => "automatic",
     };
 
+    let mut global_cfg = json!({
+        "DisableNetworkTypes": [],
+        "TitaniumDohMode": doh_mode_str,
+        "TitaniumDohTemplates": onc.doh_templates,
+    });
+    if let Some(tc) = tunnel_cfg {
+        global_cfg["TitaniumTunnel"] = tc;
+    }
+
     Ok(json!({
         "Type": "UnencryptedConfiguration",
         "Certificates": certificates,
         "NetworkConfigurations": network_configs,
-        "GlobalNetworkConfiguration": {
-            "DisableNetworkTypes": [],
-            "TitaniumDohMode": doh_mode_str,
-            "TitaniumDohTemplates": onc.doh_templates,
-        }
+        "GlobalNetworkConfiguration": global_cfg,
     }))
 }
 

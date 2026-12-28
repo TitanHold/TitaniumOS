@@ -89,7 +89,7 @@ impl HttpsUrl {
             let (v6, tail) = after_bracket
                 .split_once(']')
                 .ok_or_else(|| FetchError::InvalidUrl(raw.to_string()))?;
-            if v6.is_empty() {
+            if v6.is_empty() || v6.parse::<std::net::Ipv6Addr>().is_err() {
                 return Err(FetchError::InvalidUrl(raw.to_string()));
             }
             let port = if tail.is_empty() {
@@ -452,7 +452,13 @@ fn fetch_https_request(
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     let mut saw_unexpected_eof = false;
+    let mut expected_total_len: Option<usize> = None;
     loop {
+        if let Some(total) = expected_total_len {
+            if raw.len() >= total {
+                break;
+            }
+        }
         let timeout = remaining_timeout(deadline)?;
         stream.sock.set_read_timeout(Some(timeout))?;
         match stream.read(&mut buf) {
@@ -462,6 +468,30 @@ fn fetch_https_request(
                     return Err(FetchError::ResponseTooLarge(MAX_RESPONSE_BYTES));
                 }
                 raw.extend_from_slice(&buf[..n]);
+                if expected_total_len.is_none() {
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Ok(hdr_str) = std::str::from_utf8(&raw[..hdr_end]) {
+                            let has_chunked = hdr_str.lines().any(|ln| {
+                                ln.split_once(':').is_some_and(|(k, v)| {
+                                    k.eq_ignore_ascii_case("transfer-encoding")
+                                        && v.to_ascii_lowercase().contains("chunked")
+                                })
+                            });
+                            if !has_chunked {
+                                if let Some(cl) = hdr_str.lines().find_map(|ln| {
+                                    let (k, v) = ln.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                }) {
+                                    if hdr_end + 4 + cl <= MAX_RESPONSE_BYTES {
+                                        expected_total_len = Some(hdr_end + 4 + cl);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             // Only tolerate missing close_notify if a complete Content-Length body arrived.
@@ -473,7 +503,11 @@ fn fetch_https_request(
         }
     }
 
-    let (resp_body, has_content_length) = parse_http_ok_body_with_meta(&raw)?;
+    stream.conn.send_close_notify();
+    let _ = stream.flush();
+
+    let allow_dynamic = method != "GET";
+    let (resp_body, has_content_length) = parse_http_body_inner(&raw, allow_dynamic)?;
     if saw_unexpected_eof && !has_content_length {
         return Err(FetchError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -483,14 +517,48 @@ fn fetch_https_request(
     Ok(resp_body)
 }
 
+/// Decodes a bounded HTTP/1.1 `chunked` body for dynamic POST endpoints.
+fn decode_chunked_body(mut rest: &[u8]) -> Result<Vec<u8>, FetchError> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or(FetchError::MalformedHttp)?;
+        let size_line =
+            std::str::from_utf8(&rest[..crlf]).map_err(|_| FetchError::MalformedHttp)?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(FetchError::MalformedHttp);
+        }
+        let chunk_len =
+            usize::from_str_radix(size_hex, 16).map_err(|_| FetchError::MalformedHttp)?;
+        rest = &rest[crlf + 2..];
+        if chunk_len == 0 {
+            if !rest.starts_with(b"\r\n") && !rest.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Err(FetchError::MalformedHttp);
+            }
+            return Ok(out);
+        }
+        if rest.len() < chunk_len + 2 || &rest[chunk_len..chunk_len + 2] != b"\r\n" {
+            return Err(FetchError::MalformedHttp);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_RESPONSE_BYTES {
+            return Err(FetchError::ResponseTooLarge(MAX_RESPONSE_BYTES));
+        }
+        out.extend_from_slice(&rest[..chunk_len]);
+        rest = &rest[chunk_len + 2..];
+    }
+}
+
 /// Parses an HTTP/1.1 response and returns the body strictly when status is `200`,
 /// rejecting `Transfer-Encoding` and validating `Content-Length` if present.
 pub fn parse_http_ok_body(raw: &[u8]) -> Result<Vec<u8>, FetchError> {
-    let (body, _) = parse_http_ok_body_with_meta(raw)?;
+    let (body, _) = parse_http_body_inner(raw, false)?;
     Ok(body)
 }
 
-fn parse_http_ok_body_with_meta(raw: &[u8]) -> Result<(Vec<u8>, bool), FetchError> {
+fn parse_http_body_inner(raw: &[u8], allow_dynamic: bool) -> Result<(Vec<u8>, bool), FetchError> {
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -516,11 +584,17 @@ fn parse_http_ok_body_with_meta(raw: &[u8]) -> Result<(Vec<u8>, bool), FetchErro
     let code = code_str
         .parse::<u16>()
         .map_err(|_| FetchError::MalformedHttp)?;
-    if code != 200 {
+    let status_ok = if allow_dynamic {
+        matches!(code, 200 | 201 | 202 | 204)
+    } else {
+        code == 200
+    };
+    if !status_ok {
         return Err(FetchError::HttpStatus(code));
     }
 
     let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
     let mut header_count = 0usize;
     for line in lines {
         header_count += 1;
@@ -538,7 +612,11 @@ fn parse_http_ok_body_with_meta(raw: &[u8]) -> Result<(Vec<u8>, bool), FetchErro
         let lower_name = name.to_ascii_lowercase();
         let trimmed_val = val.trim();
         if lower_name == "transfer-encoding" {
-            return Err(FetchError::UnsupportedTransferEncoding);
+            if allow_dynamic && trimmed_val.eq_ignore_ascii_case("chunked") {
+                is_chunked = true;
+            } else {
+                return Err(FetchError::UnsupportedTransferEncoding);
+            }
         }
         if lower_name == "content-length" {
             if trimmed_val.is_empty() || !trimmed_val.bytes().all(|b| b.is_ascii_digit()) {
@@ -557,6 +635,15 @@ fn parse_http_ok_body_with_meta(raw: &[u8]) -> Result<(Vec<u8>, bool), FetchErro
     }
 
     let body = &raw[header_end + 4..];
+    if is_chunked {
+        if content_length.is_some() {
+            return Err(FetchError::MalformedHttp);
+        }
+        return Ok((decode_chunked_body(body)?, true));
+    }
+    if code == 204 {
+        return Ok((Vec::new(), true));
+    }
     if let Some(expected) = content_length {
         if body.len() != expected {
             return Err(FetchError::ContentLengthMismatch {
