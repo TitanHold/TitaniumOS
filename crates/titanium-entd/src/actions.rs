@@ -470,4 +470,29 @@ mod tests {
         assert_eq!(exec.calls[4], "REMOTE_WIPE");
         let _ = org_ml_pk.clone().into_bytes();
     }
+
+    #[test]
+    fn verifies_offutt_cross_crate_receipt_vector_byte_for_byte() {
+        let fix: Value = serde_json::from_str(FIXTURE_JSON).unwrap();
+        let entry = &fix["receipt"];
+        let dev_vk =
+            decode_ed25519_pubkey_b64(entry["device_ed25519_pubkey_b64"].as_str().unwrap())
+                .unwrap();
+        let wire: SignedActionReceipt = serde_json::from_value(entry["wire"].clone()).unwrap();
+        assert_eq!(wire.device_key_id, entry["device_key_id"].as_str().unwrap());
+        let canon = canonical_json_bytes(&wire.receipt).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&canon).unwrap(),
+            entry["canonical_json"].as_str().unwrap()
+        );
+        let mut msg = RECEIPT_DOMAIN_PREFIX.to_vec();
+        msg.extend_from_slice(&canon);
+        let sig_bytes: [u8; 64] = BASE64
+            .decode(&wire.device_signature_ed25519_b64)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+        dev_vk.verify(&msg, &sig).unwrap();
+    }
 }
