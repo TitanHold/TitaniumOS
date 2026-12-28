@@ -299,7 +299,7 @@ diff --git a/update_engine/cros/omaha_request_action.cc b/update_engine/cros/oma
 index 07674e89..6975f8bc 100644
 --- a/update_engine/cros/omaha_request_action.cc
 +++ b/update_engine/cros/omaha_request_action.cc
-@@ -6,19 +6,36 @@
+@@ -6,18 +6,36 @@
  
  #include <inttypes.h>
  
@@ -307,7 +307,7 @@ index 07674e89..6975f8bc 100644
 +#include <sys/stat.h>
 +#include <unistd.h>
 +
- #include <cstdint>
++#include <cstdint>
 +#include <cstring>
  #include <limits>
 +#include <memory>
