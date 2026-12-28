@@ -280,7 +280,7 @@ class RebrandCoverageAndCliTests(unittest.TestCase):
                 spec.loader.exec_module(mod)
 
     def test_png_resource_maps_contract(self) -> None:
-        expected_percent_rids = {11241, 11265, 11278, 11280, 11346, 37236, 47220}
+        expected_percent_rids = {11241, 11265, 11277, 11279, 11346, 37216, 47120}
         self.assertEqual(set(MOD.CHROME_100_PNG_MAP.keys()), expected_percent_rids)
         self.assertEqual(set(MOD.CHROME_200_PNG_MAP.keys()), expected_percent_rids)
         self.assertEqual(
@@ -300,8 +300,8 @@ class RebrandCoverageAndCliTests(unittest.TestCase):
         self.assertEqual(MOD.CHROME_200_PNG_MAP[11265], ("icon_160.png", (160, 160)))
         self.assertEqual(MOD.CHROME_100_PNG_MAP[11346], ("wordmark_90x34.png", (90, 34)))
         self.assertEqual(MOD.CHROME_200_PNG_MAP[11346], ("wordmark_180x68.png", (180, 68)))
-        self.assertEqual(MOD.CHROME_100_PNG_MAP[47220], ("avatar_384.png", (384, 384)))
-        self.assertEqual(MOD.CHROME_200_PNG_MAP[47220], ("avatar_384.png", (384, 384)))
+        self.assertEqual(MOD.CHROME_100_PNG_MAP[47120], ("avatar_384.png", (384, 384)))
+        self.assertEqual(MOD.CHROME_200_PNG_MAP[47120], ("avatar_384.png", (384, 384)))
 
     def test_rebrand_en_gb_pak(self) -> None:
         zstd_blob = b"\x28\xb5\x2f\xfd\x01\x02Google Chrome"

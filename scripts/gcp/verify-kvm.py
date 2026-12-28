@@ -1105,7 +1105,7 @@ if not res_p.is_file():
 else:
     res_map = dict(parse_pak(res_p.read_bytes()))
     ok = True
-    for rid in (18302, 52371, 28698):
+    for rid in (18552, 52220, 28944):
         p = res_map.get(rid)
         if not p:
             ok = False
@@ -1114,7 +1114,7 @@ else:
             txt = subprocess.run(["zstd", "-d", "-q", "--stdout"], input=p, capture_output=True, check=True).stdout.decode("utf-8")
         else:
             txt = p.decode("utf-8", errors="replace")
-        if rid == 28698:
+        if rid == 28944:
             m = re.search(r'<g\b[^>]*\bid="google-g"[^>]*>.*?</g>', txt, re.S)
             if not m or "#1f4e79" not in m.group(0) or "#6ea8de" not in m.group(0):
                 ok = False
