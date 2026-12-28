@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Andrew D. Paolucci
-# Distributed under the terms of the MIT License.
+# Distributed under the terms of the Apache-2.0 License.
 #
 # Provisions and unlocks the persistent local cryptohome vault for TitaniumUser
 # and seeds /home/chronos/{.oobe_completed,Local State} before session_manager
@@ -46,9 +46,12 @@ ensure_vault_key() {
     return 0
   fi
 
-  local tmp_key="${KEY_FILE}.tmp.$$"
-  umask 0177
-  openssl rand -hex 32 > "${tmp_key}"
+  local tmp_key
+  tmp_key=$(mktemp "${KEY_FILE}.tmp.XXXXXXXXXX")
+  (
+    umask 0177
+    openssl rand -hex 32 > "${tmp_key}"
+  )
   chmod 0600 "${tmp_key}"
   chown root:root "${tmp_key}"
   mv -f "${tmp_key}" "${KEY_FILE}"
@@ -112,8 +115,8 @@ provision_and_mount_vault() {
         auth_failed=1
       elif ! run_cryptohome_log prepare_persistent_vault \
           --auth_session_id="${auth_id}"; then
+        # Credential succeeded; treat vault mount error as transient/retryable instead of wiping.
         ok=0
-        auth_failed=1
       fi
     else
       # Follow Chrome provisioning order: create -> prepare_persistent_vault -> add_auth_factor.
@@ -163,12 +166,20 @@ seed_local_state() {
   chown chronos:chronos "${CHRONOS_DIR}"
   chmod 0755 "${CHRONOS_DIR}"
 
+  if [ -L "${OOBE_FILE}" ]; then
+    log_err "Refusing to follow symlink at ${OOBE_FILE}"
+    return 1
+  fi
   if [ ! -e "${OOBE_FILE}" ]; then
     : > "${OOBE_FILE}"
   fi
-  chown chronos:chronos "${OOBE_FILE}"
+  chown -h chronos:chronos "${OOBE_FILE}"
   chmod 0644 "${OOBE_FILE}"
 
+  if [ -L "${LOCAL_STATE}" ]; then
+    log_err "Refusing to follow symlink at ${LOCAL_STATE}"
+    return 1
+  fi
   local base_json="{}"
   if [ -s "${LOCAL_STATE}" ]; then
     if jq -e 'type == "object"' "${LOCAL_STATE}" >/dev/null 2>&1; then
@@ -185,7 +196,8 @@ seed_local_state() {
     avatar_path="/usr/share/titaniumos/branding/assets/logos/avatar_384.png"
   fi
 
-  local tmp_state="${LOCAL_STATE}.tmp.$$"
+  local tmp_state
+  tmp_state=$(mktemp "${LOCAL_STATE}.tmp.XXXXXXXXXX")
   if ! printf '%s' "${base_json}" | jq \
       --arg user "${USER_ID}" \
       --arg display "${DISPLAY_NAME}" \
@@ -257,6 +269,10 @@ seed_user_preferences() {
   fi
 
   local prefs_file="${user_dir}/Preferences"
+  if [ -L "${prefs_file}" ]; then
+    log_err "Refusing to follow symlink at ${prefs_file}"
+    return 1
+  fi
   local base_prefs="{}"
   if [ -s "${prefs_file}" ]; then
     if jq -e 'type == "object"' "${prefs_file}" >/dev/null 2>&1; then
@@ -267,7 +283,8 @@ seed_user_preferences() {
     fi
   fi
 
-  local tmp_prefs="${prefs_file}.tmp.$$"
+  local tmp_prefs
+  tmp_prefs=$(mktemp "${prefs_file}.tmp.XXXXXXXXXX")
   if ! printf '%s' "${base_prefs}" | jq \
       --arg start_url "${START_PAGE_URL}" \
       '

@@ -299,11 +299,15 @@ diff --git a/update_engine/cros/omaha_request_action.cc b/update_engine/cros/oma
 index 07674e89..6975f8bc 100644
 --- a/update_engine/cros/omaha_request_action.cc
 +++ b/update_engine/cros/omaha_request_action.cc
-@@ -6,18 +6,32 @@
+@@ -6,19 +6,36 @@
  
  #include <inttypes.h>
  
-+#include <cstdint>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
+ #include <cstdint>
 +#include <cstring>
  #include <limits>
 +#include <memory>
@@ -332,7 +336,7 @@ index 07674e89..6975f8bc 100644
  #include <base/strings/stringprintf.h>
  #include <base/time/time.h>
  #include <brillo/key_value_store.h>
-@@ -252,6 +266,20 @@ void OmahaRequestAction::PerformAction() {
+@@ -252,6 +269,20 @@ void OmahaRequestAction::PerformAction() {
    // Set X-Goog-Update headers.
    auto* system_state = SystemState::Get();
    const auto* params = system_state->request_params();
@@ -353,7 +357,7 @@ index 07674e89..6975f8bc 100644
    auto* update_attempter = system_state->update_attempter();
    bool interactive = params->interactive() || !update_attempter->IsUpdating();
    http_fetcher_->SetHeader(kXGoogleUpdateInteractivity,
-@@ -365,6 +393,9 @@ bool OmahaRequestAction::ParsePackage(OmahaParserData::App* app,
+@@ -365,6 +396,9 @@ bool OmahaRequestAction::ParsePackage(OmahaParserData::App* app,
      }
  
      out_package.fp = package.fp;
@@ -363,7 +367,7 @@ index 07674e89..6975f8bc 100644
  
      if (i < app->postinstall_action->is_delta_payloads.size()) {
        out_package.is_delta =
-@@ -490,6 +521,546 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
+@@ -490,6 +524,637 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
    }
  }
  
@@ -399,7 +403,80 @@ index 07674e89..6975f8bc 100644
 +    std::unique_ptr<EVP_SIGNATURE, decltype(&EVP_SIGNATURE_free)>;
 +using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
 +
++bool IsValidMirrorAuthority(const std::string& authority) {
++  if (authority.empty()) {
++    return false;
++  }
++  std::string host;
++  std::string port_str;
++  if (authority.front() == '[') {
++    size_t close = authority.find(']');
++    if (close == std::string::npos || close <= 1) {
++      return false;
++    }
++    host = authority.substr(1, close - 1);
++    for (unsigned char c : host) {
++      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
++            (c >= 'A' && c <= 'F') || c == ':')) {
++        return false;
++      }
++    }
++    if (close + 1 < authority.size()) {
++      if (authority[close + 1] != ':') {
++        return false;
++      }
++      port_str = authority.substr(close + 2);
++      if (port_str.empty()) {
++        return false;
++      }
++    }
++  } else {
++    size_t colon = authority.find(':');
++    if (colon != std::string::npos) {
++      if (authority.find(':', colon + 1) != std::string::npos) {
++        return false;
++      }
++      host = authority.substr(0, colon);
++      port_str = authority.substr(colon + 1);
++      if (port_str.empty()) {
++        return false;
++      }
++    } else {
++      host = authority;
++    }
++    if (host.empty() || host.front() == '.' || host.back() == '.' ||
++        host.find("..") != std::string::npos) {
++      return false;
++    }
++    for (unsigned char c : host) {
++      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++            (c >= '0' && c <= '9') || c == '.' || c == '-')) {
++        return false;
++      }
++    }
++  }
++  if (!port_str.empty()) {
++    uint64_t port = 0;
++    if (!base::ContainsOnlyChars(port_str, "0123456789") ||
++        !base::StringToUint64(port_str, &port) || port == 0 || port > 65535) {
++      return false;
++    }
++  }
++  return true;
++}
++
 +std::string LoadVerifiedEnterpriseMirrorUrl() {
++  int fd = open(kEnterpriseMirrorConfPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
++  if (fd < 0) {
++    return std::string();
++  }
++  struct stat st = {};
++  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
++      (st.st_mode & S_IWOTH) != 0 || st.st_size <= 0 || st.st_size > 4096) {
++    close(fd);
++    return std::string();
++  }
++  close(fd);
 +  brillo::KeyValueStore store;
 +  if (!store.Load(base::FilePath(kEnterpriseMirrorConfPath))) {
 +    return std::string();
@@ -412,14 +489,16 @@ index 07674e89..6975f8bc 100644
 +  if (!store.GetString("OFFUTT_MIRROR_EXPIRES_EPOCH", &expires_str)) {
 +    return std::string();
 +  }
++  const int64_t now = static_cast<int64_t>(
++      SystemState::Get()->clock()->GetWallclockTime().ToTimeT());
 +  int64_t expires_epoch = 0;
-+  if (!base::StringToInt64(expires_str, &expires_epoch) ||
-+      expires_epoch <= static_cast<int64_t>(base::Time::Now().ToTimeT())) {
++  if (now <= 0 || !base::StringToInt64(expires_str, &expires_epoch) ||
++      expires_epoch <= now || expires_epoch - now > kOffuttMaxCatalogTtlSecs) {
 +    return std::string();
 +  }
 +  std::string mirror_url;
 +  if (!store.GetString("OFFUTT_MIRROR_URL", &mirror_url) ||
-+      mirror_url.empty() || mirror_url.size() > 512 ||
++      mirror_url.size() <= 9 || mirror_url.size() > 512 ||
 +      mirror_url.rfind("https://", 0) != 0 || mirror_url.back() != '/') {
 +    return std::string();
 +  }
@@ -428,6 +507,15 @@ index 07674e89..6975f8bc 100644
 +        c == '\\') {
 +      return std::string();
 +    }
++  }
++  size_t slash = mirror_url.find('/', 8);
++  if (slash == std::string::npos || slash <= 8 ||
++      !IsValidMirrorAuthority(mirror_url.substr(8, slash - 8))) {
++    return std::string();
++  }
++  if (mirror_url.find("/../") != std::string::npos ||
++      base::EndsWith(mirror_url, "/..", base::CompareCase::SENSITIVE)) {
++    return std::string();
 +  }
 +  return mirror_url;
 +}
@@ -719,6 +807,11 @@ index 07674e89..6975f8bc 100644
 +
 +  const int64_t now =
 +      static_cast<int64_t>(SystemState::Get()->clock()->GetWallclockTime().ToTimeT());
++  if (now < 0) {
++    LOG(ERROR) << "Offutt freshness verification failed: invalid wallclock time "
++               << now << ".";
++    return false;
++  }
 +  if (expires_at <= now) {
 +    LOG(ERROR) << "Offutt freshness statement expired at " << expires_at
 +               << " (now " << now << "); refusing a stale or replayed response.";
@@ -733,9 +826,11 @@ index 07674e89..6975f8bc 100644
 +  auto* prefs = SystemState::Get()->prefs();
 +  uint64_t max_epoch = 0;
 +  std::string stored;
-+  if (prefs->GetString(kPrefsOffuttMaxEpoch, &stored) &&
++  if (prefs->GetString(kPrefsOffuttMaxEpoch, &stored) && !stored.empty() &&
 +      !base::StringToUint64(stored, &max_epoch)) {
-+    max_epoch = 0;
++    LOG(ERROR) << "Offutt freshness verification failed: corrupt persisted "
++               << "catalog epoch '" << stored << "'.";
++    return false;
 +  }
 +  if (epoch < max_epoch) {
 +    LOG(ERROR) << "Offutt catalog epoch " << epoch
@@ -910,7 +1005,7 @@ index 07674e89..6975f8bc 100644
  bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
    if (parser_data_.apps.empty()) {
      completer->set_code(ErrorCode::kOmahaResponseInvalid);
-@@ -504,6 +1075,30 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -504,6 +1169,30 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
                     [&params](const OmahaParserData::App& app) {
                       return app.id == params->GetAppId();
                     });
@@ -941,7 +1036,7 @@ index 07674e89..6975f8bc 100644
    if (platform_app == parser_data_.apps.end()) {
      LOG(WARNING) << "Platform App is missing.";
    } else {
-@@ -585,6 +1180,53 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -585,6 +1274,53 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
      }
    }
  
@@ -995,7 +1090,7 @@ index 07674e89..6975f8bc 100644
    return true;
  }
  
-@@ -807,15 +1449,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
+@@ -807,15 +1543,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
      return;
    }
  

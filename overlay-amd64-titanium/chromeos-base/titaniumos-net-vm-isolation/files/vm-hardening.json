@@ -2,7 +2,8 @@
   "schema_version": 1,
   "crosvm": {
     "sandbox_enabled": true,
-    "seccomp_policy_path": "/usr/share/policy/crosvm-seccomp-strict.policy",
+    "seccomp_policy_path": "/usr/share/policy/crosvm-strict/crosvm-seccomp-strict.policy",
+    "seccomp_policy_dir": "/usr/share/policy/crosvm-strict",
     "enable_gpu_virgl": false,
     "enable_vulkan": false,
     "enable_usb_passthrough": false,

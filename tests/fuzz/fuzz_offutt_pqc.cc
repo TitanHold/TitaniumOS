@@ -61,6 +61,76 @@ bool IsAllowedOffuttUpdateUrl(const std::string &update_url) {
 }
 
 // Mirrors PATCH-OTA-MIRROR LoadVerifiedEnterpriseMirrorUrl() in 0002-update-engine-offutt-pinning.patch.
+bool IsValidMirrorAuthoritySimulated(const std::string &authority) {
+    if (authority.empty()) {
+        return false;
+    }
+    std::string host;
+    std::string port_str;
+    if (authority.front() == '[') {
+        size_t close = authority.find(']');
+        if (close == std::string::npos || close <= 1) {
+            return false;
+        }
+        host = authority.substr(1, close - 1);
+        for (unsigned char c : host) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                  (c >= 'A' && c <= 'F') || c == ':')) {
+                return false;
+            }
+        }
+        if (close + 1 < authority.size()) {
+            if (authority[close + 1] != ':') {
+                return false;
+            }
+            port_str = authority.substr(close + 2);
+            if (port_str.empty()) {
+                return false;
+            }
+        }
+    } else {
+        size_t colon = authority.find(':');
+        if (colon != std::string::npos) {
+            if (authority.find(':', colon + 1) != std::string::npos) {
+                return false;
+            }
+            host = authority.substr(0, colon);
+            port_str = authority.substr(colon + 1);
+            if (port_str.empty()) {
+                return false;
+            }
+        } else {
+            host = authority;
+        }
+        if (host.empty() || host.front() == '.' || host.back() == '.' ||
+            host.find("..") != std::string::npos) {
+            return false;
+        }
+        for (unsigned char c : host) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '-')) {
+                return false;
+            }
+        }
+    }
+    if (!port_str.empty()) {
+        uint64_t port = 0;
+        for (char c : port_str) {
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            port = port * 10 + static_cast<uint64_t>(c - '0');
+            if (port > 65535) {
+                return false;
+            }
+        }
+        if (port == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::string LoadVerifiedEnterpriseMirrorUrlSimulated(bool conf_present,
                                                      const std::string &conf_text,
                                                      int64_t now_epoch) {
@@ -118,10 +188,11 @@ std::string LoadVerifiedEnterpriseMirrorUrlSimulated(bool conf_present,
         pos = nl + 1;
     }
 
-    if (!verified || !has_expires || expires_epoch <= now_epoch) {
+    if (now_epoch <= 0 || !verified || !has_expires || expires_epoch <= now_epoch ||
+        expires_epoch - now_epoch > kOffuttMaxCatalogTtlSecs) {
         return std::string();
     }
-    if (mirror_url.empty() || mirror_url.size() > 512 ||
+    if (mirror_url.size() <= 9 || mirror_url.size() > 512 ||
         mirror_url.rfind("https://", 0) != 0 || mirror_url.back() != '/') {
         return std::string();
     }
@@ -129,6 +200,15 @@ std::string LoadVerifiedEnterpriseMirrorUrlSimulated(bool conf_present,
         if (c <= 0x20 || c >= 0x7f || c == '@' || c == '?' || c == '#' || c == '\\') {
             return std::string();
         }
+    }
+    size_t slash = mirror_url.find('/', 8);
+    if (slash == std::string::npos || slash <= 8 ||
+        !IsValidMirrorAuthoritySimulated(mirror_url.substr(8, slash - 8))) {
+        return std::string();
+    }
+    if (mirror_url.find("/../") != std::string::npos ||
+        (mirror_url.size() >= 3 && mirror_url.compare(mirror_url.size() - 3, 3, "/..") == 0)) {
+        return std::string();
     }
     return mirror_url;
 }
@@ -1286,6 +1366,17 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     assert(!IsAllowedOffuttUrlWithMirror(
         "https://offutt.nas.corp.internal/service/update2", true,
         "ENTERPRISE_MIRROR_VERIFIED=true\nOFFUTT_MIRROR_URL=https://offutt.nas.corp.internal\nOFFUTT_MIRROR_EXPIRES_EPOCH=1766318400\n",
+        now_ep));
+    // Reject empty/invalid hosts (PATCH-OTA-MIRROR empty-host bypass fix).
+    for (const char *bad_url : {"https://", "https:///", "https://:443/", "https://bad..host/", "https://ok.corp/../x/"}) {
+        std::string conf = std::string("ENTERPRISE_MIRROR_VERIFIED=true\nOFFUTT_MIRROR_URL=") +
+                           bad_url + "\nOFFUTT_MIRROR_EXPIRES_EPOCH=1766318400\n";
+        assert(!IsAllowedOffuttUrlWithMirror("https://evil.example/service/update2", true, conf, now_ep));
+    }
+    // Reject mirror TTL > 30 days.
+    assert(!IsAllowedOffuttUrlWithMirror(
+        "https://offutt.nas.corp.internal/service/update2", true,
+        "ENTERPRISE_MIRROR_VERIFIED=true\nOFFUTT_MIRROR_URL=https://offutt.nas.corp.internal/\nOFFUTT_MIRROR_EXPIRES_EPOCH=1770000000\n",
         now_ep));
     return 0;
 }

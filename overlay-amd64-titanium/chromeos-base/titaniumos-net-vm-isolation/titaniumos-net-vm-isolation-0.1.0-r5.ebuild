@@ -51,7 +51,31 @@ src_install() {
 		insinto /etc/titaniumos
 		doins "${FILESDIR}/vm-hardening.json"
 
-		insinto /usr/share/policy
+		insinto /usr/share/policy/crosvm-strict
 		doins "${FILESDIR}/crosvm-seccomp-strict.policy"
+	fi
+}
+
+pkg_postinst() {
+	if ! use crosvm_strict_isolation; then
+		return 0
+	fi
+	local src_dir="${EROOT%/}/usr/share/policy/crosvm"
+	local dst_dir="${EROOT%/}/usr/share/policy/crosvm-strict"
+	local supp="${dst_dir}/crosvm-seccomp-strict.policy"
+	if [[ -d "${src_dir}" && -f "${supp}" ]]; then
+		local denied_re
+		denied_re="$(awk -F: '/^[a-z0-9_]+:[[:space:]]*return[[:space:]]+EPERM/ { print $1 }' "${supp}" | paste -sd'|' -)"
+		local pol base
+		for pol in "${src_dir}"/*.policy; do
+			[[ -f "${pol}" ]] || continue
+			base="$(basename "${pol}")"
+			if [[ -n "${denied_re}" ]]; then
+				grep -Ev "^(${denied_re}):" "${pol}" > "${dst_dir}/${base}" || true
+			else
+				cp "${pol}" "${dst_dir}/${base}"
+			fi
+			cat "${supp}" >> "${dst_dir}/${base}"
+		done
 	fi
 }

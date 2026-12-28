@@ -103,6 +103,24 @@ if [[ -n "${JOBS}" && ! "${JOBS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "Error: --jobs must be a positive integer (got '${JOBS}')" >&2
   exit 2
 fi
+if [[ ! "${VERSION}" =~ ^[A-Za-z0-9._-]+$ || "${VERSION}" == *".."* ]]; then
+  echo "Error: --version contains invalid characters (got '${VERSION}')" >&2
+  exit 2
+fi
+case "${CHANNEL}" in
+  stable|beta|alpha|canary) ;;
+  *)
+    echo "Error: --channel must be stable|beta|alpha|canary (got '${CHANNEL}')" >&2
+    exit 2
+    ;;
+esac
+case "${PROFILE}" in
+  base|appliance|dev-autologin) ;;
+  *)
+    echo "Error: --profile must be base|appliance|dev-autologin (got '${PROFILE}')" >&2
+    exit 2
+    ;;
+esac
 
 if [[ ! -d "${CROS_ROOT}" ]]; then
   echo "Error: --cros-root directory does not exist: ${CROS_ROOT}" >&2
@@ -182,7 +200,15 @@ OPENSSL_PASSIN_ARGS=()
 
 cleanup_staging() {
   rm -rf "${SIGNING_STAGE_DIR}" "${OTA_TEST_CA_STAGE}"
-  if [[ -n "${PASS_TMPDIR:-}" ]]; then
+  if [[ -n "${PASS_TMPDIR:-}" && -d "${PASS_TMPDIR}" ]]; then
+    local f
+    while IFS= read -r -d '' f; do
+      if command -v shred >/dev/null 2>&1; then
+        shred -u "${f}" 2>/dev/null || rm -f "${f}"
+      else
+        rm -f "${f}"
+      fi
+    done < <(find "${PASS_TMPDIR}" -type f -print0 2>/dev/null || true)
     rm -rf "${PASS_TMPDIR}"
   fi
 }
@@ -233,12 +259,17 @@ init_key_passphrase() {
       exit 1
     fi
     chmod 0700 "${PASS_TMPDIR}"
-    printf '%s\n' "${key_pass}" > "${PASS_TMPDIR}/passphrase"
+    (
+      umask 077
+      printf '%s\n' "${key_pass}" > "${PASS_TMPDIR}/passphrase"
+    )
     chmod 0600 "${PASS_TMPDIR}/passphrase"
     unset key_pass
+    local quoted_pw
+    quoted_pw="$(printf '%q' "${PASS_TMPDIR}/passphrase")"
     cat > "${PASS_TMPDIR}/askpass.sh" <<EOF
 #!/usr/bin/env bash
-exec head -n 1 "${PASS_TMPDIR}/passphrase"
+exec head -n 1 ${quoted_pw}
 EOF
     chmod 0700 "${PASS_TMPDIR}/askpass.sh"
     OPENSSL_PASSIN_ARGS=(-passin "file:${PASS_TMPDIR}/passphrase")
@@ -897,6 +928,7 @@ EOF
     )
     install -m 0644 "${VBOOT_STAGE}/root_key.vbpubk" "${IMAGE_DIR}/root_key.vbpubk"
 
+    signed_p2="false"
     for kpart in 2 4; do
       sudo dd if="${SIGN_LOOP}p${kpart}" of="${VBOOT_STAGE}/kern_p${kpart}.bin" bs=1M status=none
       sudo chown "$(id -u):$(id -g)" "${VBOOT_STAGE}/kern_p${kpart}.bin"
@@ -942,11 +974,18 @@ PY
           --signpubkey "${CHROOT_VBOOT_STAGE}/root_key.vbpubk"
       )
       sudo dd if="${VBOOT_STAGE}/kern_p${kpart}.signed.bin" of="${SIGN_LOOP}p${kpart}" bs=4M conv=notrunc status=none
+      if [[ "${kpart}" == "2" ]]; then
+        signed_p2="true"
+      fi
       echo "Signed and verified vboot partition p${kpart} cleanly."
     done
 
+    if [[ "${signed_p2}" != "true" ]]; then
+      echo "SECURITY ERROR: Primary KERN-A partition (p2) was not signed and verified." >&2
+      exit 1
+    fi
+
     sync
-    rm -rf "${VBOOT_STAGE}"
   )
 
   cp --sparse=auto "${RAW_IMAGE}" "${OUT_IMAGE}"
