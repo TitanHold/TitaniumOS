@@ -45,9 +45,14 @@ def check_invariants(text: str) -> None:
     out1 = MOD.rebrand_text_entry(text)
     out2 = MOD.rebrand_text_entry(out1)
     assert out1 == out2, f"Not idempotent:\n  in={text!r}\n  out1={out1!r}\n  out2={out2!r}"
-    assert MOD.TAG_RE.findall(out1) == MOD.TAG_RE.findall(text)
+    assert [t.lower() for t in MOD.TAG_NAME_RE.findall(out1)] == [t.lower() for t in MOD.TAG_NAME_RE.findall(text)]
+    assert len(MOD.TAG_RE.findall(out1)) == len(MOD.TAG_RE.findall(text))
     assert MOD.PLACEHOLDER_RE.findall(out1) == MOD.PLACEHOLDER_RE.findall(text)
-    assert MOD.URL_RE.findall(out1) == MOD.URL_RE.findall(text)
+    expected_internal = [
+        u.replace("chrome://chrome-urls", "chrome://about")
+        for u in MOD.INTERNAL_URL_RE.findall(text)
+    ]
+    assert MOD.INTERNAL_URL_RE.findall(out1) == expected_internal
     assert out1.count("{") == text.count("{")
     assert out1.count("}") == text.count("}")
 

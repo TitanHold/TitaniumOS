@@ -173,6 +173,28 @@ def generate_logos_and_avatar(out_dir: Path, mark_svg: Path, favicon_svg: Path) 
         img = render_svg_bytes_rgba(wordmark_svg, w, h)
         img.save(logo_dir / out_name, format="PNG", optimize=True)
 
+    # 171x32 and 342x64 TitaniumOS wordmarks (replaces IDR_PRODUCT_LOGO 37214 & IDR_PRODUCT_LOGO_WHITE 37215)
+    for variant, text_hex in [("light", PRIMARY_HEX), ("dark", INK_HEX)]:
+        ver_wordmark_svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 171 32" width="171" height="32" fill="none">'
+            f'<g transform="translate(2, 2) scale(0.4375)">'
+            f'<polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="{PRIMARY_HEX}" stroke="{ACCENT_HEX}" stroke-width="3"/>'
+            f'<polygon points="32,12 49,22 49,42 32,52 15,42 15,22" fill="{SURFACE_HEX}" stroke="{MUTED_HEX}" stroke-width="2"/>'
+            f'<path d="M21 25h22v4.5h-8.5V43h-5V29.5H21V25z" fill="{INK_HEX}"/>'
+            f'<circle cx="43.5" cy="39.5" r="2.5" fill="{OK_HEX}"/>'
+            f'</g>'
+            f'<text x="38" y="23" fill="{text_hex}" '
+            f'font-family="DejaVu Sans, Liberation Sans, Noto Sans, sans-serif" '
+            f'font-size="20" font-weight="700" letter-spacing="-0.4">TitaniumOS</text>'
+            f'</svg>\n'
+        )
+        for w, h, out_name in [
+            (171, 32, f"wordmark_171x32_{variant}.png"),
+            (342, 64, f"wordmark_342x64_{variant}.png"),
+        ]:
+            img = render_svg_bytes_rgba(ver_wordmark_svg, w, h)
+            img.save(logo_dir / out_name, format="PNG", optimize=True)
+
     # product_logo_48.png alias
     (logo_dir / "product_logo_48.png").write_bytes((logo_dir / "icon_48.png").read_bytes())
 

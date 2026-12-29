@@ -987,6 +987,9 @@ else:
     hp = json.loads(hard_p.read_text(encoding="utf-8"))
     expected = {
         "DriveDisabled": True,
+        "MicrosoftOfficeCloudUpload": "disallowed",
+        "MicrosoftOneDriveMount": "disallowed",
+        "GoogleWorkspaceCloudUpload": "disallowed",
         "ArcEnabled": False,
         "GoogleSearchSidePanelEnabled": False,
         "LensOverlaySettings": 1,
@@ -1090,14 +1093,22 @@ protected_re = re.compile(
     re.IGNORECASE,
 )
 
-for loc, key, gkey in (
-    ("en-US.pak", "pak_en_us_chrome_rem", "pak_en_us_google_rem"),
-    ("en-GB.pak", "pak_en_gb_chrome_rem", "pak_en_gb_google_rem"),
+url_leak_re = re.compile(
+    r"(?:support\.google\.com/chromebook|developers\.google\.com/chromeos"
+    r"|chromium\.org/chromium-os|\bg\.co/"
+    r"|(?:myactivity|passwords|families|account|gemini|drive)\.google\.com)",
+    re.IGNORECASE,
+)
+
+for loc, key, gkey, ukey in (
+    ("en-US.pak", "pak_en_us_chrome_rem", "pak_en_us_google_rem", "pak_en_us_url_leak_rem"),
+    ("en-GB.pak", "pak_en_gb_chrome_rem", "pak_en_gb_google_rem", "pak_en_gb_url_leak_rem"),
 ):
     lp = rootfs / "opt/google/chrome/locales" / loc
     if not lp.is_file():
         print(f"{key}=-1")
         print(f"{gkey}=-1")
+        print(f"{ukey}=-1")
         if loc == "en-US.pak":
             print("pak_en_us_titanium_browser_rem=-1")
             print("pak_en_us_browser_ok=MISSING")
@@ -1106,6 +1117,7 @@ for loc, key, gkey in (
     data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
     rem = 0
     g_rem = 0
+    u_rem = 0
     tb_rem = 0
     browser_hits = 0
     for _rid, payload in parse_pak(data):
@@ -1115,6 +1127,8 @@ for loc, key, gkey in (
             txt = payload.decode("utf-8")
         except UnicodeDecodeError:
             continue
+        if url_leak_re.search(txt):
+            u_rem += 1
         cleaned = protected_re.sub("", txt)
         if re.search(
             r"\b(?:chrome|chromium|chromeos|chromiumos|chromebooks?|chromebox(?:es)?|chromebase(?:s)?|chromebit(?:s)?|chromevox|chromecasts?)\b",
@@ -1131,6 +1145,7 @@ for loc, key, gkey in (
                 browser_hits += 1
     print(f"{key}={rem}")
     print(f"{gkey}={g_rem}")
+    print(f"{ukey}={u_rem}")
     if loc == "en-US.pak":
         print(f"pak_en_us_titanium_browser_rem={tb_rem}")
         print(f"pak_en_us_browser_ok={'YES' if browser_hits > 0 else 'NO'}")
@@ -1205,7 +1220,7 @@ if not res_p.is_file():
 else:
     res_map = dict(parse_pak(res_p.read_bytes()))
     ok = True
-    for rid in (18552, 52220, 28944):
+    for rid in (18552, 52197, 52220, 28944):
         p = res_map.get(rid)
         if not p:
             ok = False
@@ -1220,6 +1235,51 @@ else:
                 ok = False
         elif "#1f4e79" not in txt or "#6ea8de" not in txt:
             ok = False
+    found_ai_disabled = False
+    found_drive_hidden = False
+    found_signout_add_acct = False
+    legacy_wheel_found = False
+    for _rid, payload in res_map.items():
+        if payload[:4] in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"RIFF", b"OggS"):
+            continue
+        if payload[:4] == b"\x28\xb5\x2f\xfd":
+            try:
+                raw_u = subprocess.run(["zstd", "-d", "-q", "--stdout"], input=payload, capture_output=True, check=True).stdout
+            except Exception:
+                continue
+        elif payload[:2] == b"\x1f\x8b":
+            try:
+                raw_u = gzip.decompress(payload)
+            except Exception:
+                continue
+        else:
+            raw_u = payload
+        if not any(
+            k in raw_u
+            for k in (
+                b'id="chrome-product"',
+                b'id="chrome_product"',
+                b"showAiPageMenuItem_=false",
+                b'hidden id="googleDriveRow"',
+                b'addAccount_(){chrome.send("signOutAndRestart")}',
+            )
+        ):
+            continue
+        try:
+            txt = raw_u.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if "showAiPageMenuItem_=false" in txt:
+            found_ai_disabled = True
+        if '<cr-link-row hidden id="googleDriveRow"' in txt:
+            found_drive_hidden = True
+        if 'addAccount_(){chrome.send("signOutAndRestart")}' in txt:
+            found_signout_add_acct = True
+        if 'id="chrome-product"' in txt or 'id="chrome_product"' in txt:
+            if any(p in txt for p in ("M9.45 14.574", "M336-479", "M 9.18 14.9")):
+                legacy_wheel_found = True
+    if legacy_wheel_found or not (found_ai_disabled and found_drive_hidden and found_signout_add_acct):
+        ok = False
     print("pak_resources_svgs=" + ("VERIFIED" if ok else "INVALID"))
 
 ko_files = (
@@ -2010,6 +2070,8 @@ def run_local_oobe_verify(
         ("hardening_policy_degoogle", "VERIFIED"),
         ("pak_en_us_chrome_rem", "0"),
         ("pak_en_us_google_rem", "0"),
+        ("pak_en_us_url_leak_rem", "0"),
+        ("pak_resources_svgs", "VERIFIED"),
         ("input_methods_rebranded", "VERIFIED"),
         ("boot_messages_rebranded", "VERIFIED"),
     ):
@@ -2503,6 +2565,10 @@ def main() -> int:
             failures.append(f"Expected pak_en_us_chrome_rem=0, got {disk_boot.get('pak_en_us_chrome_rem')}")
         if disk_boot.get("pak_en_us_google_rem") != "0":
             failures.append(f"Expected pak_en_us_google_rem=0, got {disk_boot.get('pak_en_us_google_rem')}")
+        if disk_boot.get("pak_en_us_url_leak_rem") != "0":
+            failures.append(f"Expected pak_en_us_url_leak_rem=0, got {disk_boot.get('pak_en_us_url_leak_rem')}")
+        if disk_boot.get("pak_en_gb_url_leak_rem") not in ("0", "-1"):
+            failures.append(f"Expected pak_en_gb_url_leak_rem=0, got {disk_boot.get('pak_en_gb_url_leak_rem')}")
         if disk_boot.get("pak_en_us_titanium_browser_rem") != "0":
             failures.append(
                 f"Expected pak_en_us_titanium_browser_rem=0, got {disk_boot.get('pak_en_us_titanium_browser_rem')}"

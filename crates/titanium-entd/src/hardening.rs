@@ -86,6 +86,10 @@ pub fn immutable_floor_entries() -> BTreeMap<&'static str, Value> {
     floor.insert("WifiSyncAndroidAllowed", json!(false));
     floor.insert("EcheAllowed", json!(false));
     floor.insert("FastPairEnabled", json!(false));
+    // Cloud storage / Office upload disables
+    floor.insert("MicrosoftOfficeCloudUpload", json!("disallowed"));
+    floor.insert("MicrosoftOneDriveMount", json!("disallowed"));
+    floor.insert("GoogleWorkspaceCloudUpload", json!("disallowed"));
     // Crostini / VM disables
     floor.insert("CrostiniAllowed", json!(false));
     floor.insert("VirtualMachinesAllowed", json!(false));
