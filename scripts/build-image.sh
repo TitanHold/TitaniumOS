@@ -431,6 +431,11 @@ else
     fi
     if [[ "${PROFILE}" != "appliance" ]] && ! grep -qx 'chromeos-base/vm_host_tools' "${OVERLAY_SRC}/profiles/base/package.mask" 2>/dev/null; then
       workon_pkgs+=(chromeos-base/vm_host_tools)
+    else
+      cros_sdk -- cros workon --board="${BOARD}" stop chromeos-base/vm_host_tools >/dev/null 2>&1 || true
+      cros_sdk -- "emerge-${BOARD}" --unmerge --quiet \
+        chromeos-base/vm_host_tools chromeos-base/crosvm chromeos-base/chunnel \
+        chromeos-base/seneschal chromeos-base/termina-dlc >/dev/null 2>&1 || true
     fi
     cros_sdk -- cros workon --board="${BOARD}" start "${workon_pkgs[@]}"
 
@@ -619,7 +624,7 @@ PY
       "metrics:chromeos-base/metrics:chromeos-base/metrics-9999.tbz2:.titaniumos-metrics.sha256"
       "shill:chromeos-base/shill:chromeos-base/shill-9999.tbz2:.titaniumos-shill.sha256"
     )
-    if [[ "${PROFILE}" != "appliance" ]]; then
+    if [[ "${PROFILE}" != "appliance" ]] && ! grep -qx 'chromeos-base/vm_host_tools' "${OVERLAY_SRC}/profiles/base/package.mask" 2>/dev/null; then
       platform2_dirty_pkgs+=(
         "vm_tools:chromeos-base/vm_host_tools:chromeos-base/vm_host_tools-9999.tbz2:.titaniumos-vm-host-tools.sha256"
       )
