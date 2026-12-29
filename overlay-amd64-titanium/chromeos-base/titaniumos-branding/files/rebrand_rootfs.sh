@@ -39,17 +39,38 @@ import json, pathlib, re, shutil, subprocess, sys
 
 rootfs = pathlib.Path(sys.argv[1])
 
-# Input method manifests
+# Input method manifests (supports JSONC leading/full-line // license headers)
 im_dir = rootfs / "usr/share/chromeos-assets/input_methods"
 if im_dir.is_dir():
     for mf in sorted(im_dir.glob("*/manifest.json")):
-        obj = json.loads(mf.read_text(encoding="utf-8"))
-        name = obj.get("name")
-        if isinstance(name, str):
-            new_name = re.sub(r"\b(?:Google\s+)?(?:Chrome|Chromium)\s*OS\b", "TitaniumOS", name)
-            if new_name != name:
-                obj["name"] = new_name
-                mf.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        raw_text = mf.read_text(encoding="utf-8")
+        lines = raw_text.splitlines(keepends=True)
+        header_lines = []
+        idx = 0
+        while idx < len(lines) and re.match(r"^\s*(?://.*)?$", lines[idx]):
+            header_lines.append(lines[idx])
+            idx += 1
+        body_text = "".join(lines[idx:])
+        stripped_body = re.sub(r"(?m)^\s*//.*$", "", body_text)
+        obj = json.loads(stripped_body)
+        changed = False
+        for key in ("name", "description"):
+            val = obj.get(key)
+            if isinstance(val, str):
+                new_val = re.sub(
+                    r"\b(?:Google\s+)?(?:Chrome|Chromium)\s*OS\b",
+                    "TitaniumOS",
+                    val,
+                    flags=re.IGNORECASE,
+                )
+                if new_val != val:
+                    obj[key] = new_val
+                    changed = True
+        if changed:
+            mf.write_text(
+                "".join(header_lines) + json.dumps(obj, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
 
 # OS credits (about_os_credits.html.br): keep all package licenses & credit upstream Chromium/Google
 credits_br = rootfs / "opt/google/chrome/resources/about_os_credits.html.br"
@@ -93,9 +114,14 @@ bm_dir = rootfs / "usr/share/chromeos-assets/text/boot_messages/en"
 if bm_dir.is_dir():
     for tf in sorted(bm_dir.glob("*.txt")):
         txt = tf.read_text(encoding="utf-8")
-        updated = re.sub(r"\b(?:Google\s+)?(?:Chrome|Chromium)\s*OS(?:\s+Flex)?\b", "TitaniumOS", txt)
-        updated = re.sub(r"\bChromebooks\b", "TitaniumOS devices", updated)
-        updated = re.sub(r"\bChromebook\b", "TitaniumOS device", updated)
+        updated = re.sub(
+            r"\b(?:Google\s+)?(?:Chrome|Chromium)\s*OS(?:\s+Flex)?\b",
+            "TitaniumOS",
+            txt,
+            flags=re.IGNORECASE,
+        )
+        updated = re.sub(r"\bChromebooks\b", "TitaniumOS devices", updated, flags=re.IGNORECASE)
+        updated = re.sub(r"\bChromebook\b", "TitaniumOS device", updated, flags=re.IGNORECASE)
         if updated != txt:
             tf.write_text(updated, encoding="utf-8")
 PYEOF
