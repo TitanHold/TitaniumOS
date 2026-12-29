@@ -468,13 +468,21 @@ mod tests {
         assert!(validate_oidc_issuer("https://10.0.0.5/oidc").is_err());
         assert!(validate_oidc_issuer("https://my-nas.quickconnect.to/sso").is_err());
 
+        let mut rng_buf = [0u8; 32];
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut rng_buf)
+            .unwrap();
+        let test_state = hex::encode(&rng_buf[..16]);
+        let test_nonce = hex::encode(&rng_buf[16..]);
         let auth_url = build_authorization_url(
             "https://sso.corp.example/auth",
             "titaniumos-ws",
             "https://localhost/cb",
             &pkce,
-            "st1",
-            "nc1",
+            &test_state,
+            &test_nonce,
             "openid email groups",
         )
         .unwrap();
