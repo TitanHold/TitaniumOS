@@ -884,8 +884,7 @@ def rebrand_webui_bundle_text(text: str) -> tuple[str, bool]:
             if old in updated:
                 updated = updated.replace(old, new)
 
-    if "support.google.com/" in updated or "chromeenterprise.google/policies/" in updated:
-        updated = WEBUI_EXTERNAL_URL_RE.sub("https://titaniumos.org/docs", updated)
+    updated = WEBUI_EXTERNAL_URL_RE.sub("https://titaniumos.org/docs", updated)
 
     return updated, updated != text
 
@@ -966,8 +965,9 @@ def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
         b'"@gmail.com"',
         b"onBackButtonCancel()",
         b"class LoadTimeData",
-        b"support.google.com/",
-        b"chromeenterprise.google/policies/",
+        b"https://support.google.com",
+        b"http://support.google.com",
+        b"https://chromeenterprise.google",
     )
     for rid in list(item_dict.keys()):
         if rid in RESOURCES_PNG_MAP or rid in RESOURCES_SVG_MAP or rid == MULTIDEVICE_GOOGLE_G_RID:
