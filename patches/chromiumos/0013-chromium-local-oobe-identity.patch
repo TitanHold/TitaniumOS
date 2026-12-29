@@ -258,7 +258,25 @@ diff --git a/chrome/browser/ash/login/screens/user_creation_screen.cc b/chrome/b
 diff --git a/chrome/browser/ash/login/wizard_controller.cc b/chrome/browser/ash/login/wizard_controller.cc
 --- a/chrome/browser/ash/login/wizard_controller.cc
 +++ b/chrome/browser/ash/login/wizard_controller.cc
-@@ -1318,10 +1318,12 @@
+@@ -733,6 +733,16 @@
+     case WelcomeScreen::Result::kNextOSInstall:
+       controller_->ShowOsTrialScreen();
+       return;
+     case WelcomeScreen::Result::kNext:
++      // TitaniumOS: on unmanaged offline builds, skip network/update/Gaia
++      // checks and proceed straight to local owner account provisioning.
++      if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++              switches::kDisableGaiaServices) &&
++          !ash::InstallAttributes::Get()->IsEnterpriseManaged()) {
++        controller_->MaybeTakeTPMOwnership();
++        StartupUtils::MarkOobeCompleted(controller_->local_state_.get());
++        controller_->AdvanceToScreen(GaiaView::kScreenId);
++        return;
++      }
+       controller_->ShowNetworkScreen();
+       return;
+     case WelcomeScreen::Result::kQuickStart:
+@@ -1318,10 +1328,12 @@
  }
  
  void WizardController::ShowSyncConsentScreen() {
@@ -275,23 +293,6 @@ diff --git a/chrome/browser/ash/login/wizard_controller.cc b/chrome/browser/ash/
  
    SetCurrentScreen(GetScreen(SyncConsentScreenView::kScreenId));
  }
-@@ -2266,6 +2268,16 @@
-       ShowOsTrialScreen();
-       return;
-     case WelcomeScreen::Result::kNext:
-+      // TitaniumOS: on unmanaged offline builds, skip network/update/Gaia
-+      // checks and proceed straight to local owner account provisioning.
-+      if (base::CommandLine::ForCurrentProcess()->HasSwitch(
-+              switches::kDisableGaiaServices) &&
-+          !ash::InstallAttributes::Get()->IsEnterpriseManaged()) {
-+        MaybeTakeTPMOwnership();
-+        StartupUtils::MarkOobeCompleted(local_state_.get());
-+        AdvanceToScreen(GaiaView::kScreenId);
-+        return;
-+      }
-       ShowNetworkScreen();
-       return;
-     case WelcomeScreen::Result::kQuickStart:
 diff --git a/chrome/browser/ash/login/session/user_session_manager.cc b/chrome/browser/ash/login/session/user_session_manager.cc
 --- a/chrome/browser/ash/login/session/user_session_manager.cc
 +++ b/chrome/browser/ash/login/session/user_session_manager.cc
@@ -884,7 +885,7 @@ diff --git a/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.
 +  declare private localSubmitting: boolean;
 +  private localMinPasswordLength: number = 12;
 +  private localPinMinLength: number = 6;
-   private authenticatorParams: null|any;
+   private authenticatorParams: AuthParams|null;
    private email: string;
    private loadingTimer: number|undefined;
 @@ -330,6 +396,8 @@
