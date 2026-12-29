@@ -1071,7 +1071,12 @@ protected_re = re.compile(
     r"(?:"
     r"(?:chrome|chrome-extension|chrome-untrusted|chrome-search|https?|file)://[^\s\"'<>]+"
     r"|\b[a-z0-9.-]+\.google\.com(?:/[^\s\"'<>]*)?"
+    r"|\bgoogle\.com(?:/[^\s\"'<>.,;:!?)]*)?"
+    r"|\bplay\.google/[a-z0-9._/-]+"
     r"|\bg\.co/[^\s\"'<>.,;:!?)]+"
+    r"|Built on the Chromium and ChromiumOS open-source projects\."
+    r"|upstream Chromium, ChromiumOS, Linux, and Google open-source components"
+    r"|not affiliated with,? (?:sponsored by,? )?or endorsed by Google LLC"
     r"|(?:<a[^>]*>)?Chromium(?:</a>)?\s+open\s+source\s+project"
     r"|<[^>]+>"
     r"|\$i18n\{[^}]+\}"
@@ -1080,16 +1085,19 @@ protected_re = re.compile(
     r"|\{[0-9]+,[^}]+\}"
     r"|\b(?:chromedriver|chromoting|chromevox_[a-z0-9_]+|chromevox-[a-z0-9_-]+|chromeosflex_[a-z0-9_]*|chromeos-[a-z0-9_-]+|chrome-[a-z0-9_-]+|chrome_[a-z0-9_]+|chromium_[a-z0-9_]+)\b"
     r"|\bchrome\s+(?:spheres?|architectural|finish|plated|metallic)\b"
-    r"|\bThe\s+Chromium(?:\s*OS)?\s+Authors\b"
     r"|\bGoogle\s+(?:LLC|Inc\.?)\b"
     r")",
     re.IGNORECASE,
 )
 
-for loc, key in (("en-US.pak", "pak_en_us_chrome_rem"), ("en-GB.pak", "pak_en_gb_chrome_rem")):
+for loc, key, gkey in (
+    ("en-US.pak", "pak_en_us_chrome_rem", "pak_en_us_google_rem"),
+    ("en-GB.pak", "pak_en_gb_chrome_rem", "pak_en_gb_google_rem"),
+):
     lp = rootfs / "opt/google/chrome/locales" / loc
     if not lp.is_file():
         print(f"{key}=-1")
+        print(f"{gkey}=-1")
         if loc == "en-US.pak":
             print("pak_en_us_titanium_browser_rem=-1")
             print("pak_en_us_browser_ok=MISSING")
@@ -1097,6 +1105,7 @@ for loc, key in (("en-US.pak", "pak_en_us_chrome_rem"), ("en-GB.pak", "pak_en_gb
     raw = lp.read_bytes()
     data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
     rem = 0
+    g_rem = 0
     tb_rem = 0
     browser_hits = 0
     for _rid, payload in parse_pak(data):
@@ -1107,17 +1116,81 @@ for loc, key in (("en-US.pak", "pak_en_us_chrome_rem"), ("en-GB.pak", "pak_en_gb
         except UnicodeDecodeError:
             continue
         cleaned = protected_re.sub("", txt)
-        if re.search(r"\b(?:chrome|chromium|chromeos|chromebooks?|chromevox|chromecasts?)\b", cleaned, re.IGNORECASE):
+        if re.search(
+            r"\b(?:chrome|chromium|chromeos|chromiumos|chromebooks?|chromebox(?:es)?|chromebase(?:s)?|chromebit(?:s)?|chromevox|chromecasts?)\b",
+            cleaned,
+            re.IGNORECASE,
+        ):
             rem += 1
+        if re.search(r"\bgoogle\b", cleaned, re.IGNORECASE):
+            g_rem += 1
         if loc == "en-US.pak":
             if "Titanium Browser" in txt:
                 tb_rem += 1
             if re.search(r"\bBrowser\b", txt):
                 browser_hits += 1
     print(f"{key}={rem}")
+    print(f"{gkey}={g_rem}")
     if loc == "en-US.pak":
         print(f"pak_en_us_titanium_browser_rem={tb_rem}")
         print(f"pak_en_us_browser_ok={'YES' if browser_hits > 0 else 'NO'}")
+
+# Input method manifests rebrand check
+im_dir = rootfs / "usr/share/chromeos-assets/input_methods"
+if not im_dir.is_dir():
+    print("input_methods_rebranded=MISSING")
+else:
+    im_ok = True
+    for mf in sorted(im_dir.glob("*/manifest.json")):
+        try:
+            nm = json.loads(mf.read_text(encoding="utf-8")).get("name", "")
+        except Exception:
+            im_ok = False
+            break
+        if isinstance(nm, str) and re.search(r"\b(?:Chrome\s*OS|Chromium\s*OS|Google)\b", nm, re.IGNORECASE):
+            im_ok = False
+            break
+    print("input_methods_rebranded=" + ("VERIFIED" if im_ok else "INVALID"))
+
+# OS credits rebrand + upstream attribution check
+credits_br = rootfs / "opt/google/chrome/resources/about_os_credits.html.br"
+if not credits_br.is_file():
+    print("os_credits_rebranded=MISSING")
+else:
+    raw_br = credits_br.read_bytes()
+    html_bytes = None
+    if shutil.which("brotli"):
+        html_bytes = subprocess.run(["brotli", "-d", "-c"], input=raw_br, capture_output=True, check=True).stdout
+    else:
+        try:
+            import brotli as _brotli
+            html_bytes = _brotli.decompress(raw_br)
+        except ImportError:
+            html_bytes = None
+    if html_bytes is None:
+        print("os_credits_rebranded=UNCHECKED")
+    else:
+        ht = html_bytes.decode("utf-8", errors="replace")
+        c_ok = (
+            "List of Packages used in Google ChromeOS" not in ht
+            and "List of Open-Source Packages used in TitaniumOS" in ht
+            and "Chromium" in ht
+            and "Google" in ht
+        )
+        print("os_credits_rebranded=" + ("VERIFIED" if c_ok else "INVALID"))
+
+# Boot messages rebrand check
+bm_dir = rootfs / "usr/share/chromeos-assets/text/boot_messages/en"
+if not bm_dir.is_dir():
+    print("boot_messages_rebranded=MISSING")
+else:
+    bm_ok = True
+    for tf in sorted(bm_dir.glob("*.txt")):
+        txt = tf.read_text(encoding="utf-8", errors="replace")
+        if re.search(r"\b(?:Chromebooks?|Chrome\s*OS|Chromium\s*OS)\b", txt, re.IGNORECASE):
+            bm_ok = False
+            break
+    print("boot_messages_rebranded=" + ("VERIFIED" if bm_ok else "INVALID"))
 
 res_p = rootfs / "opt/google/chrome/resources.pak"
 if not res_p.is_file():
@@ -1929,6 +2002,9 @@ def run_local_oobe_verify(
         ("branding_policy_ddg", "VERIFIED"),
         ("hardening_policy_degoogle", "VERIFIED"),
         ("pak_en_us_chrome_rem", "0"),
+        ("pak_en_us_google_rem", "0"),
+        ("input_methods_rebranded", "VERIFIED"),
+        ("boot_messages_rebranded", "VERIFIED"),
     ):
         if disk_boot.get(k) != expected:
             failures.append(f"Disk boot expected {k}={expected}, got {disk_boot.get(k)}")
@@ -2418,6 +2494,8 @@ def main() -> int:
             )
         if disk_boot.get("pak_en_us_chrome_rem") != "0":
             failures.append(f"Expected pak_en_us_chrome_rem=0, got {disk_boot.get('pak_en_us_chrome_rem')}")
+        if disk_boot.get("pak_en_us_google_rem") != "0":
+            failures.append(f"Expected pak_en_us_google_rem=0, got {disk_boot.get('pak_en_us_google_rem')}")
         if disk_boot.get("pak_en_us_titanium_browser_rem") != "0":
             failures.append(
                 f"Expected pak_en_us_titanium_browser_rem=0, got {disk_boot.get('pak_en_us_titanium_browser_rem')}"
@@ -2426,6 +2504,14 @@ def main() -> int:
             failures.append(f"Expected pak_en_us_browser_ok=YES, got {disk_boot.get('pak_en_us_browser_ok')}")
         if disk_boot.get("pak_en_gb_chrome_rem") not in ("0", "-1"):
             failures.append(f"Expected pak_en_gb_chrome_rem=0, got {disk_boot.get('pak_en_gb_chrome_rem')}")
+        if disk_boot.get("pak_en_gb_google_rem") not in ("0", "-1"):
+            failures.append(f"Expected pak_en_gb_google_rem=0, got {disk_boot.get('pak_en_gb_google_rem')}")
+        if disk_boot.get("input_methods_rebranded") != "VERIFIED":
+            failures.append(f"Expected input_methods_rebranded=VERIFIED, got {disk_boot.get('input_methods_rebranded')}")
+        if disk_boot.get("os_credits_rebranded") not in ("VERIFIED", "UNCHECKED"):
+            failures.append(f"Expected os_credits_rebranded=VERIFIED|UNCHECKED, got {disk_boot.get('os_credits_rebranded')}")
+        if disk_boot.get("boot_messages_rebranded") != "VERIFIED":
+            failures.append(f"Expected boot_messages_rebranded=VERIFIED, got {disk_boot.get('boot_messages_rebranded')}")
         if disk_boot.get("pak_resources_svgs") != "VERIFIED":
             failures.append(f"Expected pak_resources_svgs=VERIFIED, got {disk_boot.get('pak_resources_svgs')}")
         if disk_boot.get("rootfs_update_engine_conf") != "VERIFIED":
