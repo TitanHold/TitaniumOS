@@ -128,7 +128,13 @@ class RebrandTextRulesTests(unittest.TestCase):
             ("Signed in using a Google service like Password Manager",
              "Signed in using an external service like Password Manager"),
             ("Visit https://google.com/chrome or support.google.com/chrome for Chrome Web Store",
-             "Visit https://google.com/chrome or support.google.com/chrome for Extension Store"),
+             "Visit https://titaniumos.org/docs or titaniumos.org/docs for Extension Store"),
+            ('Learn more at <a href="https://support.google.com/chromebook?p=app_intent" target="_blank">Learn more</a> or g.co/flex/TPMHelp',
+             'Learn more at <a href="https://titaniumos.org/docs" target="_blank">Learn more</a> or titaniumos.org/docs'),
+            ('See <a href="$1">chrome://chrome-urls</a> and chromeosflex_data',
+             'See <a href="$1">chrome://about</a> and system_data'),
+            ("Visit myactivity.google.com, passwords.google.com, or Sign out of google.com",
+             "Visit titaniumos.org/docs, titaniumos.org/docs, or Sign out"),
             ("Open $1 in $i18n{ChromeLink} for {COUNT, plural, =1 {1 Chrome tab} other {# Chrome tabs}}",
              "Open $1 in $i18n{ChromeLink} for {COUNT, plural, =1 {1 Browser tab} other {# Browser tabs}}"),
             ("Keep lowercase chrome spheres intact", "Keep lowercase chrome spheres intact"),
@@ -293,9 +299,13 @@ class RebrandCoverageAndCliTests(unittest.TestCase):
                 spec.loader.exec_module(mod)
 
     def test_png_resource_maps_contract(self) -> None:
-        expected_percent_rids = {11241, 11265, 11277, 11279, 11346, 37216, 47120}
+        expected_percent_rids = {
+            11241, 11265, 11277, 11279, 11320, 11341, 11345, 11346,
+            37214, 37215, 37216, 47120,
+        }
         self.assertEqual(set(MOD.CHROME_100_PNG_MAP.keys()), expected_percent_rids)
         self.assertEqual(set(MOD.CHROME_200_PNG_MAP.keys()), expected_percent_rids)
+        self.assertIn(52197, MOD.RESOURCES_SVG_MAP)
         self.assertEqual(
             set(MOD.RESOURCES_PNG_MAP.keys()),
             {11185, 11186, 11189, 11150, 11151, 11190, 11152},
@@ -311,10 +321,76 @@ class RebrandCoverageAndCliTests(unittest.TestCase):
         self.assertEqual(MOD.CHROME_200_PNG_MAP[11241], ("icon_32.png", (32, 32)))
         self.assertEqual(MOD.CHROME_100_PNG_MAP[11265], ("icon_80.png", (80, 80)))
         self.assertEqual(MOD.CHROME_200_PNG_MAP[11265], ("icon_160.png", (160, 160)))
+        self.assertEqual(MOD.CHROME_100_PNG_MAP[11320], ("icon_24.png", (24, 24)))
+        self.assertEqual(MOD.CHROME_200_PNG_MAP[11320], ("icon_48.png", (48, 48)))
+        self.assertEqual(MOD.CHROME_100_PNG_MAP[11341], ("icon_32.png", (32, 32)))
+        self.assertEqual(MOD.CHROME_200_PNG_MAP[11341], ("icon_64.png", (64, 64)))
+        self.assertEqual(MOD.CHROME_100_PNG_MAP[11345], ("icon_64.png", (64, 64)))
+        self.assertEqual(MOD.CHROME_200_PNG_MAP[11345], ("icon_128.png", (128, 128)))
         self.assertEqual(MOD.CHROME_100_PNG_MAP[11346], ("wordmark_90x34.png", (90, 34)))
         self.assertEqual(MOD.CHROME_200_PNG_MAP[11346], ("wordmark_180x68.png", (180, 68)))
+        self.assertEqual(MOD.CHROME_100_PNG_MAP[37214], ("wordmark_171x32_light.png", (171, 32)))
+        self.assertEqual(MOD.CHROME_200_PNG_MAP[37214], ("wordmark_342x64_light.png", (342, 64)))
+        self.assertEqual(MOD.CHROME_100_PNG_MAP[37215], ("wordmark_171x32_dark.png", (171, 32)))
+        self.assertEqual(MOD.CHROME_200_PNG_MAP[37215], ("wordmark_342x64_dark.png", (342, 64)))
         self.assertEqual(MOD.CHROME_100_PNG_MAP[47120], ("avatar_384.png", (384, 384)))
         self.assertEqual(MOD.CHROME_200_PNG_MAP[47120], ("avatar_384.png", (384, 384)))
+
+    def test_webui_bundle_transforms_and_idempotency(self) -> None:
+        sample = (
+            '<cr-iconset name="cr" size="24"><svg><defs>'
+            '<g id="chrome-product"><path d="M9.45 14.574z"/></g>'
+            '<g id="chrome-product" viewBox="0 -960 960 960"><path d="M336-479z"/></g>'
+            '<g id="chrome_product" viewBox="0 0 24 24"><path d="M 9.18 14.9z"/></g>'
+            '</defs></svg></cr-iconset>'
+            'showAiPageMenuItem_=loadTimeData.getBoolean("showAiPage")&&pageVisibility.ai;'
+            'if(pageVisibility.ai&&loadTimeData.getBoolean("showAiPage")){}'
+            '<cr-link-row id="googleDriveRow" label="Drive"></cr-link-row>'
+            'a=loadTimeData.getBoolean("showOneDriveSettings");'
+            'b=loadTimeData.getBoolean("showOfficeSettings");'
+            'c=loadTimeData.valueExists("showParentalControls")&&loadTimeData.getBoolean("showParentalControls");'
+            'd=loadTimeData.getBoolean("isAppParentalControlsFeatureAvailable");'
+            'e=loadTimeData.getBoolean("isCrossDeviceFeatureSuiteEnabled");'
+            '<template is="dom-if" if="[[!isSecondaryGoogleAccountSigninAllowed_]]">\n'
+            '      <cr-tooltip-icon class="secondary-accounts-disabled-tooltip"></cr-tooltip-icon></template>'
+            '<cr-button disabled="[[!isSecondaryGoogleAccountSigninAllowed_]]"\n'
+            '        id="addAccountButton" on-click="addAccount_"\n'
+            '        deep-link-focus-id$="[[Setting.kAddAccount]]">\n'
+            '      <div id="addAccountIcon" slot="prefix-icon"></div>\n'
+            '      [[getAddAccountLabel_(isChildUser_, isSecondaryGoogleAccountSigninAllowed_)]]\n'
+            '    </cr-button>'
+            'addAccount_(){recordSettingChange(Setting.kAddAccount,{intValue:this.accounts.length+1});this.browserProxy_.addAccount()}'
+            'userEmail=nameOnlyMatches[1]+"@gmail.com";'
+            'onBackButtonCancel(){if(!this.authCompleted){this.cancel(true)}}'
+            'class LoadTimeData{getString(id){const value=this.getValue(id);return value}}'
+            'const u="https://support.google.com/chromebook?p=text_dictation_m100";'
+        )
+        out1, ch1 = MOD.rebrand_webui_bundle_text(sample)
+        self.assertTrue(ch1)
+        self.assertNotIn("M9.45 14.574", out1)
+        self.assertNotIn("M336-479", out1)
+        self.assertNotIn("M 9.18 14.9", out1)
+        self.assertIn('viewBox="0 0 64 64"', out1)
+        self.assertIn("showAiPageMenuItem_=false", out1)
+        self.assertIn("if(false){}", out1)
+        self.assertIn('<cr-link-row hidden id="googleDriveRow"', out1)
+        self.assertIn("a=false;b=false;c=false;d=false;e=false;", out1)
+        self.assertIn('if="[[false]]"', out1)
+        self.assertIn("Sign out to add local account", out1)
+        self.assertIn('addAccount_(){chrome.send("signOutAndRestart")}', out1)
+        self.assertIn('nameOnlyMatches[1].toLowerCase()+"@titaniumos.local"', out1)
+        self.assertIn("this.cancel(!this.localAccountMode)", out1)
+        self.assertIn("https://titaniumos.org/docs", out1)
+        self.assertNotIn("support.google.com/chromebook", out1)
+        # Strict 2-pass idempotency
+        out2, ch2 = MOD.rebrand_webui_bundle_text(out1)
+        self.assertFalse(ch2)
+        self.assertEqual(out2, out1)
+        # Importmap HTML must never be touched
+        im_html = '<script type="importmap">{}</script>showAiPageMenuItem_=loadTimeData.getBoolean("showAiPage")&&pageVisibility.ai'
+        im_out, im_ch = MOD.rebrand_webui_bundle_text(im_html)
+        self.assertFalse(im_ch)
+        self.assertEqual(im_out, im_html)
 
     def test_manifest_and_credits_rebranding(self) -> None:
         m_in = '{"manifest_version": 3, "name": "Chrome OS XKB", "description": "Google ChromeOS keyboard"}'

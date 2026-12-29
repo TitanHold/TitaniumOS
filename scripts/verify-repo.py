@@ -110,6 +110,9 @@ def check_json_policies(errors: list[str]) -> None:
         "SecondaryGoogleAccountSigninAllowed": False,
         "SecondaryGoogleAccountUsage": "primary_account_signin",
         "DriveFileSyncAvailable": "disabled",
+        "MicrosoftOfficeCloudUpload": "disallowed",
+        "MicrosoftOneDriveMount": "disallowed",
+        "GoogleWorkspaceCloudUpload": "disallowed",
         "QuickAnswersEnabled": False,
         "QuickAnswersDefinitionEnabled": False,
         "QuickAnswersTranslationEnabled": False,
@@ -210,6 +213,12 @@ def check_json_policies(errors: list[str]) -> None:
             "LensOverlay",
             "HelpAppAppsGamesBannerV2",
             "HelpAppAppMall",
+            "AllowCrossDeviceFeatureSuite",
+            "OnDeviceAppControls",
+            "Graduation",
+            "OobeSoftwareUpdate",
+            "AiSettingsPageForceAvailable",
+            "OnDeviceModelAdvancedSettings",
         ):
             if feature not in disabled_features:
                 errors.append(f"chrome_dev.conf --disable-features= missing '{feature}'")
@@ -249,6 +258,12 @@ def check_json_policies(errors: list[str]) -> None:
             "LensOverlay",
             "HelpAppAppsGamesBannerV2",
             "HelpAppAppMall",
+            "AllowCrossDeviceFeatureSuite",
+            "OnDeviceAppControls",
+            "Graduation",
+            "OobeSoftwareUpdate",
+            "AiSettingsPageForceAvailable",
+            "OnDeviceModelAdvancedSettings",
         ):
             if feature not in patch_features:
                 errors.append(

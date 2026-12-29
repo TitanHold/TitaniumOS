@@ -19,14 +19,21 @@ UTF8_ENCODING = 1
 
 # Exact resource IDs verified on Ash-Chrome R162 (amd64-titanium)
 # 11277/11279/37216 are Ash shelf / browser icons; 11241 is the Google-colored
-# 3x3 Apps shortcut icon; 11265 is the Google Play logo; 11346 is the Google
-# wordmark; 47120 is IDR_LOGIN_DEFAULT_USER.
+# 3x3 Apps shortcut icon; 11265 is the Google Play logo; 11320/11341/11345 are
+# 24/32/64px Chromium wheel logos (current-channel-logo & About); 11346 is the
+# Google wordmark; 37214/37215 are IDR_PRODUCT_LOGO / IDR_PRODUCT_LOGO_WHITE;
+# 47120 is IDR_LOGIN_DEFAULT_USER.
 CHROME_100_PNG_MAP = {
     11241: ("icon_16.png", (16, 16)),
     11265: ("icon_80.png", (80, 80)),
     11277: ("icon_32.png", (32, 32)),
     11279: ("icon_16.png", (16, 16)),
+    11320: ("icon_24.png", (24, 24)),
+    11341: ("icon_32.png", (32, 32)),
+    11345: ("icon_64.png", (64, 64)),
     11346: ("wordmark_90x34.png", (90, 34)),
+    37214: ("wordmark_171x32_light.png", (171, 32)),
+    37215: ("wordmark_171x32_dark.png", (171, 32)),
     37216: ("icon_16.png", (16, 16)),
     47120: ("avatar_384.png", (384, 384)),  # IDR_LOGIN_DEFAULT_USER
 }
@@ -36,7 +43,12 @@ CHROME_200_PNG_MAP = {
     11265: ("icon_160.png", (160, 160)),
     11277: ("icon_64.png", (64, 64)),
     11279: ("icon_32.png", (32, 32)),
+    11320: ("icon_48.png", (48, 48)),
+    11341: ("icon_64.png", (64, 64)),
+    11345: ("icon_128.png", (128, 128)),
     11346: ("wordmark_180x68.png", (180, 68)),
+    37214: ("wordmark_342x64_light.png", (342, 64)),
+    37215: ("wordmark_342x64_dark.png", (342, 64)),
     37216: ("icon_32.png", (32, 32)),
     47120: ("avatar_384.png", (384, 384)),  # IDR_LOGIN_DEFAULT_USER
 }
@@ -58,20 +70,29 @@ RESOURCES_SVG_MAP = {
     18552: ("google_g_32.svg", b"<svg"),
     29761: ("card_chrome_product.svg", b"card_chrome_product"),
     51798: ("chrome_logo_dark.svg", b"<svg"),
+    52197: ("chrome_logo_dark.svg", b"<svg"),
     52220: ("cloud_drive_16.svg", b"<svg"),
     52274: ("ntp_logo_272x92.svg", b"<svg"),
 }
 
 MULTIDEVICE_GOOGLE_G_RID = 28944
-TITANIUM_ICONSET_GOOGLE_G = (
-    '<g id="google-g" fill="none">'
-    '<g transform="scale(0.5)">'
+TITANIUM_MARK_INNER = (
     '<polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="#1f4e79" stroke="#6ea8de" stroke-width="3"/>'
     '<polygon points="32,12 49,22 49,42 32,52 15,42 15,22" fill="#141922" stroke="#9aa7b8" stroke-width="2"/>'
     '<path d="M21 25h22v4.5h-8.5V43h-5V29.5H21V25z" fill="#eef2f7"/>'
     '<circle cx="43.5" cy="39.5" r="2.5" fill="#4cc38a"/>'
-    '</g></g>'
 )
+TITANIUM_ICONSET_GOOGLE_G = (
+    f'<g id="google-g" fill="none"><g transform="scale(0.5)">{TITANIUM_MARK_INNER}</g></g>'
+)
+ICONSET_GROUP_IDS = ("chrome-product", "chrome_product", "google-g", "googleg")
+
+
+def titanium_iconset_group(group_id: str, iron_iconset_32: bool = False) -> str:
+    """Build a TitaniumOS hexagonal shield <g> replacement for an SVG iconset."""
+    if iron_iconset_32:
+        return f'<g id="{group_id}" fill="none"><g transform="scale(0.5)">{TITANIUM_MARK_INNER}</g></g>'
+    return f'<g id="{group_id}" viewBox="0 0 64 64" fill="none">{TITANIUM_MARK_INNER}</g>'
 
 TITANIUM_TOS_MARKER = "In official builds this space will show the terms of service."
 TITANIUM_TOS_HTML = """<!DOCTYPE html>
@@ -128,6 +149,64 @@ COPYRIGHT_RULES: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(r"\bThe\s+Chromium(?:\s*OS)?\s+Authors\b"),
         "TitaniumOS Contributors",
+    ),
+]
+
+# Visible external ChromeOS / Chromebook / Google URL rewrites (applied after
+# COPYRIGHT_RULES and before PROTECTED_SPAN_RE masking). Preserves internal
+# chrome:// href targets, https://chromium.org attribution links, placeholders,
+# HTML tag structure, and ICU braces.
+URL_PRE_RULES: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r"https?://(?:support\.google\.com|developers\.google\.com/chromeos"
+            r"|www\.chromium\.org/chromium-os|www\.google\.com/chrome/terms"
+            r"|chrome\.google\.com/webstore|chromeenterprise\.google"
+            r"|policies\.google\.com|myactivity\.google\.com|passwords\.google\.com"
+            r"|families\.google\.com|account\.google\.com|gemini\.google\.com"
+            r"|drive\.google\.com|google\.com/chrome)(?:[/?#][^\s\"'<>){}$]*)?",
+            re.IGNORECASE,
+        ),
+        "https://titaniumos.org/docs",
+    ),
+    (
+        re.compile(
+            r"https?://(?:www\.)?google\.com(?:[/?#][^\s\"'<>){}$]*)?",
+            re.IGNORECASE,
+        ),
+        "https://titaniumos.org/docs",
+    ),
+    (
+        re.compile(r"\bg\.co/[^\s\"'<>.,;:!?){}$]+", re.IGNORECASE),
+        "titaniumos.org/docs",
+    ),
+    (
+        re.compile(
+            r"\b(?:play\.google/[a-z0-9._/-]+|google\.com/accounts/recovery)\b",
+            re.IGNORECASE,
+        ),
+        "titaniumos.org/docs",
+    ),
+    (
+        re.compile(
+            r"\b(?:gemini|myactivity|passwords|families|account|drive|policies|support|developers)"
+            r"\.google\.com(?:[/?#][^\s\"'<>.,;:!?){}$]*)?",
+            re.IGNORECASE,
+        ),
+        "titaniumos.org/docs",
+    ),
+    (re.compile(r"\bmail\.google\.com\b", re.IGNORECASE), "mail.example.com"),
+    (re.compile(r"\[\*\.\]google\.com", re.IGNORECASE), "[*.]example.com"),
+    (re.compile(r"\bpart of google\.com\b", re.IGNORECASE), "part of example.com"),
+    (re.compile(r"\bEmail providers like google\.com\b", re.IGNORECASE), "Email providers"),
+    (re.compile(r"\bSign out of all google\.com accounts\b", re.IGNORECASE), "Sign out of all accounts"),
+    (re.compile(r"\bSign out of google\.com\b", re.IGNORECASE), "Sign out"),
+    (re.compile(r"\bsign you out of Google\.com\b", re.IGNORECASE), "sign you out of websites"),
+    (re.compile(r">chrome://chrome-urls<", re.IGNORECASE), ">chrome://about<"),
+    (re.compile(r"\bchromeosflex_", re.IGNORECASE), "system_"),
+    (
+        re.compile(r"\bgoogle\.com(?:[/?#][^\s\"'<>.,;:!?){}$]*)?", re.IGNORECASE),
+        "example.com",
     ),
 ]
 
@@ -338,8 +417,13 @@ BRAND_RULES: list[tuple[re.Pattern[str], str]] = [
 KEYWORD_LIST_DROP = frozenset({"google", "g suite", "gsuite"})
 
 TAG_RE = re.compile(r"<[^>]+>")
+TAG_NAME_RE = re.compile(r"</?[a-zA-Z0-9:-]+")
 PLACEHOLDER_RE = re.compile(r"\$i18n\{[^}]+\}|\$[0-9]+")
 URL_RE = re.compile(r"(?:chrome|chrome-extension|chrome-untrusted|chrome-search|https?|file)://[^\s\"'<>]+", re.I)
+INTERNAL_URL_RE = re.compile(
+    r"(?:chrome|chrome-extension|chrome-untrusted|chrome-search|file)://[^\s\"'<>]+",
+    re.I,
+)
 
 
 def parse_datapack_v5(data: bytes) -> tuple[int, list[tuple[int, bytes]], list[tuple[int, int]]]:
@@ -455,6 +539,10 @@ def rebrand_text_entry(text: str) -> str:
     for pat, repl in COPYRIGHT_RULES:
         work_pre = pat.sub(repl, work_pre)
 
+    # Rewrite visible external ChromeOS / Chromebook / Google URLs before masking
+    for pat, repl in URL_PRE_RULES:
+        work_pre = pat.sub(repl, work_pre)
+
     # Clean comma-separated lowercase Settings search keyword lists cleanly
     if work_pre == text:
         kw_cleaned = _clean_keyword_list(work_pre)
@@ -478,12 +566,18 @@ def rebrand_text_entry(text: str) -> str:
     rebuilt = re.sub(r"\x00MASK(\d+)\x00", _unmask, work)
 
     if rebuilt != text:
-        if TAG_RE.findall(rebuilt) != TAG_RE.findall(text):
+        orig_tag_names = [t.lower() for t in TAG_NAME_RE.findall(text)]
+        new_tag_names = [t.lower() for t in TAG_NAME_RE.findall(rebuilt)]
+        if new_tag_names != orig_tag_names or len(TAG_RE.findall(rebuilt)) != len(TAG_RE.findall(text)):
             raise AssertionError(f"HTML tag mismatch after rebrand: {text!r} -> {rebuilt!r}")
         if PLACEHOLDER_RE.findall(rebuilt) != PLACEHOLDER_RE.findall(text):
             raise AssertionError(f"Placeholder mismatch after rebrand: {text!r} -> {rebuilt!r}")
-        if URL_RE.findall(rebuilt) != URL_RE.findall(text):
-            raise AssertionError(f"URL mismatch after rebrand: {text!r} -> {rebuilt!r}")
+        expected_internal_urls = [
+            u.replace("chrome://chrome-urls", "chrome://about")
+            for u in INTERNAL_URL_RE.findall(text)
+        ]
+        if INTERNAL_URL_RE.findall(rebuilt) != expected_internal_urls:
+            raise AssertionError(f"Internal URL mismatch after rebrand: {text!r} -> {rebuilt!r}")
         if rebuilt.count("{") != text.count("{") or rebuilt.count("}") != text.count("}"):
             raise AssertionError(f"Brace imbalance after rebrand: {text!r} -> {rebuilt!r}")
     return rebuilt
@@ -679,8 +773,124 @@ def rebrand_manifest_json_text(manifest_text: str) -> tuple[str, bool]:
     return json.dumps(obj, ensure_ascii=False, indent=2) + "\n", True
 
 
+ADD_ACCOUNT_BUTTON_RE = re.compile(
+    r'<cr-button\s+disabled="\[\[!isSecondaryGoogleAccountSigninAllowed_\]\]"\s+'
+    r'id="addAccountButton"\s+on-click="addAccount_"\s+'
+    r'deep-link-focus-id\$="\[\[Setting\.kAddAccount\]\]">.*?</cr-button>',
+    re.DOTALL,
+)
+ADD_ACCOUNT_BUTTON_REPL = (
+    '<div class="settings-box-text" style="padding-inline-start:0;padding-inline-end:16px;flex:1">'
+    '<div>Create another local account (@titaniumos.local)</div>'
+    '<div class="secondary">Sign out and select Add Person on the sign-in screen to provision '
+    'a separate TPM 2.0-encrypted user vault.</div></div>'
+    '<cr-button id="addAccountButton" on-click="addAccount_" '
+    'deep-link-focus-id$="[[Setting.kAddAccount]]">'
+    'Sign out to add local account</cr-button>'
+)
+ADD_ACCOUNT_TOOLTIP_RE = re.compile(
+    r'<template is="dom-if" if="\[\[!isSecondaryGoogleAccountSigninAllowed_\]\]">'
+    r'(\s*<cr-tooltip-icon\b[^>]*class="secondary-accounts-disabled-tooltip")',
+    re.DOTALL,
+)
+ADD_ACCOUNT_METHOD_OLD = (
+    "addAccount_(){recordSettingChange(Setting.kAddAccount,{intValue:this.accounts.length+1});"
+    "this.browserProxy_.addAccount()}"
+)
+ADD_ACCOUNT_METHOD_NEW = 'addAccount_(){chrome.send("signOutAndRestart")}'
+
+WEBUI_EXTERNAL_URL_RE = re.compile(
+    r"https?://(?:support\.google\.com/(?:chromebook|chrome|accessibility)[^\s\"'<>`$]*"
+    r"|chromeenterprise\.google/policies/[^\s\"'<>`$]*)",
+    re.IGNORECASE,
+)
+
+LOAD_TIME_DATA_SANITIZE_RETURN = (
+    'return typeof value==="string"&&!/open[- ]source|Google LLC/i.test(value)?'
+    'value.replace(/https?:\\/\\/(?:support\\.google\\.com|developers\\.google\\.com\\/chromeos'
+    '|www\\.chromium\\.org\\/chromium-os|chromeenterprise\\.google|chrome\\.google\\.com\\/webstore'
+    '|(?:myactivity|passwords|families|account|gemini|drive|policies)\\.google\\.com)'
+    '[^\\s"\'<>){}$]*/gi,"https://titaniumos.org/docs")'
+    '.replace(/\\bg\\.co\\/[^\\s"\'<>.,;:!?){}$]+/gi,"titaniumos.org/docs")'
+    '.replace(/\\bChromebooks\\b/g,"TitaniumOS devices")'
+    '.replace(/\\bChromebook\\b/g,"TitaniumOS device")'
+    '.replace(/\\bChrome\\s*OS(?:\\s+Flex)?\\b/g,"TitaniumOS"):value'
+)
+
+LOAD_TIME_DATA_GETSTRING_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        'getString(id){const value=this.getValue(id);assert(typeof value==="string",`[${value}] (${id}) is not a string`);return value}',
+        'getString(id){const value=this.getValue(id);assert(typeof value==="string",`[${value}] (${id}) is not a string`);'
+        + LOAD_TIME_DATA_SANITIZE_RETURN
+        + "}",
+    ),
+    (
+        'getString(id){const value=this.getValue(id);expectIsType(id,value,"string");return value}',
+        'getString(id){const value=this.getValue(id);expectIsType(id,value,"string");'
+        + LOAD_TIME_DATA_SANITIZE_RETURN
+        + "}",
+    ),
+    (
+        "getString(id){const value=this.getValue(id);return value}",
+        "getString(id){const value=this.getValue(id);" + LOAD_TIME_DATA_SANITIZE_RETURN + "}",
+    ),
+)
+
+WEBUI_EXACT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    # Browser Settings AI menu item & route suppression (overrides GOOGLE_CHROME_BRANDING)
+    ('showAiPageMenuItem_=loadTimeData.getBoolean("showAiPage")&&pageVisibility.ai', "showAiPageMenuItem_=false"),
+    ('showAiPage_=loadTimeData.getBoolean("showAiPage")&&pageVisibility.ai', "showAiPage_=false"),
+    ('if(pageVisibility.ai&&loadTimeData.getBoolean("showAiPage"))', "if(false)"),
+    ('shouldShowAiSettings_=loadTimeData.getBoolean("showAiPage")', "shouldShowAiSettings_=false"),
+    # OS Settings Files: hide Cloud Drive, OneDrive, and Microsoft 365 rows
+    ('<cr-link-row id="googleDriveRow"', '<cr-link-row hidden id="googleDriveRow"'),
+    ('loadTimeData.getBoolean("showOneDriveSettings")', "false"),
+    ('loadTimeData.getBoolean("showOfficeSettings")', "false"),
+    # OS Settings Cloud Parental Controls & Connected Devices defense-in-depth suppression
+    ('loadTimeData.valueExists("showParentalControls")&&loadTimeData.getBoolean("showParentalControls")', "false"),
+    ('loadTimeData.getBoolean("isAppParentalControlsFeatureAvailable")', "false"),
+    ('loadTimeData.getBoolean("isCrossDeviceFeatureSuiteEnabled")', "false"),
+    # OS Settings Accounts: wire enabled Sign-out-to-add-local-account flow & @titaniumos.local user dialog
+    (ADD_ACCOUNT_METHOD_OLD, ADD_ACCOUNT_METHOD_NEW),
+    ('userEmail=nameOnlyMatches[1]+"@gmail.com"', 'userEmail=nameOnlyMatches[1].toLowerCase()+"@titaniumos.local"'),
+    # Login Screen Add Person: Back button always cancels cleanly back to user pods
+    ("onBackButtonCancel(){if(!this.authCompleted){this.cancel(true)}}",
+     "onBackButtonCancel(){if(!this.authCompleted){this.cancel(!this.localAccountMode)}}"),
+)
+
+
+def rebrand_webui_bundle_text(text: str) -> tuple[str, bool]:
+    """Apply surgical, idempotent TitaniumOS WebUI bundle fixes (icons, settings, URLs, multi-user)."""
+    if '<script type="importmap">' in text:
+        return text, False
+
+    updated = text
+    iron_32 = "<iron-iconset-svg" in updated
+    for gid in ICONSET_GROUP_IDS:
+        if f'id="{gid}"' in updated:
+            repl = titanium_iconset_group(gid, iron_iconset_32=iron_32)
+            updated, _ = replace_svg_group_by_id(updated, gid, repl)
+
+    for old, new in WEBUI_EXACT_REPLACEMENTS:
+        if old in updated:
+            updated = updated.replace(old, new)
+
+    if "isSecondaryGoogleAccountSigninAllowed_" in updated:
+        updated = ADD_ACCOUNT_TOOLTIP_RE.sub(r'<template is="dom-if" if="[[false]]">\1', updated)
+        updated = ADD_ACCOUNT_BUTTON_RE.sub(ADD_ACCOUNT_BUTTON_REPL, updated)
+
+    if "class LoadTimeData" in updated and "getString(id)" in updated:
+        for old, new in LOAD_TIME_DATA_GETSTRING_REPLACEMENTS:
+            if old in updated:
+                updated = updated.replace(old, new)
+
+    updated = WEBUI_EXTERNAL_URL_RE.sub("https://titaniumos.org/docs", updated)
+
+    return updated, updated != text
+
+
 def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
-    """Replace targeted PNGs, SVGs, extension manifests, and OS credits heading in resources.pak."""
+    """Replace targeted PNGs, SVGs, iconsets, WebUI settings bundles, manifests, and credits in resources.pak."""
     data = pak_path.read_bytes()
     encoding, items, aliases = parse_datapack_v5(data)
     item_dict = dict(items)
@@ -728,13 +938,37 @@ def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
         raise ValueError(
             f"Expected exactly 1 <g id=\"google-g\"> match in rid={MULTIDEVICE_GOOGLE_G_RID}, got {g_matches}"
         )
-    item_dict[MULTIDEVICE_GOOGLE_G_RID] = _recompress_entry(
-        updated_iconset.encode("utf-8"), iconset_codec
-    )
+    if updated_iconset != iconset_text:
+        item_dict[MULTIDEVICE_GOOGLE_G_RID] = _recompress_entry(
+            updated_iconset.encode("utf-8"), iconset_codec
+        )
     svg_replaced += 1
 
-    # RID-independent pass: rebrand component extension manifest names/descriptions
-    # and the OS credits HTML heading (preserving all license notices & upstream credit).
+    # RID-independent pass: component manifests, OS credits heading, SVG iconset brand groups,
+    # WebUI settings/OOBE transforms, and LoadTimeData runtime URL sanitization.
+    scan_markers = (
+        b'"manifest_version"',
+        OLD_CREDITS_HEADING.encode("utf-8"),
+        b'id="chrome-product"',
+        b'id="chrome_product"',
+        b'id="google-g"',
+        b'id="googleg"',
+        b"showAiPage",
+        b"googleDriveRow",
+        b"showOneDriveSettings",
+        b"showOfficeSettings",
+        b"showParentalControls",
+        b"isAppParentalControlsFeatureAvailable",
+        b"isCrossDeviceFeatureSuiteEnabled",
+        b"isSecondaryGoogleAccountSigninAllowed_",
+        b"this.browserProxy_.addAccount()",
+        b'"@gmail.com"',
+        b"onBackButtonCancel()",
+        b"class LoadTimeData",
+        b"https://support.google.com",
+        b"http://support.google.com",
+        b"https://chromeenterprise.google",
+    )
     for rid in list(item_dict.keys()):
         if rid in RESOURCES_PNG_MAP or rid in RESOURCES_SVG_MAP or rid == MULTIDEVICE_GOOGLE_G_RID:
             continue
@@ -745,22 +979,25 @@ def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
             decomp, codec = _decompress_entry(payload)
         except (subprocess.SubprocessError, OSError, EOFError):
             continue
-        if b'"manifest_version"' in decomp or OLD_CREDITS_HEADING.encode("utf-8") in decomp:
-            try:
-                text = decomp.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            updated = text
-            did_change = False
-            if '"manifest_version"' in updated:
-                updated, mc = rebrand_manifest_json_text(updated)
-                did_change = did_change or mc
-            if OLD_CREDITS_HEADING in updated:
-                updated, cc = rebrand_credits_html(updated)
-                did_change = did_change or cc
-            if did_change:
-                item_dict[rid] = _recompress_entry(updated.encode("utf-8"), codec)
-                svg_replaced += 1
+        if not any(m in decomp for m in scan_markers):
+            continue
+        try:
+            text = decomp.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        updated = text
+        did_change = False
+        if '"manifest_version"' in updated:
+            updated, mc = rebrand_manifest_json_text(updated)
+            did_change = did_change or mc
+        if OLD_CREDITS_HEADING in updated:
+            updated, cc = rebrand_credits_html(updated)
+            did_change = did_change or cc
+        updated, wc = rebrand_webui_bundle_text(updated)
+        did_change = did_change or wc
+        if did_change:
+            item_dict[rid] = _recompress_entry(updated.encode("utf-8"), codec)
+            svg_replaced += 1
 
     repacked = build_datapack_v5(encoding, list(item_dict.items()), aliases)
     pak_path.write_bytes(repacked)
