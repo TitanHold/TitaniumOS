@@ -1143,12 +1143,19 @@ else:
     im_ok = True
     for mf in sorted(im_dir.glob("*/manifest.json")):
         try:
-            nm = json.loads(mf.read_text(encoding="utf-8")).get("name", "")
+            cleaned = re.sub(r"(?m)^\s*//.*$", "", mf.read_text(encoding="utf-8"))
+            obj = json.loads(cleaned)
         except Exception:
             im_ok = False
             break
-        if isinstance(nm, str) and re.search(r"\b(?:Chrome\s*OS|Chromium\s*OS|Google)\b", nm, re.IGNORECASE):
-            im_ok = False
+        for field in ("name", "description"):
+            val = obj.get(field, "")
+            if isinstance(val, str) and re.search(
+                r"\b(?:Chrome\s*OS|Chromium\s*OS|Google)\b", val, re.IGNORECASE
+            ):
+                im_ok = False
+                break
+        if not im_ok:
             break
     print("input_methods_rebranded=" + ("VERIFIED" if im_ok else "INVALID"))
 
