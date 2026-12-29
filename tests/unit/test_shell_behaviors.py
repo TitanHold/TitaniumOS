@@ -213,7 +213,7 @@ class ShellBehaviorTests(unittest.TestCase):
         local_obj = json.loads(res1.stdout)
         self.assertEqual(local_obj["DeviceRegistered"], 1)
         self.assertEqual(local_obj["KnownUsers"][0]["account_type"], "google")
-        self.assertEqual(local_obj["policy"]["system_features_disable_list"], [1, 4, 5, 8, 12])
+        self.assertEqual(local_obj["policy"]["system_features_disable_list"], [1, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 27])
         self.assertEqual(local_obj["policy"]["system_features_disable_mode"], "hidden")
 
         res1_existing = subprocess.run(
@@ -232,7 +232,7 @@ class ShellBehaviorTests(unittest.TestCase):
         )
         local_existing = json.loads(res1_existing.stdout)
         self.assertIs(local_existing["policy"]["custom_existing"], True)
-        self.assertEqual(local_existing["policy"]["system_features_disable_list"], [1, 4, 5, 8, 12])
+        self.assertEqual(local_existing["policy"]["system_features_disable_list"], [1, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 27])
         self.assertEqual(local_existing["policy"]["system_features_disable_mode"], "hidden")
 
         # Empty prefs get defaults; existing custom prefs must not be overwritten

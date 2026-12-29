@@ -35,6 +35,29 @@ def check_json_policies(errors: list[str]) -> None:
         errors.append(f"Invalid JSON in {browser_policy_path}: {exc}")
         return
 
+    expected_sys_features = [
+        "camera",
+        "canvas",
+        "crosh",
+        "explore",
+        "gallery",
+        "gmail",
+        "google_calendar",
+        "google_chat",
+        "google_docs",
+        "google_drive",
+        "google_keep",
+        "google_maps",
+        "google_sheets",
+        "google_slides",
+        "print_jobs",
+        "recorder",
+        "scanning",
+        "terminal",
+        "vids",
+        "web_store",
+        "youtube",
+    ]
     expected_policy = {
         "BrowserSignin": 0,
         "SyncDisabled": True,
@@ -64,9 +87,10 @@ def check_json_policies(errors: list[str]) -> None:
         "AllowScreenLock": True,
         "ChromeOsLockOnIdleSuspend": True,
         "SystemFeaturesDisableMode": "hidden",
-        "SystemFeaturesDisableList": ["camera", "explore", "print_jobs", "scanning", "web_store"],
+        "SystemFeaturesDisableList": expected_sys_features,
         "HideWebStoreIcon": True,
         "ProjectorEnabled": False,
+        "ProjectorDogfoodForFamilyLinkEnabled": False,
         "PinnedLauncherApps": [
             "mgndgikekgjfcpckkfioiadnlibdjbkf",
             "fkiggjmkendpmbegkagpmagjepfkpmeb",
@@ -76,16 +100,67 @@ def check_json_policies(errors: list[str]) -> None:
         "LensDesktopNTPSearchEnabled": False,
         "LensOnGalleryEnabled": False,
         "ContextualGoogleIntegrationsEnabled": False,
+        "ContextualGoogleIntegrationsConfiguration": [],
         "GoogleLocationServicesEnabled": 0,
         "WallpaperGooglePhotosIntegrationEnabled": False,
         "EssentialSearchEnabled": False,
         "UserFeedbackAllowed": False,
+        "UserFeedbackWithLowLevelDebugDataAllowed": False,
+        "FeedbackSurveysEnabled": False,
+        "SecondaryGoogleAccountSigninAllowed": False,
+        "SecondaryGoogleAccountUsage": "primary_account_signin",
+        "DriveFileSyncAvailable": False,
+        "QuickAnswersEnabled": False,
+        "QuickAnswersDefinitionEnabled": False,
+        "QuickAnswersTranslationEnabled": False,
+        "QuickAnswersUnitConversionEnabled": False,
+        "VoiceInteractionContextEnabled": False,
+        "VoiceInteractionHotwordEnabled": False,
+        "VoiceInteractionQuickAnswersEnabled": False,
+        "AssistantWebEnabled": False,
+        "AssistantVoiceMatchEnabledDuringOobe": False,
+        "SuggestedContentEnabled": False,
+        "ComponentUpdatesEnabled": False,
+        "ChromeVariations": 2,
+        "LiveCaptionEnabled": False,
+        "AccessibilityImageLabelsEnabled": False,
+        "RecoveryFactorBehavior": "not_allowed",
+        "GeminiSettings": 1,
+        "AIModeSettings": 1,
+        "GenAILocalFoundationalModelSettings": 1,
+        "GeminiActOnWebSettings": 1,
+        "GeminiSparkSettings": 1,
+        "GeminiChromeFileUploadSettings": 1,
+        "GenAIVcBackgroundSettings": 2,
+        "GenAIPhotoEditingSettings": 2,
+        "GenAISmartGroupingSettings": 2,
+        "GenAIInlineImageSettings": 2,
+        "CreateThemesSettings": 2,
+        "HistorySearchSettings": 2,
+        "TabCompareSettings": 2,
+        "TabOrganizerSettings": 2,
+        "AutofillPredictionSettings": 2,
+        "OrcaEnabled": False,
+        "FocusModeSoundsEnabled": "disabled",
         "GenAIWallpaperSettings": 2,
         "GenAiChromeOsSmartActionsSettings": 2,
         "HelpMeReadSettings": 2,
         "AutofillGenAiSettings": 2,
         "DevToolsGenAiSettings": 2,
         "DevToolsGoogleDeveloperProgramProfileAvailability": 2,
+        "CrostiniAllowed": False,
+        "CrostiniExportImportUIAllowed": False,
+        "CrostiniPortForwardingAllowed": False,
+        "CrostiniRootAccessAllowed": False,
+        "CrostiniArcAdbSideloadingAllowed": False,
+        "VirtualMachinesAllowed": False,
+        "SystemTerminalSshAllowed": False,
+        "PhoneHubCameraRollAllowed": False,
+        "PhoneHubNotificationsAllowed": False,
+        "PhoneHubTaskContinuationAllowed": False,
+        "WifiSyncAndroidAllowed": False,
+        "EcheAllowed": False,
+        "FastPairEnabled": False,
     }
     for key, expected_val in expected_policy.items():
         if policy.get(key) != expected_val:
@@ -95,7 +170,7 @@ def check_json_policies(errors: list[str]) -> None:
 
     disabled_sys_features = policy.get("SystemFeaturesDisableList", [])
     if isinstance(disabled_sys_features, list):
-        for hidden_app in ("camera", "explore", "print_jobs", "scanning", "web_store"):
+        for hidden_app in expected_sys_features:
             if hidden_app not in disabled_sys_features:
                 errors.append(f"SystemFeaturesDisableList must include '{hidden_app}'")
 
@@ -191,7 +266,7 @@ def check_json_policies(errors: list[str]) -> None:
     )
     autologin_text = autologin_path.read_text(encoding="utf-8")
     for token in (
-        '"system_features_disable_list": [1, 4, 5, 8, 12]',
+        '"system_features_disable_list": [1, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 27]',
         '"system_features_disable_mode": "hidden"',
         ".hide_web_store_icon = true",
         '"mall_app_pin_rolls": ["v1"]',
@@ -428,6 +503,11 @@ def check_package_masks_and_profiles(errors: list[str]) -> None:
         "net-print/cups",
         "chromeos-base/cros-camera",
         "net-misc/tlsdate",
+        "chromeos-base/crosvm",
+        "chromeos-base/vm_host_tools",
+        "chromeos-base/chunnel",
+        "chromeos-base/seneschal",
+        "chromeos-base/termina-dlc",
     ]
     for pkg in required_masks:
         if pkg not in mask_entries:

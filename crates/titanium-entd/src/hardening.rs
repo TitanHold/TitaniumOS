@@ -58,6 +58,37 @@ pub fn immutable_floor_entries() -> BTreeMap<&'static str, Value> {
         "DevToolsGoogleDeveloperProgramProfileAvailability",
         json!(2),
     );
+    // Generative AI / Gemini disables
+    floor.insert("GeminiSettings", json!(1));
+    floor.insert("AIModeSettings", json!(1));
+    floor.insert("GenAILocalFoundationalModelSettings", json!(1));
+    floor.insert("GeminiActOnWebSettings", json!(1));
+    floor.insert("GeminiSparkSettings", json!(1));
+    floor.insert("GeminiChromeFileUploadSettings", json!(1));
+    floor.insert("GenAiDefaultSettings", json!(2));
+    floor.insert("GenAIVcBackgroundSettings", json!(2));
+    floor.insert("GenAIPhotoEditingSettings", json!(2));
+    floor.insert("GenAISmartGroupingSettings", json!(2));
+    floor.insert("GenAIInlineImageSettings", json!(2));
+    floor.insert("GenAIWallpaperSettings", json!(2));
+    floor.insert("GenAiChromeOsSmartActionsSettings", json!(2));
+    floor.insert("HelpMeWriteSettings", json!(2));
+    floor.insert("HelpMeReadSettings", json!(2));
+    floor.insert("OrcaEnabled", json!(false));
+    // Connected devices / smartphone integration disables
+    floor.insert("NearbyShareAllowed", json!(false));
+    floor.insert("PhoneHubAllowed", json!(false));
+    floor.insert("PhoneHubCameraRollAllowed", json!(false));
+    floor.insert("PhoneHubNotificationsAllowed", json!(false));
+    floor.insert("PhoneHubTaskContinuationAllowed", json!(false));
+    floor.insert("SmartLockSigninAllowed", json!(false));
+    floor.insert("InstantTetheringAllowed", json!(false));
+    floor.insert("WifiSyncAndroidAllowed", json!(false));
+    floor.insert("EcheAllowed", json!(false));
+    floor.insert("FastPairEnabled", json!(false));
+    // Crostini / VM disables
+    floor.insert("CrostiniAllowed", json!(false));
+    floor.insert("VirtualMachinesAllowed", json!(false));
     floor.insert("CrashReportingEnabled", json!(false));
     floor.insert("RlzEnabled", json!(false));
     floor.insert("ChromeVariations", json!(2));
@@ -882,6 +913,47 @@ mod tests {
             sanitized.get("RecoveryFactorBehavior"),
             Some(&json!("not_allowed"))
         );
+        assert!(validate_policy_strict(&sanitized).is_ok());
+    }
+
+    #[test]
+    fn ai_gemini_phone_and_vm_weakening_is_rejected_and_overridden() {
+        let hostile = map_from(json!({
+            "GeminiSettings": 0,
+            "AIModeSettings": 0,
+            "GenAILocalFoundationalModelSettings": 0,
+            "GeminiActOnWebSettings": 0,
+            "GeminiSparkSettings": 0,
+            "GeminiChromeFileUploadSettings": 0,
+            "GenAiDefaultSettings": 0,
+            "OrcaEnabled": true,
+            "NearbyShareAllowed": true,
+            "PhoneHubAllowed": true,
+            "PhoneHubCameraRollAllowed": true,
+            "PhoneHubNotificationsAllowed": true,
+            "PhoneHubTaskContinuationAllowed": true,
+            "SmartLockSigninAllowed": true,
+            "InstantTetheringAllowed": true,
+            "WifiSyncAndroidAllowed": true,
+            "EcheAllowed": true,
+            "FastPairEnabled": true,
+            "CrostiniAllowed": true,
+            "VirtualMachinesAllowed": true
+        }));
+
+        let err = validate_policy_strict(&hostile).expect_err("must reject AI/phone/VM weakening");
+        assert!(err.len() >= 20);
+        let (sanitized, violations) = enforce_hardening_floor(&hostile);
+        assert!(violations.len() >= 20);
+        assert_eq!(sanitized.get("GeminiSettings"), Some(&json!(1)));
+        assert_eq!(sanitized.get("AIModeSettings"), Some(&json!(1)));
+        assert_eq!(sanitized.get("GenAiDefaultSettings"), Some(&json!(2)));
+        assert_eq!(sanitized.get("OrcaEnabled"), Some(&json!(false)));
+        assert_eq!(sanitized.get("PhoneHubAllowed"), Some(&json!(false)));
+        assert_eq!(sanitized.get("EcheAllowed"), Some(&json!(false)));
+        assert_eq!(sanitized.get("FastPairEnabled"), Some(&json!(false)));
+        assert_eq!(sanitized.get("CrostiniAllowed"), Some(&json!(false)));
+        assert_eq!(sanitized.get("VirtualMachinesAllowed"), Some(&json!(false)));
         assert!(validate_policy_strict(&sanitized).is_ok());
     }
 

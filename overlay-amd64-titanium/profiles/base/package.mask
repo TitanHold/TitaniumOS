@@ -58,3 +58,10 @@ chromeos-base/cros-camera
 
 # Replaced by media-libs/mesa-reven (Mesa 24.0.9) for Linux 6.6 dma-buf mmap compatibility
 media-libs/mesa-llvmpipe
+
+# Terminal / Dev-VM / Crostini excluded until hardened & operational
+chromeos-base/crosvm
+chromeos-base/vm_host_tools
+chromeos-base/chunnel
+chromeos-base/seneschal
+chromeos-base/termina-dlc

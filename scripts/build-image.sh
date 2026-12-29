@@ -429,7 +429,7 @@ else
     if [[ -d "${CROS_ROOT}/src/platform/vboot_reference" ]]; then
       workon_pkgs+=(chromeos-base/vboot_reference)
     fi
-    if [[ "${PROFILE}" != "appliance" ]]; then
+    if [[ "${PROFILE}" != "appliance" ]] && ! grep -qx 'chromeos-base/vm_host_tools' "${OVERLAY_SRC}/profiles/base/package.mask" 2>/dev/null; then
       workon_pkgs+=(chromeos-base/vm_host_tools)
     fi
     cros_sdk -- cros workon --board="${BOARD}" start "${workon_pkgs[@]}"
