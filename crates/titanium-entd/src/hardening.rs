@@ -101,7 +101,7 @@ pub fn immutable_floor_entries() -> BTreeMap<&'static str, Value> {
     floor.insert("HttpAllowlist", json!([]));
     // Cryptohome recovery escrow block
     floor.insert("CryptohomeRecoveryEnabled", json!(false));
-    floor.insert("RecoveryFactorBehavior", json!("not_allowed"));
+    floor.insert("RecoveryFactorBehavior", json!(false));
     floor
 }
 
@@ -891,7 +891,7 @@ mod tests {
             "blockedauthfactors": ["AUTH_FACTOR_TYPE_CRYPTOHOME_RECOVERY"],
             "BlockedAuthFactors": { "nested": "AUTH_FACTOR_TYPE_CRYPTOHOME_RECOVERY" },
             "CryptohomeRecoveryEnabled": true,
-            "RecoveryFactorBehavior": "recommended"
+            "RecoveryFactorBehavior": true
         }));
 
         let err = validate_policy_strict(&hostile).expect_err("must reject recovery factor");
@@ -909,10 +909,7 @@ mod tests {
             sanitized.get("CryptohomeRecoveryEnabled"),
             Some(&json!(false))
         );
-        assert_eq!(
-            sanitized.get("RecoveryFactorBehavior"),
-            Some(&json!("not_allowed"))
-        );
+        assert_eq!(sanitized.get("RecoveryFactorBehavior"), Some(&json!(false)));
         assert!(validate_policy_strict(&sanitized).is_ok());
     }
 
