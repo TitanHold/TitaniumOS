@@ -25,14 +25,15 @@ for tool in openssl ssh-keygen; do
 done
 
 shm_dir="${TITANIUMOS_SHM_DIR:-/dev/shm}"
-used_shm="false"
 active_tmp_target=""
 if [[ -d "${shm_dir}" && -w "${shm_dir}" ]]; then
   tmp="$(mktemp -d "${shm_dir%/}/titaniumos-encrypt-keys.XXXXXXXXXX")"
-  used_shm="true"
-else
+elif [[ "${TITANIUMOS_ALLOW_DISK_TMP:-false}" == "true" ]]; then
   tmp="$(mktemp -d)"
-  echo "Warning: /dev/shm is not available; using disk-backed temporary directory ${tmp}" >&2
+  echo "Warning: ${shm_dir} is not available; using disk-backed temporary directory ${tmp} (TITANIUMOS_ALLOW_DISK_TMP=true)." >&2
+else
+  echo "Error: ${shm_dir} is not writable; refusing to stage plaintext signing keys on disk (set TITANIUMOS_ALLOW_DISK_TMP=true to override)." >&2
+  exit 1
 fi
 
 wipe_tmp_file() {
@@ -228,12 +229,17 @@ for rel in "${pkcs8_keys[@]}" "offutt/offutt-ed25519.key" "release/id_ecdsa"; do
       echo "Error: failed to stage encrypted key onto destination filesystem: ${tmp_target}" >&2
       exit 1
     fi
+    # Clear active_tmp_target BEFORE wiping the original plaintext file so a signal
+    # or failed mv never deletes the only encrypted copy.
+    active_tmp_target=""
     if [[ "${was_unencrypted}" == "true" && -f "${target}" && ! -L "${target}" ]]; then
       wipe_plaintext_file "${target}"
       sanitized_plaintext="true"
     fi
-    mv -f "${tmp_target}" "${target}"
-    active_tmp_target=""
+    if ! mv -f "${tmp_target}" "${target}"; then
+      echo "Error: failed to move encrypted key into ${target}; encrypted copy preserved at ${tmp_target}" >&2
+      exit 1
+    fi
     chmod 0600 "${target}"
   fi
 done

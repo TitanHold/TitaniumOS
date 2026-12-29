@@ -13,14 +13,14 @@ Applies to: src/third_party/mesa-reven
 
 Change-Id: I3438ae9321d5bef6439c1a3c8e98a4d8901972b8
 ---
- .../winsys/sw/kms-dri/kms_dri_sw_winsys.c     | 34 +++++++++++++++----
- 1 file changed, 27 insertions(+), 7 deletions(-)
+ .../winsys/sw/kms-dri/kms_dri_sw_winsys.c     | 40 ++++++++++++++++---
+ 1 file changed, 33 insertions(+), 7 deletions(-)
 
 diff --git a/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c b/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c
-index 206ec90..90473e7 100644
+index 479da0e16f4..f196675fefa 100644
 --- a/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c
 +++ b/src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c
-@@ -81,6 +81,7 @@ struct kms_sw_displaytarget
+@@ -82,6 +82,7 @@ struct kms_sw_displaytarget
     unsigned size;
  
     uint32_t handle;
@@ -28,7 +28,7 @@ index 206ec90..90473e7 100644
     void *mapped;
     void *ro_mapped;
  
-@@ -181,6 +182,7 @@ kms_sw_displaytarget_create(struct sw_winsys *ws,
+@@ -182,6 +183,7 @@ kms_sw_displaytarget_create(struct sw_winsys *ws,
  
     list_inithead(&kms_sw_dt->planes);
     kms_sw_dt->ref_count = 1;
@@ -36,9 +36,29 @@ index 206ec90..90473e7 100644
     kms_sw_dt->mapped = MAP_FAILED;
     kms_sw_dt->ro_mapped = MAP_FAILED;
  
-@@ -242,6 +244,11 @@ kms_sw_displaytarget_destroy(struct sw_winsys *ws,
-    destroy_req.handle = kms_sw_dt->handle;
-    drmIoctl(kms_sw->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy_req);
+@@ -279,6 +281,9 @@ kms_sw_displaytarget_create_mapped(struct sw_winsys *ws,
+ 
+    list_inithead(&kms_sw_dt->planes);
+    kms_sw_dt->ref_count = 1;
++   kms_sw_dt->dmabuf_fd = fcntl(whandle->handle, F_DUPFD_CLOEXEC, 3);
++   if (kms_sw_dt->dmabuf_fd < 0)
++      kms_sw_dt->dmabuf_fd = -1;
+    kms_sw_dt->mapped = data;
+    kms_sw_dt->ro_mapped = MAP_FAILED;
+ 
+@@ -291,6 +296,9 @@ kms_sw_displaytarget_create_mapped(struct sw_winsys *ws,
+    struct kms_sw_plane *plane = get_plane(kms_sw_dt, format, width, height,
+                                           stride, whandle->offset);
+    if (!plane) {
++      if (kms_sw_dt->dmabuf_fd >= 0)
++         close(kms_sw_dt->dmabuf_fd);
++      mtx_destroy(&kms_sw_dt->map_lock);
+       FREE(kms_sw_dt);
+       return NULL;
+    }
+@@ -324,6 +332,11 @@ kms_sw_displaytarget_destroy(struct sw_winsys *ws,
+       drmIoctl(kms_sw->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy_req);
+    }
  
 +   if (kms_sw_dt->dmabuf_fd >= 0) {
 +      close(kms_sw_dt->dmabuf_fd);
@@ -48,7 +68,7 @@ index 206ec90..90473e7 100644
     list_del(&kms_sw_dt->link);
  
     mtx_destroy(&kms_sw_dt->map_lock);
-@@ -267,17 +274,22 @@ kms_sw_displaytarget_map(struct sw_winsys *ws,
+@@ -349,17 +362,22 @@ kms_sw_displaytarget_map(struct sw_winsys *ws,
     int prot, ret;
  
     mtx_lock(&kms_sw_dt->map_lock);
@@ -78,7 +98,7 @@ index 206ec90..90473e7 100644
        if (tmp == MAP_FAILED)
           goto fail_locked;
        *ptr = tmp;
-@@ -350,6 +362,12 @@ kms_sw_displaytarget_add_from_prime(struct kms_sw_winsys *kms_sw, int fd,
+@@ -412,6 +430,12 @@ kms_sw_displaytarget_add_from_prime(struct kms_sw_winsys *kms_sw, int fd,
        FREE(kms_sw_dt);
        return NULL;
     }
@@ -91,7 +111,7 @@ index 206ec90..90473e7 100644
     kms_sw_dt->mapped = MAP_FAILED;
     kms_sw_dt->ro_mapped = MAP_FAILED;
     kms_sw_dt->size = lseek_ret;
-@@ -359,6 +377,8 @@ kms_sw_displaytarget_add_from_prime(struct kms_sw_winsys *kms_sw, int fd,
+@@ -421,6 +445,8 @@ kms_sw_displaytarget_add_from_prime(struct kms_sw_winsys *kms_sw, int fd,
     lseek(fd, 0, SEEK_SET);
     plane = get_plane(kms_sw_dt, format, width, height, stride, offset);
     if (!plane) {

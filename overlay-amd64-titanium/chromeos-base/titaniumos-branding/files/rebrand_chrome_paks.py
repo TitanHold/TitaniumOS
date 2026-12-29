@@ -15,28 +15,28 @@ from PIL import Image
 PAK_VERSION = 5
 UTF8_ENCODING = 1
 
-# Exact resource IDs verified on Ash-Chrome R161 (amd64-titanium)
-# 11278/11280/37236 are Ash shelf / browser icons; 11241 is the Google-colored
+# Exact resource IDs verified on Ash-Chrome R162 (amd64-titanium)
+# 11277/11279/37216 are Ash shelf / browser icons; 11241 is the Google-colored
 # 3x3 Apps shortcut icon; 11265 is the Google Play logo; 11346 is the Google
-# wordmark; 47220 is IDR_LOGIN_DEFAULT_USER.
+# wordmark; 47120 is IDR_LOGIN_DEFAULT_USER.
 CHROME_100_PNG_MAP = {
     11241: ("icon_16.png", (16, 16)),
     11265: ("icon_80.png", (80, 80)),
-    11278: ("icon_32.png", (32, 32)),
-    11280: ("icon_16.png", (16, 16)),
+    11277: ("icon_32.png", (32, 32)),
+    11279: ("icon_16.png", (16, 16)),
     11346: ("wordmark_90x34.png", (90, 34)),
-    37236: ("icon_16.png", (16, 16)),
-    47220: ("avatar_384.png", (384, 384)),  # IDR_LOGIN_DEFAULT_USER
+    37216: ("icon_16.png", (16, 16)),
+    47120: ("avatar_384.png", (384, 384)),  # IDR_LOGIN_DEFAULT_USER
 }
 
 CHROME_200_PNG_MAP = {
     11241: ("icon_32.png", (32, 32)),
     11265: ("icon_160.png", (160, 160)),
-    11278: ("icon_64.png", (64, 64)),
-    11280: ("icon_32.png", (32, 32)),
+    11277: ("icon_64.png", (64, 64)),
+    11279: ("icon_32.png", (32, 32)),
     11346: ("wordmark_180x68.png", (180, 68)),
-    37236: ("icon_32.png", (32, 32)),
-    47220: ("avatar_384.png", (384, 384)),  # IDR_LOGIN_DEFAULT_USER
+    37216: ("icon_32.png", (32, 32)),
+    47120: ("avatar_384.png", (384, 384)),  # IDR_LOGIN_DEFAULT_USER
 }
 
 RESOURCES_PNG_MAP = {
@@ -53,14 +53,14 @@ RESOURCES_SVG_MAP = {
     11154: ("product_logo_256.svg", b"<svg"),
     11155: ("product_logo_160.svg", b"<svg"),
     11206: ("product_logo_528.svg", b"<svg"),
-    18302: ("google_g_32.svg", b"<svg"),
-    29561: ("card_chrome_product.svg", b"card_chrome_product"),
-    51897: ("chrome_logo_dark.svg", b"<svg"),
-    52371: ("cloud_drive_16.svg", b"<svg"),
-    52431: ("ntp_logo_272x92.svg", b"<svg"),
+    18552: ("google_g_32.svg", b"<svg"),
+    29761: ("card_chrome_product.svg", b"card_chrome_product"),
+    51798: ("chrome_logo_dark.svg", b"<svg"),
+    52220: ("cloud_drive_16.svg", b"<svg"),
+    52274: ("ntp_logo_272x92.svg", b"<svg"),
 }
 
-MULTIDEVICE_GOOGLE_G_RID = 28698
+MULTIDEVICE_GOOGLE_G_RID = 28944
 TITANIUM_ICONSET_GOOGLE_G = (
     '<g id="google-g" fill="none">'
     '<g transform="scale(0.5)">'
@@ -83,6 +83,7 @@ PROTECTED_SPAN_RE = re.compile(
     r"|\$i18n\{[^}]+\}"
     r"|\$[0-9]+"
     r"|\{[A-Z0-9_]+\s*,\s*(?:plural|select|selectordinal)\s*,"
+    r"|\b[a-z0-9_-]+\s*\{"
     r"|\{[0-9]+,[^}]+\}"
     r"|\b(?:chromedriver|chromoting|chromevox_[a-z0-9_]+|chromevox-[a-z0-9_-]+|chromeosflex_[a-z0-9_]*|chromeos-[a-z0-9_-]+|chrome-[a-z0-9_-]+|chrome_[a-z0-9_]+|chromium_[a-z0-9_]+)\b"
     r"|\bchrome\s+(?:spheres?|architectural|finish|plated|metallic)\b"
@@ -330,7 +331,9 @@ def rebrand_en_us_pak(pak_path: Path) -> int:
     # Verify outer gzip round-trip
     if is_gzip:
         parse_datapack_v5(gzip.decompress(out_bytes))
-    pak_path.write_bytes(out_bytes)
+    tmp_path = pak_path.with_suffix(pak_path.suffix + ".tmp")
+    tmp_path.write_bytes(out_bytes)
+    tmp_path.replace(pak_path)
     return changed
 
 
@@ -447,7 +450,8 @@ def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
         if rid not in item_dict:
             raise KeyError(f"Expected resource id {rid} missing from {pak_path}")
         cur_payload = item_dict[rid]
-        if cur_payload[:4] == b"\x28\xb5\x2f\xfd":
+        is_zstd = cur_payload[:4] == b"\x28\xb5\x2f\xfd"
+        if is_zstd:
             decomp = subprocess.run(
                 ["zstd", "-d", "-q", "--stdout"], input=cur_payload, capture_output=True, check=True
             ).stdout
@@ -456,7 +460,7 @@ def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
         if b"<svg" not in decomp and marker not in decomp:
             raise ValueError(f"Unexpected payload for rid={rid} in {pak_path}")
         new_svg = (assets_dir / "logos" / svg_name).read_bytes()
-        item_dict[rid] = zstd_compress_chrome_frame(new_svg)
+        item_dict[rid] = zstd_compress_chrome_frame(new_svg) if is_zstd else new_svg
         svg_replaced += 1
 
     # Surgically replace only the <g id="google-g"> group inside multidevice-setup-icons-32

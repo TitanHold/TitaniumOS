@@ -95,7 +95,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  static int hyperv_blit_to_vram_rect(struct drm_framebuffer *fb,
  				    const struct iosys_map *vmap,
  				    struct drm_rect *rect)
-@@ -50,6 +62,182 @@
+@@ -50,6 +62,189 @@
  	return hyperv_blit_to_vram_rect(fb, map, &fullscreen);
  }
  
@@ -205,11 +205,11 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
 +					    row_bytes);
 +	}
 +
-+	r.x1 = hv->drawn_x;
-+	r.y1 = hv->drawn_y;
-+	r.x2 = hv->drawn_x + (int)hv->drawn_w;
-+	r.y2 = hv->drawn_y + (int)hv->drawn_h;
-+	if (dirty)
++	r.x1 = max_t(int, 0, hv->drawn_x);
++	r.y1 = max_t(int, 0, hv->drawn_y);
++	r.x2 = min_t(int, (int)hv->fb_width, hv->drawn_x + (int)hv->drawn_w);
++	r.y2 = min_t(int, (int)hv->fb_height, hv->drawn_y + (int)hv->drawn_h);
++	if (dirty && r.x2 > r.x1 && r.y2 > r.y1)
 +		hyperv_rect_union(dirty, &r);
 +
 +	hv->cursor_drawn = false;
@@ -220,8 +220,9 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
 +{
 +	struct iosys_map vram = IOSYS_MAP_INIT_VADDR_IOMEM(hv->vram);
 +	struct drm_rect r;
++	s64 cx, cy, x0_s, y0_s, x1_s, y1_s;
 +	int x0, y0, x1, y1, w, h;
-+	u32 src_x0, src_y0, row, col;
++	u32 src_x0, src_y0, row, col, drawn_rows = 0;
 +
 +	if (!hv->cursor_visible || !hv->cursor_argb || !hv->cursor_under ||
 +	    !hv->cursor_line || hv->screen_depth != 32 ||
@@ -229,10 +230,12 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
 +	    hv->cursor_w == 0 || hv->cursor_h == 0)
 +		return;
 +
-+	s64 cx = hv->cursor_x, cy = hv->cursor_y;
-+	s64 x0_s = max_t(s64, 0, cx), y0_s = max_t(s64, 0, cy);
-+	s64 x1_s = min_t(s64, (s64)hv->fb_width, cx + (s64)hv->cursor_w);
-+	s64 y1_s = min_t(s64, (s64)hv->fb_height, cy + (s64)hv->cursor_h);
++	cx = hv->cursor_x;
++	cy = hv->cursor_y;
++	x0_s = max_t(s64, 0, cx);
++	y0_s = max_t(s64, 0, cy);
++	x1_s = min_t(s64, (s64)hv->fb_width, cx + (s64)hv->cursor_w);
++	y1_s = min_t(s64, (s64)hv->fb_height, cy + (s64)hv->cursor_h);
 +	if (x1_s <= x0_s || y1_s <= y0_s)
 +		return;
 +	x0 = (int)x0_s; y0 = (int)y0_s; x1 = (int)x1_s; y1 = (int)y1_s;
@@ -259,26 +262,30 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
 +		for (col = 0; col < (u32)w; col++)
 +			hv->cursor_line[col] = hyperv_blend_argb8888(under_row[col], src_row[col]);
 +		iosys_map_memcpy_to(&vram, off, hv->cursor_line, row_bytes);
++		drawn_rows++;
 +	}
++
++	if (drawn_rows == 0)
++		return;
 +
 +	hv->drawn_x = x0;
 +	hv->drawn_y = y0;
 +	hv->drawn_w = (u32)w;
-+	hv->drawn_h = (u32)h;
++	hv->drawn_h = drawn_rows;
 +	hv->cursor_drawn = true;
 +
-+	r.x1 = x0;
-+	r.y1 = y0;
-+	r.x2 = x1;
-+	r.y2 = y1;
-+	if (dirty)
++	r.x1 = max_t(int, 0, x0);
++	r.y1 = max_t(int, 0, y0);
++	r.x2 = min_t(int, (int)hv->fb_width, x1);
++	r.y2 = min_t(int, (int)hv->fb_height, y0 + (int)drawn_rows);
++	if (dirty && r.x2 > r.x1 && r.y2 > r.y1)
 +		hyperv_rect_union(dirty, &r);
 +}
 +
  static int hyperv_connector_get_modes(struct drm_connector *connector)
  {
  	struct hyperv_drm_device *hv = to_hv(connector->dev);
-@@ -98,27 +286,27 @@
+@@ -98,27 +293,27 @@
  	return 0;
  }
  
@@ -324,7 +331,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  
  	if (fb->format->format != DRM_FORMAT_XRGB8888 &&
  	    fb->format->format != DRM_FORMAT_ARGB8888)
-@@ -133,25 +321,279 @@
+@@ -133,25 +328,279 @@
  	return 0;
  }
  
@@ -618,7 +625,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  };
  
  static const uint32_t hyperv_formats[] = {
-@@ -159,6 +601,10 @@
+@@ -159,6 +608,10 @@
  	DRM_FORMAT_ARGB8888,
  };
  
@@ -629,7 +636,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  static const uint64_t hyperv_modifiers[] = {
  	DRM_FORMAT_MOD_LINEAR,
  	DRM_FORMAT_MOD_INVALID
-@@ -166,21 +612,43 @@
+@@ -166,21 +619,43 @@
  
  static inline int hyperv_pipe_init(struct hyperv_drm_device *hv)
  {
@@ -682,7 +689,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  }
  
  static enum drm_mode_status
-@@ -202,6 +670,10 @@
+@@ -202,6 +677,10 @@
  	.atomic_commit = drm_atomic_helper_commit,
  };
  
@@ -693,7 +700,7 @@ diff -ruN a/drivers/gpu/drm/hyperv/hyperv_drm_modeset.c b/drivers/gpu/drm/hyperv
  int hyperv_mode_config_init(struct hyperv_drm_device *hv)
  {
  	struct drm_device *dev = &hv->dev;
-@@ -219,9 +691,31 @@
+@@ -219,9 +698,31 @@
  	dev->mode_config.max_height = hv->screen_height_max;
  
  	dev->mode_config.preferred_depth = hv->screen_depth;
@@ -780,7 +787,7 @@ diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
  };
  
  static struct simpledrm_device *simpledrm_device_of_dev(struct drm_device *dev)
-@@ -472,6 +493,89 @@
+@@ -472,6 +493,92 @@
   * Modesetting
   */
  
@@ -828,6 +835,7 @@ diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
 +{
 +	int fb_w = (int)sdev->mode.hdisplay;
 +	int fb_h = (int)sdev->mode.vdisplay;
++	s64 cx, cy, x0_s, y0_s, x1_s, y1_s;
 +	int x0, y0, x1, y1, w, h;
 +	u32 src_x0, src_y0, row, col;
 +
@@ -836,10 +844,12 @@ diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
 +	    sdev->format->cpp[0] != 4 || sdev->cursor_w == 0 || sdev->cursor_h == 0)
 +		return;
 +
-+	s64 cx = sdev->cursor_x, cy = sdev->cursor_y;
-+	s64 x0_s = max_t(s64, 0, cx), y0_s = max_t(s64, 0, cy);
-+	s64 x1_s = min_t(s64, (s64)fb_w, cx + (s64)sdev->cursor_w);
-+	s64 y1_s = min_t(s64, (s64)fb_h, cy + (s64)sdev->cursor_h);
++	cx = sdev->cursor_x;
++	cy = sdev->cursor_y;
++	x0_s = max_t(s64, 0, cx);
++	y0_s = max_t(s64, 0, cy);
++	x1_s = min_t(s64, (s64)fb_w, cx + (s64)sdev->cursor_w);
++	y1_s = min_t(s64, (s64)fb_h, cy + (s64)sdev->cursor_h);
 +	if (x1_s <= x0_s || y1_s <= y0_s)
 +		return;
 +	x0 = (int)x0_s; y0 = (int)y0_s; x1 = (int)x1_s; y1 = (int)y1_s;
@@ -870,7 +880,7 @@ diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
  static const uint64_t simpledrm_primary_plane_format_modifiers[] = {
  	DRM_FORMAT_MOD_LINEAR,
  	DRM_FORMAT_MOD_INVALID
-@@ -497,6 +601,9 @@
+@@ -497,6 +604,9 @@
  	if (!drm_dev_enter(dev, &idx))
  		goto out_drm_gem_fb_end_cpu_access;
  
@@ -880,7 +890,7 @@ diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
  	drm_atomic_helper_damage_iter_init(&iter, old_plane_state, plane_state);
  	drm_atomic_for_each_plane_damage(&iter, &damage) {
  		struct drm_rect dst_clip = plane_state->dst;
-@@ -510,6 +617,9 @@
+@@ -510,6 +620,9 @@
  			    fb, &damage);
  	}
  
@@ -890,7 +900,7 @@ diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
  	drm_dev_exit(idx);
  out_drm_gem_fb_end_cpu_access:
  	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
-@@ -525,8 +635,11 @@
+@@ -525,8 +638,11 @@
  	if (!drm_dev_enter(dev, &idx))
  		return;
  
@@ -902,7 +912,7 @@ diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
  
  	drm_dev_exit(idx);
  }
-@@ -545,6 +658,116 @@
+@@ -545,6 +661,116 @@
  	DRM_GEM_SHADOW_PLANE_FUNCS,
  };
  
@@ -1019,7 +1029,7 @@ diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
  static enum drm_mode_status simpledrm_crtc_helper_mode_valid(struct drm_crtc *crtc,
  							     const struct drm_display_mode *mode)
  {
-@@ -630,6 +853,7 @@
+@@ -630,6 +856,7 @@
  	const struct drm_format_info *format;
  	struct resource *res, *mem = NULL;
  	struct drm_plane *primary_plane;
@@ -1027,7 +1037,7 @@ diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
  	struct drm_crtc *crtc;
  	struct drm_encoder *encoder;
  	struct drm_connector *connector;
-@@ -781,13 +1005,24 @@
+@@ -781,13 +1008,24 @@
  	max_width = max_t(unsigned long, width, DRM_SHADOW_PLANE_MAX_WIDTH);
  	max_height = max_t(unsigned long, height, DRM_SHADOW_PLANE_MAX_HEIGHT);
  
@@ -1054,7 +1064,7 @@ diff -ruN a/drivers/gpu/drm/tiny/simpledrm.c b/drivers/gpu/drm/tiny/simpledrm.c
  	/* Primary plane */
  
  	nformats = drm_fb_build_fourcc_list(dev, &format->format, 1,
-@@ -805,10 +1040,22 @@
+@@ -805,10 +1043,22 @@
  	drm_plane_helper_add(primary_plane, &simpledrm_primary_plane_helper_funcs);
  	drm_plane_enable_fb_damage_clips(primary_plane);
  

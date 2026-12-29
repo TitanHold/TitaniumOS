@@ -11,12 +11,13 @@ hyperv_drm.
 ---
 --- a/drivers/hid/hid-hyperv.c	2026-12-06 22:24:19.108293468 -0500
 +++ b/drivers/hid/hid-hyperv.c	2026-12-07 16:25:00.000000000 -0500
-@@ -12,6 +12,13 @@
+@@ -12,6 +12,14 @@
  #include <linux/hid.h>
  #include <linux/hiddev.h>
  #include <linux/hyperv.h>
 +#include <linux/ktime.h>
 +#include <linux/math64.h>
++#include <linux/spinlock.h>
 +
 +#define MOUSEVSC_REL_WIDTH	2048
 +#define MOUSEVSC_REL_HEIGHT	1536
@@ -25,10 +26,11 @@ hyperv_drm.
  
  
  struct hv_input_dev_info {
-@@ -141,6 +148,23 @@
+@@ -141,6 +149,24 @@
  	u32			report_desc_size;
  	struct hv_input_dev_info hid_dev_info;
  	struct hid_device       *hid_device;
++	spinlock_t		rel_lock;
 +	struct input_dev	*rel_input;
 +	bool			have_abs_x;
 +	bool			have_abs_y;
@@ -49,7 +51,7 @@ hyperv_drm.
  	u8			input_buf[HID_MAX_BUFFER_SIZE];
  };
  
-@@ -443,8 +467,198 @@
+@@ -443,8 +469,232 @@
  	return 0;
  }
  
@@ -101,19 +103,27 @@ hyperv_drm.
 +{
 +	struct mousevsc_dev *input_dev = mousevsc_get_dev(hid_dev);
 +	struct input_dev *rel_input;
++	unsigned long flags;
 +	s32 delta;
++	int ret = 0;
 +
-+	if (!input_dev || !input_dev->rel_input)
++	if (!input_dev)
 +		return 0;
 +
++	spin_lock_irqsave(&input_dev->rel_lock, flags);
 +	rel_input = input_dev->rel_input;
++	if (!rel_input) {
++		spin_unlock_irqrestore(&input_dev->rel_lock, flags);
++		return 0;
++	}
 +
 +	if ((usage->hid & HID_USAGE_PAGE) == HID_UP_BUTTON) {
 +		unsigned int btn_idx = (usage->hid & HID_USAGE) - 1;
 +
 +		if (btn_idx < 5)
 +			input_report_key(rel_input, BTN_LEFT + btn_idx, !!value);
-+		return 1;
++		ret = 1;
++		goto out_unlock;
 +	}
 +
 +	switch (usage->hid) {
@@ -137,7 +147,8 @@ hyperv_drm.
 +							MOUSEVSC_REL_WIDTH);
 +			input_dev->have_pending_abs = true;
 +		}
-+		return 1;
++		ret = 1;
++		break;
 +	case HID_GD_Y:
 +		if (field->flags & HID_MAIN_ITEM_RELATIVE) {
 +			if (value)
@@ -158,14 +169,21 @@ hyperv_drm.
 +							MOUSEVSC_REL_HEIGHT);
 +			input_dev->have_pending_abs = true;
 +		}
-+		return 1;
++		ret = 1;
++		break;
 +	case HID_GD_WHEEL:
 +		if (value)
 +			input_report_rel(rel_input, REL_WHEEL, value);
-+		return 1;
++		ret = 1;
++		break;
 +	default:
-+		return 0;
++		ret = 0;
++		break;
 +	}
++
++out_unlock:
++	spin_unlock_irqrestore(&input_dev->rel_lock, flags);
++	return ret;
 +}
 +
 +static void mousevsc_hid_report(struct hid_device *hid_dev,
@@ -173,13 +191,23 @@ hyperv_drm.
 +{
 +	struct mousevsc_dev *input_dev = mousevsc_get_dev(hid_dev);
 +	struct input_dev *rel;
++	unsigned long flags;
 +	s32 dx, dy;
 +	bool pending_abs;
++	bool log_first = false;
++	int synced = 0;
++	s32 xmin = 0, xmax = 0, ymin = 0, ymax = 0;
 +
-+	if (!input_dev || !input_dev->rel_input)
++	if (!input_dev)
 +		return;
 +
++	spin_lock_irqsave(&input_dev->rel_lock, flags);
 +	rel = input_dev->rel_input;
++	if (!rel) {
++		spin_unlock_irqrestore(&input_dev->rel_lock, flags);
++		return;
++	}
++
 +	dx = input_dev->pending_dx;
 +	dy = input_dev->pending_dy;
 +	pending_abs = input_dev->have_pending_abs;
@@ -233,11 +261,19 @@ hyperv_drm.
 +
 +	if (!input_dev->first_report_logged) {
 +		input_dev->first_report_logged = true;
++		log_first = true;
++		synced = input_dev->synced_origin ? 1 : 0;
++		xmin = input_dev->abs_x_min;
++		xmax = input_dev->abs_x_max;
++		ymin = input_dev->abs_y_min;
++		ymax = input_dev->abs_y_max;
++	}
++	spin_unlock_irqrestore(&input_dev->rel_lock, flags);
++
++	if (log_first) {
 +		hid_info(hid_dev,
 +			 "first SynthHid report processed (synced_origin=%d x=[%d..%d] y=[%d..%d])\n",
-+			 input_dev->synced_origin ? 1 : 0,
-+			 input_dev->abs_x_min, input_dev->abs_x_max,
-+			 input_dev->abs_y_min, input_dev->abs_y_max);
++			 synced, xmin, xmax, ymin, ymax);
 +	}
 +}
 +
@@ -248,7 +284,7 @@ hyperv_drm.
  	int ret;
  
  	ret = hid_parse(hid_dev);
-@@ -453,15 +667,80 @@
+@@ -453,15 +703,89 @@
  		return ret;
  	}
  
@@ -309,6 +345,7 @@ hyperv_drm.
 +		return ret;
 +	}
 +
++	spin_lock_init(&input_dev->rel_lock);
 +	input_dev->rel_input = rel_input;
 +	hid_info(hid_dev, "registered %s (%dx%d EV_REL 1:1 calibrated)\n",
 +		 rel_input->name, MOUSEVSC_REL_WIDTH, MOUSEVSC_REL_HEIGHT);
@@ -318,19 +355,27 @@ hyperv_drm.
 +static void mousevsc_hid_remove(struct hid_device *hid_dev)
 +{
 +	struct mousevsc_dev *input_dev = mousevsc_get_dev(hid_dev);
++	struct input_dev *rel = NULL;
++	unsigned long flags;
 +
-+	if (input_dev && input_dev->rel_input) {
-+		input_unregister_device(input_dev->rel_input);
++	/* Stop HID callbacks before detaching and freeing rel_input to prevent UAF. */
++	hid_hw_stop(hid_dev);
++
++	if (input_dev) {
++		spin_lock_irqsave(&input_dev->rel_lock, flags);
++		rel = input_dev->rel_input;
 +		input_dev->rel_input = NULL;
++		spin_unlock_irqrestore(&input_dev->rel_lock, flags);
 +	}
 +
-+	hid_hw_stop(hid_dev);
++	if (rel)
++		input_unregister_device(rel);
 +}
 +
  static const struct hid_ll_driver mousevsc_ll_driver = {
  	.parse = mousevsc_hid_parse,
  	.open = mousevsc_hid_open,
-@@ -480,6 +759,9 @@
+@@ -480,6 +804,9 @@
  	.name = "hid-hyperv",
  	.id_table = mousevsc_devices,
  	.probe = mousevsc_hid_probe,
@@ -340,7 +385,7 @@ hyperv_drm.
  };
  
  static int mousevsc_probe(struct hv_device *device,
-@@ -530,6 +812,8 @@
+@@ -530,6 +857,8 @@
  
  	sprintf(hid_dev->name, "%s", "Microsoft Vmbus HID-compliant Mouse");
  
@@ -349,7 +394,7 @@ hyperv_drm.
  	hid_set_drvdata(hid_dev, device);
  
  	ret = hid_add_device(hid_dev);
-@@ -564,6 +848,10 @@
+@@ -564,6 +893,10 @@
  	vmbus_close(dev->channel);
  	hid_hw_stop(input_dev->hid_device);
  	hid_destroy_device(input_dev->hid_device);
@@ -360,7 +405,7 @@ hyperv_drm.
  	mousevsc_free_device(input_dev);
  }
  
-@@ -576,8 +864,21 @@
+@@ -576,8 +909,25 @@
  
  static int mousevsc_resume(struct hv_device *dev)
  {
@@ -368,6 +413,9 @@ hyperv_drm.
  	int ret;
  
 +	if (input_dev) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&input_dev->rel_lock, flags);
 +		input_dev->have_abs_x = false;
 +		input_dev->have_abs_y = false;
 +		input_dev->synced_origin = false;
@@ -377,6 +425,7 @@ hyperv_drm.
 +		input_dev->last_report_time = 0;
 +		input_dev->rem_fp_x = 0;
 +		input_dev->rem_fp_y = 0;
++		spin_unlock_irqrestore(&input_dev->rel_lock, flags);
 +	}
 +
  	ret = vmbus_open(dev->channel,

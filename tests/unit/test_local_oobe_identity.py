@@ -91,8 +91,16 @@ class TestLocalOobeIdentityPatches(unittest.TestCase):
 
     def test_base_profile_excludes_autologin_and_insecure_tpm(self) -> None:
         text = BASE_DEFAULTS.read_text(encoding="utf-8")
-        self.assertNotIn("titaniumos_autologin", text)
-        self.assertNotIn("tpm_insecure_fallback", text)
+        tokens: list[str] = []
+        for ln in text.splitlines():
+            s = ln.strip()
+            if s.startswith("USE="):
+                rhs = s.split("=", 1)[1].strip().strip('"').strip("'")
+                tokens.extend(t for t in rhs.split() if t != "${USE}")
+        self.assertNotIn("titaniumos_autologin", tokens)
+        self.assertNotIn("tpm_insecure_fallback", tokens)
+        self.assertIn("-titaniumos_autologin", tokens)
+        self.assertIn("-tpm_insecure_fallback", tokens)
 
     def test_audit_conf_checks_autologin_owner_key_and_sockets(self) -> None:
         text = AUDIT_CONF.read_text(encoding="utf-8")

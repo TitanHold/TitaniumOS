@@ -1,6 +1,9 @@
 # TitaniumOS hardened kernel command line parameters (amd64-titanium)
 # Enforces slab hardening, allocator zeroing, IOMMU DMA isolation, lock-down,
-# PTI/Spectre/SMT mitigations, and strict dm-verity root verification.
+# PTI/Spectre/SMT/KVM mitigations, early RNG distrust, module signature enforcement,
+# and strict dm-verity root verification.
+# Note: bdev_allow_write_mounted=0 requires Linux >= 6.8 and is deferred to the
+# Linux 6.12 LTS rebase so chromeos-6.6 emits zero unknown-parameter warnings.
 
 slab_nomerge
 init_on_alloc=1
@@ -10,8 +13,14 @@ randomize_kstack_offset=on
 vsyscall=none
 lockdown=confidentiality
 iommu=force
+iommu.strict=1
+iommu.passthrough=0
 intel_iommu=on
+amd_iommu=force_isolation
 efi=disable_early_pci_dma
+random.trust_cpu=off
+random.trust_bootloader=off
+module.sig_enforce=1
 pti=on
 mitigations=auto,nosmt
 spectre_v2=on
@@ -19,6 +28,11 @@ spec_store_bypass_disable=on
 l1tf=full,force
 mds=full,nosmt
 gather_data_sampling=force
+l1d_flush=on
+kvm-intel.nested=0
+kvm-amd.nested=0
+kvm-intel.vmentry_l1d_flush=always
+kvm.mitigate_smt_rsb=1
 oops=panic
 panic=10
 dm_verity.error_behavior=eio

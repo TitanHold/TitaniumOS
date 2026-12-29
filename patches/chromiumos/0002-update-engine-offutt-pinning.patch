@@ -299,10 +299,14 @@ diff --git a/update_engine/cros/omaha_request_action.cc b/update_engine/cros/oma
 index 07674e89..6975f8bc 100644
 --- a/update_engine/cros/omaha_request_action.cc
 +++ b/update_engine/cros/omaha_request_action.cc
-@@ -6,18 +6,32 @@
+@@ -6,18 +6,36 @@
  
  #include <inttypes.h>
  
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
 +#include <cstdint>
 +#include <cstring>
  #include <limits>
@@ -332,15 +336,16 @@ index 07674e89..6975f8bc 100644
  #include <base/strings/stringprintf.h>
  #include <base/time/time.h>
  #include <brillo/key_value_store.h>
-@@ -252,6 +266,19 @@ void OmahaRequestAction::PerformAction() {
+@@ -252,6 +269,20 @@ void OmahaRequestAction::PerformAction() {
    // Set X-Goog-Update headers.
    auto* system_state = SystemState::Get();
    const auto* params = system_state->request_params();
 +  // TitaniumOS / Offutt hardening:
-+  // 1. Refuse non-Offutt HTTPS update endpoints unconditionally.
-+  // 2. Enforce pinned hybrid PQC verification headers for offutt.ca.
++  // 1. Refuse non-Offutt HTTPS update endpoints unconditionally (except a
++  //    verified, unexpired enterprise mirror written by titanium-entd).
++  // 2. Enforce pinned hybrid PQC verification headers for Offutt updates.
 +  const std::string& update_url = params->update_url();
-+  if (update_url.rfind("https://offutt.ca/", 0) != 0) {
++  if (!IsAllowedOffuttUrl(update_url)) {
 +    LOG(ERROR) << "Refusing non-Offutt update endpoint: " << update_url;
 +    processor_->ActionComplete(this, ErrorCode::kOmahaRequestError);
 +    return;
@@ -352,7 +357,7 @@ index 07674e89..6975f8bc 100644
    auto* update_attempter = system_state->update_attempter();
    bool interactive = params->interactive() || !update_attempter->IsUpdating();
    http_fetcher_->SetHeader(kXGoogleUpdateInteractivity,
-@@ -365,6 +392,9 @@ bool OmahaRequestAction::ParsePackage(OmahaParserData::App* app,
+@@ -365,6 +396,9 @@ bool OmahaRequestAction::ParsePackage(OmahaParserData::App* app,
      }
  
      out_package.fp = package.fp;
@@ -362,7 +367,7 @@ index 07674e89..6975f8bc 100644
  
      if (i < app->postinstall_action->is_delta_payloads.size()) {
        out_package.is_delta =
-@@ -490,6 +520,505 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
+@@ -490,6 +524,637 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
    }
  }
  
@@ -370,6 +375,10 @@ index 07674e89..6975f8bc 100644
 +
 +constexpr char kOffuttUpdateEngineConfPath[] =
 +    "/etc/titaniumos/update_engine.conf";
++// PATCH-OTA-MIRROR: written atomically by titanium-entd only after dual
++// Ed25519 + FIPS 204 ML-DSA-87 verification of titanium-policy-v1.
++constexpr char kEnterpriseMirrorConfPath[] =
++    "/run/titaniumos/offutt/enterprise-mirror.conf";
 +// v2 payload signatures bind app ID, board, channel, version and delta source
 +// (see Offutt docs/PROTOCOL.md).
 +constexpr char kOffuttPayloadSigDomain[] = "offutt-payload-v2:";
@@ -394,8 +403,121 @@ index 07674e89..6975f8bc 100644
 +    std::unique_ptr<EVP_SIGNATURE, decltype(&EVP_SIGNATURE_free)>;
 +using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
 +
-+bool IsAllowedOffuttUrl(const std::string& url) {
-+  return url.rfind("https://offutt.ca/", 0) == 0;
++bool IsValidMirrorAuthority(const std::string& authority) {
++  if (authority.empty()) {
++    return false;
++  }
++  std::string host;
++  std::string port_str;
++  if (authority.front() == '[') {
++    size_t close = authority.find(']');
++    if (close == std::string::npos || close <= 1) {
++      return false;
++    }
++    host = authority.substr(1, close - 1);
++    for (unsigned char c : host) {
++      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
++            (c >= 'A' && c <= 'F') || c == ':')) {
++        return false;
++      }
++    }
++    if (close + 1 < authority.size()) {
++      if (authority[close + 1] != ':') {
++        return false;
++      }
++      port_str = authority.substr(close + 2);
++      if (port_str.empty()) {
++        return false;
++      }
++    }
++  } else {
++    size_t colon = authority.find(':');
++    if (colon != std::string::npos) {
++      if (authority.find(':', colon + 1) != std::string::npos) {
++        return false;
++      }
++      host = authority.substr(0, colon);
++      port_str = authority.substr(colon + 1);
++      if (port_str.empty()) {
++        return false;
++      }
++    } else {
++      host = authority;
++    }
++    if (host.empty() || host.front() == '.' || host.back() == '.' ||
++        host.find("..") != std::string::npos) {
++      return false;
++    }
++    for (unsigned char c : host) {
++      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++            (c >= '0' && c <= '9') || c == '.' || c == '-')) {
++        return false;
++      }
++    }
++  }
++  if (!port_str.empty()) {
++    uint64_t port = 0;
++    if (!base::ContainsOnlyChars(port_str, "0123456789") ||
++        !base::StringToUint64(port_str, &port) || port == 0 || port > 65535) {
++      return false;
++    }
++  }
++  return true;
++}
++
++std::string LoadVerifiedEnterpriseMirrorUrl() {
++  int fd = open(kEnterpriseMirrorConfPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
++  if (fd < 0) {
++    return std::string();
++  }
++  struct stat st = {};
++  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
++      (st.st_mode & S_IWOTH) != 0 || st.st_size <= 0 || st.st_size > 4096) {
++    close(fd);
++    return std::string();
++  }
++  close(fd);
++  brillo::KeyValueStore store;
++  if (!store.Load(base::FilePath(kEnterpriseMirrorConfPath))) {
++    return std::string();
++  }
++  bool verified = false;
++  if (!store.GetBoolean("ENTERPRISE_MIRROR_VERIFIED", &verified) || !verified) {
++    return std::string();
++  }
++  std::string expires_str;
++  if (!store.GetString("OFFUTT_MIRROR_EXPIRES_EPOCH", &expires_str)) {
++    return std::string();
++  }
++  const int64_t now = static_cast<int64_t>(
++      SystemState::Get()->clock()->GetWallclockTime().ToTimeT());
++  int64_t expires_epoch = 0;
++  if (now <= 0 || !base::StringToInt64(expires_str, &expires_epoch) ||
++      expires_epoch <= now || expires_epoch - now > kOffuttMaxCatalogTtlSecs) {
++    return std::string();
++  }
++  std::string mirror_url;
++  if (!store.GetString("OFFUTT_MIRROR_URL", &mirror_url) ||
++      mirror_url.size() <= 9 || mirror_url.size() > 512 ||
++      mirror_url.rfind("https://", 0) != 0 || mirror_url.back() != '/') {
++    return std::string();
++  }
++  for (unsigned char c : mirror_url) {
++    if (c <= 0x20 || c >= 0x7f || c == '@' || c == '?' || c == '#' ||
++        c == '\\') {
++      return std::string();
++    }
++  }
++  size_t slash = mirror_url.find('/', 8);
++  if (slash == std::string::npos || slash <= 8 ||
++      !IsValidMirrorAuthority(mirror_url.substr(8, slash - 8))) {
++    return std::string();
++  }
++  if (mirror_url.find("/../") != std::string::npos ||
++      base::EndsWith(mirror_url, "/..", base::CompareCase::SENSITIVE)) {
++    return std::string();
++  }
++  return mirror_url;
 +}
 +
 +bool VerifyOffuttPayloadDownloadUrls(const OmahaResponse& response) {
@@ -685,6 +807,11 @@ index 07674e89..6975f8bc 100644
 +
 +  const int64_t now =
 +      static_cast<int64_t>(SystemState::Get()->clock()->GetWallclockTime().ToTimeT());
++  if (now < 0) {
++    LOG(ERROR) << "Offutt freshness verification failed: invalid wallclock time "
++               << now << ".";
++    return false;
++  }
 +  if (expires_at <= now) {
 +    LOG(ERROR) << "Offutt freshness statement expired at " << expires_at
 +               << " (now " << now << "); refusing a stale or replayed response.";
@@ -699,9 +826,11 @@ index 07674e89..6975f8bc 100644
 +  auto* prefs = SystemState::Get()->prefs();
 +  uint64_t max_epoch = 0;
 +  std::string stored;
-+  if (prefs->GetString(kPrefsOffuttMaxEpoch, &stored) &&
++  if (prefs->GetString(kPrefsOffuttMaxEpoch, &stored) && !stored.empty() &&
 +      !base::StringToUint64(stored, &max_epoch)) {
-+    max_epoch = 0;
++    LOG(ERROR) << "Offutt freshness verification failed: corrupt persisted "
++               << "catalog epoch '" << stored << "'.";
++    return false;
 +  }
 +  if (epoch < max_epoch) {
 +    LOG(ERROR) << "Offutt catalog epoch " << epoch
@@ -865,10 +994,18 @@ index 07674e89..6975f8bc 100644
 +
 +}  // namespace
 +
++bool IsAllowedOffuttUrl(const std::string& url) {
++  if (url.rfind("https://offutt.ca/", 0) == 0) {
++    return true;
++  }
++  std::string mirror = LoadVerifiedEnterpriseMirrorUrl();
++  return !mirror.empty() && url.rfind(mirror, 0) == 0;
++}
++
  bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
    if (parser_data_.apps.empty()) {
      completer->set_code(ErrorCode::kOmahaResponseInvalid);
-@@ -504,6 +1033,30 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -504,6 +1169,30 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
                     [&params](const OmahaParserData::App& app) {
                       return app.id == params->GetAppId();
                     });
@@ -899,7 +1036,7 @@ index 07674e89..6975f8bc 100644
    if (platform_app == parser_data_.apps.end()) {
      LOG(WARNING) << "Platform App is missing.";
    } else {
-@@ -585,6 +1138,53 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -585,6 +1274,53 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
      }
    }
  
@@ -953,7 +1090,7 @@ index 07674e89..6975f8bc 100644
    return true;
  }
  
-@@ -807,15 +1407,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
+@@ -807,15 +1543,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
      return;
    }
  
@@ -978,7 +1115,7 @@ diff --git a/update_engine/cros/omaha_request_action.h b/update_engine/cros/omah
 index 7a3d98a3..df07f3e6 100644
 --- a/update_engine/cros/omaha_request_action.h
 +++ b/update_engine/cros/omaha_request_action.h
-@@ -314,6 +314,10 @@ class OmahaRequestAction : public Action<OmahaRequestAction>,
+@@ -314,6 +314,12 @@ class OmahaRequestAction : public Action<OmahaRequestAction>,
    int ping_roll_call_days_;
  
    std::string session_id_;
@@ -988,6 +1125,8 @@ index 7a3d98a3..df07f3e6 100644
 +  bool require_pqc_hybrid_sig_ = true;
  };
  
++bool IsAllowedOffuttUrl(const std::string& url);
++
  }  // namespace chromeos_update_engine
 diff --git a/update_engine/cros/omaha_response.h b/update_engine/cros/omaha_response.h
 index a82147cc..4f2ba177 100644
@@ -1097,12 +1236,14 @@ index 1ea8af14..ec305796 100644
        << "Unable to finalize the hash.";
    if (!buffer_.empty()) {
      LOG(INFO) << "Discarding " << buffer_.size() << " unused downloaded bytes";
-@@ -1681,6 +1682,25 @@ ErrorCode DeltaPerformer::VerifyPayload(
+@@ -1681,6 +1682,27 @@ ErrorCode DeltaPerformer::VerifyPayload(
        ErrorCode::kPayloadHashMismatchError,
        payload_hash_calculator_.raw_hash() == update_check_response_hash);
  
 +  // TitaniumOS (gap list F6): the payload must also match the SHA-512 that Offutt signed with
-+  // ML-DSA-87, so a SHA-256 collision alone cannot pass.
++  // ML-DSA-87, so a SHA-256 collision alone cannot pass. OmahaRequestAction::ParseResponse
++  // guarantees offutt_sha512 is populated for both https://offutt.ca/ and any verified
++  // PATCH-OTA-MIRROR enterprise mirror.
 +  if (payload_) {
 +    const bool has_offutt_url = std::any_of(
 +        payload_->payload_urls.begin(), payload_->payload_urls.end(),
@@ -1123,7 +1264,7 @@ index 1ea8af14..ec305796 100644
    // NOLINTNEXTLINE(whitespace/braces)
    auto [payload_verifier, perform_verification] = CreatePayloadVerifier();
    if (!perform_verification) {
-@@ -1718,6 +1738,7 @@ void DeltaPerformer::DiscardBuffer(bool do_advance_offset,
+@@ -1718,6 +1740,7 @@ void DeltaPerformer::DiscardBuffer(bool do_advance_offset,
  
    // Hash the content.
    payload_hash_calculator_.Update(buffer_.data(), buffer_.size());
@@ -1131,7 +1272,7 @@ index 1ea8af14..ec305796 100644
    signed_hash_calculator_.Update(buffer_.data(), signed_hash_buffer_size);
  
    // Swap content with an empty vector to ensure that all memory is released.
-@@ -1783,6 +1804,7 @@ bool DeltaPerformer::ResetUpdateProgress(PrefsInterface* prefs, bool quick) {
+@@ -1783,6 +1806,7 @@ bool DeltaPerformer::ResetUpdateProgress(PrefsInterface* prefs, bool quick) {
      prefs->SetInt64(kPrefsUpdateStateNextDataOffset, -1);
      prefs->SetInt64(kPrefsUpdateStateNextDataLength, 0);
      prefs->SetString(kPrefsUpdateStateSHA256Context, "");
@@ -1139,7 +1280,7 @@ index 1ea8af14..ec305796 100644
      prefs->SetString(kPrefsUpdateStateSignedSHA256Context, "");
      prefs->SetString(kPrefsUpdateStateSignatureBlob, "");
      prefs->SetInt64(kPrefsManifestMetadataSize, -1);
-@@ -1808,6 +1830,9 @@ bool DeltaPerformer::CheckpointUpdateProgress(bool force) {
+@@ -1808,6 +1832,9 @@ bool DeltaPerformer::CheckpointUpdateProgress(bool force) {
      ResetUpdateProgress(prefs_, true);
      TEST_AND_RETURN_FALSE(prefs_->SetString(
          kPrefsUpdateStateSHA256Context, payload_hash_calculator_.GetContext()));
@@ -1149,7 +1290,7 @@ index 1ea8af14..ec305796 100644
      TEST_AND_RETURN_FALSE(
          prefs_->SetString(kPrefsUpdateStateSignedSHA256Context,
                            signed_hash_calculator_.GetContext()));
-@@ -1871,6 +1896,14 @@ bool DeltaPerformer::PrimeUpdateState() {
+@@ -1871,6 +1898,14 @@ bool DeltaPerformer::PrimeUpdateState() {
        prefs_->GetString(kPrefsUpdateStateSHA256Context, &hash_context) &&
        payload_hash_calculator_.SetContext(hash_context));
  

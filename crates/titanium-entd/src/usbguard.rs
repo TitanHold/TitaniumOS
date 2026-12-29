@@ -4,13 +4,17 @@
 //! rejects wildcard `allow`, `allow *`, shell metacharacters, control characters,
 //! or broad class/interface-only directives).
 
+use std::collections::BTreeSet;
 use thiserror::Error;
+
+/// Maximum number of explicit enterprise USBGuard rules permitted in a drop-in.
+pub const MAX_USBGUARD_RULES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum UsbGuardRuleError {
     #[error("USBGuard rule is empty")]
     Empty,
-    #[error("USBGuard rule contains forbidden control or shell character: {0:?}")]
+    #[error("USBGuard rule contains forbidden control, non-ASCII, or shell character: {0:?}")]
     ForbiddenCharacter(char),
     #[error("USBGuard rule must start with exact 'allow id <VID>:<PID>'")]
     InvalidPrefix,
@@ -18,6 +22,8 @@ pub enum UsbGuardRuleError {
     InvalidVidPid(String),
     #[error("USBGuard rule contains unexpected trailing tokens: {0}")]
     TrailingTokens(String),
+    #[error("USBGuard drop-in rule count {count} exceeds maximum {max}")]
+    TooManyRules { count: usize, max: usize },
 }
 
 /// Validates a single USBGuard allowlist rule and returns its canonical lowercase form.
@@ -27,7 +33,8 @@ pub fn validate_usbguard_rule(raw: &str) -> Result<String, UsbGuardRuleError> {
     }
 
     for ch in raw.chars() {
-        if ch.is_control()
+        if !ch.is_ascii()
+            || ch.is_control()
             || matches!(
                 ch,
                 ';' | '|' | '&' | '$' | '`' | '>' | '<' | '(' | ')' | '{' | '}' | '\\' | '"' | '\''
@@ -73,13 +80,23 @@ pub fn validate_usbguard_rule(raw: &str) -> Result<String, UsbGuardRuleError> {
     ))
 }
 
-/// Validates a full batch of enterprise USBGuard rules and renders LF-only drop-in content.
+/// Validates a full batch of enterprise USBGuard rules, deduplicates identical entries
+/// preserving deterministic order, enforces `MAX_USBGUARD_RULES`, and renders LF-only content.
 pub fn render_usbguard_dropin(rules: &[String]) -> Result<String, UsbGuardRuleError> {
+    if rules.len() > MAX_USBGUARD_RULES {
+        return Err(UsbGuardRuleError::TooManyRules {
+            count: rules.len(),
+            max: MAX_USBGUARD_RULES,
+        });
+    }
+    let mut seen = BTreeSet::new();
     let mut out = String::from("# Managed by titanium-entd (strict explicit VID:PID allowlist)\n");
     for rule in rules {
         let canonical = validate_usbguard_rule(rule)?;
-        out.push_str(&canonical);
-        out.push('\n');
+        if seen.insert(canonical.clone()) {
+            out.push_str(&canonical);
+            out.push('\n');
+        }
     }
     Ok(out)
 }

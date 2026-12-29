@@ -27,7 +27,7 @@ TitaniumOS (`amd64-titanium`) builds directly on upstream ChromiumOS (`amd64-gen
 
 ## Userspace Allocator Strategy
 
-Chromium's renderer and browser processes already use **PartitionAlloc** with **BackupRefPtr (MiraclePtr)** enabled at build time (`gn/chromium-titanium.args`). Applying `LD_PRELOAD=libhardened_malloc.so` globally across `/etc/ld.so.preload` would conflict with PartitionAlloc. Instead, TitaniumOS installs GrapheneOS `hardened_malloc` v13 (`CONFIG_SEAL_METADATA=false` so systems lacking Intel/AMD PKU/MPK remain supported, while retaining guard slabs, zero-on-free, and slot quarantine) and provides `/usr/bin/with-hardened-malloc` plus `/etc/init/<job>.override` drop-ins driven by `/etc/titaniumos/hardened-malloc-daemons.list` for the 10 security-sensitive system daemons:
+Chromium's renderer and browser processes already use **PartitionAlloc** with **BackupRefPtr (MiraclePtr)** enabled at build time (`gn/chromium-titanium.args`). Applying `LD_PRELOAD=libhardened_malloc.so` globally across `/etc/ld.so.preload` would conflict with PartitionAlloc. Instead, TitaniumOS installs GrapheneOS `hardened_malloc` (`caa826e2fa07c731d599dc47ed1814b5c08cdd97`, `CONFIG_SEAL_METADATA=false` so systems lacking Intel/AMD PKU/MPK remain supported, while retaining guard slabs, zero-on-free, `MADV_DONTNEED_LOCKED` support, `MAP_FIXED` OOM fixes, and out-of-line cacheline-aligned slot quarantines) and provides `/usr/bin/with-hardened-malloc` plus `/etc/init/<job>.override` drop-ins driven by `/etc/titaniumos/hardened-malloc-daemons.list` for the 10 security-sensitive system daemons:
 
 `update-engine`, `shill`, `cryptohomed`, `chapsd`, `trunksd`, `attestationd`, `cros-disks`, `chronyd`, `usbguard`, and `cras`.
 

@@ -2,12 +2,11 @@ diff --git a/vm_tools/concierge/vm_builder.cc b/vm_tools/concierge/vm_builder.cc
 index cd0702a5..b67d2506 100644
 --- a/vm_tools/concierge/vm_builder.cc
 +++ b/vm_tools/concierge/vm_builder.cc
-@@ -7,10 +7,14 @@
+@@ -7,10 +7,13 @@
  #include <fcntl.h>
  
  #include <optional>
 +#include <algorithm>
-+#include <set>
  #include <string>
  #include <utility>
  
@@ -17,7 +16,7 @@ index cd0702a5..b67d2506 100644
  #include <base/json/json_writer.h>
  #include <base/logging.h>
  #include <base/strings/string_number_conversions.h>
-@@ -774,6 +778,119 @@ base::StringPairs VmBuilder::BuildRunParams() const {
+@@ -774,6 +777,150 @@ base::StringPairs VmBuilder::BuildRunParams() const {
      }
    }
  
@@ -31,7 +30,9 @@ index cd0702a5..b67d2506 100644
 +  bool enable_clipboard_sharing = false;
 +  bool disable_smt = true;
 +  std::string shared_folder_default = "none";
-+  std::string seccomp_policy_path = "/usr/share/policy/crosvm-seccomp-strict.policy";
++  std::string seccomp_policy_path =
++      "/usr/share/policy/crosvm-strict/crosvm-seccomp-strict.policy";
++  std::string seccomp_policy_dir = "/usr/share/policy/crosvm-strict";
 +
 +  std::string hardening_json;
 +  if (base::ReadFileToString(
@@ -72,6 +73,11 @@ index cd0702a5..b67d2506 100644
 +            seccomp && !seccomp->empty()) {
 +          seccomp_policy_path = *seccomp;
 +        }
++        if (const std::string* seccomp_dir =
++                crosvm->FindString("seccomp_policy_dir");
++            seccomp_dir && !seccomp_dir->empty()) {
++          seccomp_policy_dir = *seccomp_dir;
++        }
 +        LOG(INFO)
 +            << "TitaniumOS: loaded /etc/titaniumos/vm-hardening.json crosvm policy";
 +      } else {
@@ -88,43 +94,67 @@ index cd0702a5..b67d2506 100644
 +  }
 +
 +  auto has_flag = [&args](const std::string& flag) {
++    const std::string prefix = flag + "=";
 +    return std::any_of(args.begin(), args.end(),
-+                       [&flag](const auto& pair) {
-+                         return pair.first == flag;
++                       [&flag, &prefix](const auto& pair) {
++                         return pair.first == flag ||
++                                pair.first.rfind(prefix, 0) == 0;
 +                       });
 +  };
 +  auto strip_flag = [&args](const std::string& flag) {
++    const std::string prefix = flag + "=";
 +    args.erase(
 +        std::remove_if(args.begin(), args.end(),
-+                       [&flag](const auto& pair) {
-+                         return pair.first == flag;
++                       [&flag, &prefix](const auto& pair) {
++                         return pair.first == flag ||
++                                pair.first.rfind(prefix, 0) == 0;
 +                       }),
 +        args.end());
 +  };
 +  if (!enable_gpu_virgl) {
 +    strip_flag("--gpu");
++    strip_flag("--gpu-display");
 +    strip_flag("--gpu-render-server");
 +  }
 +  if (!enable_vulkan) {
 +    strip_flag("--vulkan");
++    for (auto& pair : args) {
++      if (pair.first == "--gpu") {
++        size_t pos = pair.second.find("vulkan=true");
++        while (pos != std::string::npos) {
++          pair.second.replace(pos, 11, "vulkan=false");
++          pos = pair.second.find("vulkan=true", pos + 12);
++        }
++      }
++    }
 +  }
 +  if (!enable_audio_capture) {
 +    strip_flag("--sound");
 +    strip_flag("--virtio-snd");
++    strip_flag("--ac97");
 +  }
 +  if (!enable_clipboard_sharing) {
 +    strip_flag("--enable-clipboard");
 +  }
-+  if (shared_folder_default == "none") {
++  if (shared_folder_default != "explicit_allow") {
 +    strip_flag("--shared-dir");
 +  }
 +  if (sandbox_enabled) {
 +    strip_flag("--disable-sandbox");
-+    if (!seccomp_policy_path.empty()) {
-+      const base::FilePath policy_path(seccomp_policy_path);
-+      const base::FilePath policy_dir = policy_path.DirName();
++    base::FilePath policy_dir = !seccomp_policy_dir.empty()
++                                    ? base::FilePath(seccomp_policy_dir)
++                                    : base::FilePath(seccomp_policy_path).DirName();
++    const bool has_device_policies =
++        base::DirectoryExists(policy_dir) &&
++        (base::PathExists(policy_dir.Append("block_device.policy")) ||
++         base::PathExists(policy_dir.Append("serial_device.policy")));
++    if (policy_dir.value() != "/usr/share/policy" && has_device_policies) {
 +      strip_flag("--seccomp-policy-dir");
 +      args.emplace_back("--seccomp-policy-dir", policy_dir.value());
++    } else {
++      LOG(WARNING) << "TitaniumOS: strict crosvm seccomp policy dir '"
++                   << policy_dir.value()
++                   << "' missing per-device policies; retaining default crosvm policies";
 +    }
 +  }
 +  if (disable_smt && !has_flag("--no-smt")) {

@@ -65,8 +65,9 @@ $imageInfo = $null
 if ($ImagePath) {
     if (Test-Path -LiteralPath $ImagePath) {
         $actualHash = (Get-FileHash -LiteralPath $ImagePath -Algorithm SHA256).Hash.ToLowerInvariant()
-        $match = if ($ExpectedSha256) { $actualHash -eq $ExpectedSha256.Trim().ToLowerInvariant() } else { $true }
-        Add-Check -Name 'image_sha256' -Passed $match -Detail "sha256=$actualHash"
+        $match = if ($ExpectedSha256) { $actualHash -eq $ExpectedSha256.Trim().ToLowerInvariant() } else { $null }
+        $checkPassed = if ($null -eq $match) { $true } else { [bool]$match }
+        Add-Check -Name 'image_sha256' -Passed $checkPassed -Detail "sha256=$actualHash"
         $imageInfo = [ordered]@{
             path            = $ImagePath
             actual_sha256   = $actualHash

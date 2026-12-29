@@ -11,7 +11,7 @@ CROS_BRANCH="stable"
 TITANIUMOS_URL="https://github.com/TitanHold/TitaniumOS.git"
 TITANIUMOS_BRANCH="main"
 HARDENED_MALLOC_URL="https://github.com/GrapheneOS/hardened_malloc.git"
-HARDENED_MALLOC_REF="refs/tags/13"
+HARDENED_MALLOC_REF="caa826e2fa07c731d599dc47ed1814b5c08cdd97"
 OFFUTT_URL="https://github.com/TitanHold/Offutt.git"
 JOBS="$(nproc)"
 
@@ -89,10 +89,15 @@ fi
 HM_DIR="${WORK_DIR}/chromiumos/src/third_party/hardened_malloc"
 if [[ ! -d "${HM_DIR}/.git" ]]; then
   rm -rf "${HM_DIR}"
-  git clone --depth=1 --branch 13 "${HARDENED_MALLOC_URL}" "${HM_DIR}" 2>/dev/null || {
-    git clone "${HARDENED_MALLOC_URL}" "${HM_DIR}"
-    git -C "${HM_DIR}" checkout "${HARDENED_MALLOC_REF}"
+  mkdir -p "${HM_DIR}"
+  git -C "${HM_DIR}" init
+  git -C "${HM_DIR}" remote add origin "${HARDENED_MALLOC_URL}"
+fi
+if [[ "$(git -C "${HM_DIR}" rev-parse HEAD 2>/dev/null || true)" != "${HARDENED_MALLOC_REF}" ]]; then
+  git -C "${HM_DIR}" fetch --depth=1 origin "${HARDENED_MALLOC_REF}" || {
+    git -C "${HM_DIR}" fetch origin
   }
+  git -C "${HM_DIR}" checkout --detach "${HARDENED_MALLOC_REF}"
 fi
 
 if [[ ! -f "${WORK_DIR}/keys-dev/offutt/offutt-mldsa87.pub" ]]; then

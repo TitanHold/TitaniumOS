@@ -8,9 +8,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod actions;
 pub mod config;
 pub mod envelope;
 pub mod fetcher;
 pub mod hardening;
+pub mod ipc;
+pub mod ldaps;
+pub mod network;
+pub mod oidc;
 pub mod policy;
+pub mod runtime;
+pub mod syslog_tls;
+pub mod telemetry;
 pub mod usbguard;

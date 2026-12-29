@@ -1,8 +1,8 @@
 # TitaniumOS Local Identity & Sovereign Enterprise Architecture
 
-> **Status: Planned Design — Pre-Implementation Specification (Target Beta / v1)**
+> **Status: Core Daemon Implemented (`titanium-entd` `-r5`, 14 modules) — Fleet Servers & Enrollment UI Planned**
 >
-> Current shipped Alpha builds (`2026.12.15.4-alpha.1`) run `profiles/dev-autologin` exclusively for VM and hardware evaluation. This document specifies the planned architecture for interactive local user account creation on `profiles/base` and **opt-in**, zero-Google-cloud enterprise identity, policy, telemetry, monitoring, and Offutt OTA parity across **Cloudflare Zero Trust**, **Synology DSM 7.2+**, and **Windows Server (2022/2025) + Active Directory (AD DS)**.
+> Current shipped Alpha builds (`2026.12.15.4-alpha.1`) run `profiles/dev-autologin` exclusively for VM and hardware evaluation. In-repo, `crates/titanium-entd` (`titaniumos-entd-0.1.0-r5.ebuild`) implements hybrid PQC envelope parsing/verification, hardening floor validation, multi-layer policy merging, bounded lifecycle actions with `titanium-receipt-v1` parity (`offutt-ctl verify-receipt`), Wave 3 pure-Rust OIDC+PKCE and LDAPS 636 multi-DC clients, `nftables`/ONC/USBGuard compilers, RFC 5424/5425 TLS syslog shipping, and `PATCH-OTA-MIRROR` pinning (`0002-update-engine-offutt-pinning.patch`). Fleet backend servers (`offutt-fleet`/Worker) and interactive enrollment UI remain planned. This document specifies interactive local user account creation on `profiles/base` and **opt-in**, zero-Google-cloud enterprise identity, policy, telemetry, monitoring, and Offutt OTA parity across **Cloudflare Zero Trust**, **Synology DSM 7.2+**, and **Windows Server (2022/2025) + Active Directory (AD DS)**.
 
 ---
 

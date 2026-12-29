@@ -36,6 +36,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if ([string]::IsNullOrWhiteSpace($VmName) -or $VmName -match '[\*\?\[\]]') {
+    throw "Invalid -VmName '$VmName': must be non-empty and must not contain wildcard characters (*, ?, [, ])."
+}
+
 function Test-VhdxHeader {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -72,7 +76,7 @@ function Expand-VhdxZst {
     }
 
     if (-not ("TitaniumOS.ZstdNative" -as [type])) {
-        $escapedDll = $LibZstdPath.Replace('\', '\\')
+        $escapedDll = $LibZstdPath.Replace('\', '\\').Replace('"', '\"')
         $zstdCs = @"
 using System;
 using System.IO;

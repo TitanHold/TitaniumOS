@@ -42,23 +42,49 @@ if ([string]::IsNullOrWhiteSpace($scriptDir) -and $MyInvocation.MyCommand.Path) 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $scriptDir)
 $vmOutDir = Join-Path (Split-Path -Parent $repoRoot) "vm"
 
+function ConvertTo-PosixSingleQuoted {
+    param([string]$Value)
+    return "'" + $Value.Replace("'", "'`"`'`"`'") + "'"
+}
+
+function Assert-SafeVersion {
+    param([string]$Ver)
+    if ([string]::IsNullOrWhiteSpace($Ver) -or $Ver -notmatch '^[A-Za-z0-9._-]+$' -or $Ver.Contains('..')) {
+        throw "Invalid -Version '$Ver': must match ^[A-Za-z0-9._-]+$ without '..'."
+    }
+}
+
 function Invoke-Gcloud {
     param([string[]]$ArgsList)
     $finalArgs = @($ArgsList)
     if ($finalArgs -notcontains "--quiet") {
         $finalArgs += "--quiet"
     }
-    & gcloud.cmd @finalArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "gcloud.cmd failed with exit code $LASTEXITCODE"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & gcloud.cmd @finalArgs
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($rc -ne 0) {
+        throw "gcloud.cmd failed with exit code $rc"
     }
 }
 
 function Ensure-VmRunning {
-    $descOut = (& gcloud.cmd compute instances describe $VmName --project=$Project --zone=$Zone --format="value(status)" --quiet 2>&1)
-    if ($LASTEXITCODE -ne 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $descOut = (& gcloud.cmd compute instances describe $VmName --project=$Project --zone=$Zone --format="value(status)" --quiet 2>&1)
+        $descRc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($descRc -ne 0) {
         $descMsg = ($descOut | Out-String).Trim()
-        throw "gcloud.cmd describe failed for $VmName ($Project / $Zone) with exit code ${LASTEXITCODE}: $descMsg"
+        throw "gcloud.cmd describe failed for $VmName ($Project / $Zone) with exit code ${descRc}: $descMsg"
     }
     $st = ($descOut | Out-String).Trim()
     if ($st -ne "RUNNING") {
@@ -91,13 +117,28 @@ function Invoke-VmSshScript {
     $wrapped = "#!/usr/bin/env bash`ntrap 'rm -f $remoteSh' EXIT`n" + ($ScriptText -replace "`r`n", "`n").TrimEnd() + "`n"
     [IO.File]::WriteAllText($localSh, $wrapped, (New-Object System.Text.UTF8Encoding $false))
     try {
-        & gcloud.cmd compute scp --quiet $localSh "${VmName}:$remoteSh" --project=$Project --zone=$Zone --tunnel-through-iap
-        if ($LASTEXITCODE -ne 0) {
-            throw "gcloud.cmd scp script failed with exit code $LASTEXITCODE"
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & gcloud.cmd compute scp --quiet $localSh "${VmName}:$remoteSh" --project=$Project --zone=$Zone --tunnel-through-iap
+            $scpRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
         }
-        & gcloud.cmd compute ssh --quiet $VmName --project=$Project --zone=$Zone --tunnel-through-iap --command="bash $remoteSh"
-        if ($LASTEXITCODE -ne 0) {
-            throw "gcloud.cmd ssh failed with exit code $LASTEXITCODE"
+        if ($scpRc -ne 0) {
+            throw "gcloud.cmd scp script failed with exit code $scpRc"
+        }
+        $remoteCmd = "bash " + (ConvertTo-PosixSingleQuoted $remoteSh)
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & gcloud.cmd compute ssh --quiet $VmName --project=$Project --zone=$Zone --tunnel-through-iap --command=$remoteCmd
+            $sshRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($sshRc -ne 0) {
+            throw "gcloud.cmd ssh failed with exit code $sshRc"
         }
     } finally {
         Remove-Item -LiteralPath $localSh -Force -ErrorAction SilentlyContinue
@@ -307,51 +348,58 @@ try {
             if ($LASTEXITCODE -ne 0 -or $localGitHead -notmatch '^[0-9a-fA-F]{7,64}$') {
                 $localGitHead = "unknown"
             }
-            $tmpTgz = Join-Path $env:TEMP "titaniumos-sync.tgz"
-            if (Test-Path -LiteralPath $tmpTgz) { Remove-Item -LiteralPath $tmpTgz -Force }
-            & tar.exe -czf $tmpTgz --exclude=".git" --exclude="__pycache__" --exclude="*.pyc" --exclude="tests/fuzz/crash-*" -C $repoRoot .
-            if ($LASTEXITCODE -ne 0) { throw "tar.exe failed creating archive" }
-            Invoke-Gcloud @("compute", "scp", "--quiet", $tmpTgz, "${VmName}:/tmp/titaniumos-sync.tgz", "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
-            Invoke-VmSshScript @"
+            $tmpTgz = Join-Path $env:TEMP ("titaniumos-sync-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".tgz")
+            try {
+                if (Test-Path -LiteralPath $tmpTgz) { Remove-Item -LiteralPath $tmpTgz -Force }
+                & tar.exe -czf $tmpTgz --exclude=".git" --exclude="__pycache__" --exclude="*.pyc" --exclude="tests/fuzz/crash-*" -C $repoRoot .
+                if ($LASTEXITCODE -ne 0) { throw "tar.exe failed creating archive" }
+                Invoke-Gcloud @("compute", "scp", "--quiet", $tmpTgz, "${VmName}:/tmp/titaniumos-sync.tgz", "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
+                $qGitHead = ConvertTo-PosixSingleQuoted $localGitHead
+                Invoke-VmSshScript @"
 set -euo pipefail
 rm -rf /tmp/tios-unpack
 mkdir -p /tmp/tios-unpack
 tar -xzf /tmp/titaniumos-sync.tgz -C /tmp/tios-unpack
 sudo -u builder mkdir -p /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo
 sudo -u builder rsync -a --delete --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' --exclude='tests/fuzz/crash-*' /tmp/tios-unpack/ /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/
-printf '%s\n' '$localGitHead' | sudo -u builder tee /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/.titaniumos-git-head >/dev/null
+printf '%s\n' $qGitHead | sudo -u builder tee /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/.titaniumos-git-head >/dev/null
 sudo -u builder chmod +x /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/*.sh /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/*.py /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/*.sh /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/*.py
 rm -rf /tmp/tios-unpack /tmp/titaniumos-sync.tgz
 "@
-            Remove-Item -LiteralPath $tmpTgz -Force
+            } finally {
+                Remove-Item -LiteralPath $tmpTgz -Force -ErrorAction SilentlyContinue
+            }
             Write-Host "Synced TitaniumOS working tree to $VmName (HEAD=$localGitHead)."
         }
         "build" {
             if ([string]::IsNullOrWhiteSpace($Version)) {
                 $Version = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd") + ".0"
             }
+            Assert-SafeVersion $Version
             Ensure-VmRunning
             $dbgFlag = if ($NoDebug) { "" } else { "--withdebug" }
             $hvFlag = if ($Hyperv) { "--hyperv" } else { "" }
             $profileFlag = "--profile $Profile"
-            $logPath = "/opt/titaniumos-build/build_${Version}.log"
+            $qVersion = ConvertTo-PosixSingleQuoted $Version
+            $qLogPath = ConvertTo-PosixSingleQuoted "/opt/titaniumos-build/build_${Version}.log"
             Invoke-VmSshScript @"
-sudo -u builder bash -lc 'set -euo pipefail; export PATH=/opt/titaniumos-build/depot_tools:/home/builder/.cargo/bin:`$PATH; cd /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo; bash scripts/build-image.sh --cros-root /opt/titaniumos-build/chromiumos --keys-dir /opt/titaniumos-build/keys-dev --version $Version --channel stable $profileFlag $dbgFlag $hvFlag --jobs $Jobs --offutt-ctl /opt/titaniumos-build/offutt/target/release/offutt-ctl --catalog /opt/titaniumos-build/offutt-out/catalog.json --storage-dir /opt/titaniumos-build/offutt-out/payloads 2>&1 | tee $logPath; /opt/titaniumos-build/offutt/target/release/offutt-ctl verify-catalog --catalog /opt/titaniumos-build/offutt-out/catalog.json --pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-ed25519.pub --mldsa87-pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-mldsa87.pub'
+sudo -u builder bash -lc 'set -euo pipefail; export PATH=/opt/titaniumos-build/depot_tools:/home/builder/.cargo/bin:`$PATH; cd /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo; bash scripts/build-image.sh --cros-root /opt/titaniumos-build/chromiumos --keys-dir /opt/titaniumos-build/keys-dev --version $Version --channel stable $profileFlag $dbgFlag $hvFlag --jobs $Jobs --offutt-ctl /opt/titaniumos-build/offutt/target/release/offutt-ctl --catalog /opt/titaniumos-build/offutt-out/catalog.json --storage-dir /opt/titaniumos-build/offutt-out/payloads 2>&1 | tee /opt/titaniumos-build/build_${Version}.log; /opt/titaniumos-build/offutt/target/release/offutt-ctl verify-catalog --catalog /opt/titaniumos-build/offutt-out/catalog.json --pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-ed25519.pub --mldsa87-pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-mldsa87.pub'
 "@
         }
         "verify" {
             Ensure-VmRunning
             $verifyArgs = @("--keys-dir", "/opt/titaniumos-build/keys-dev")
             if (-not [string]::IsNullOrWhiteSpace($Version)) {
-                $verifyArgs += @("--image", "/opt/titaniumos-build/chromiumos/src/build/images/amd64-titanium/latest/titaniumos-${Version}-amd64-titanium.bin")
+                Assert-SafeVersion $Version
+                $verifyArgs += @("--image", (ConvertTo-PosixSingleQuoted "/opt/titaniumos-build/chromiumos/src/build/images/amd64-titanium/latest/titaniumos-${Version}-amd64-titanium.bin"))
             }
             if (-not [string]::IsNullOrWhiteSpace($VerifyDir)) {
-                $verifyArgs += @("--out-dir", $VerifyDir)
+                $verifyArgs += @("--out-dir", (ConvertTo-PosixSingleQuoted $VerifyDir))
             } else {
                 $verifyArgs += @("--out-dir", "/tmp/titaniumos-kvm-verify")
             }
             if (-not [string]::IsNullOrWhiteSpace($VerifyProfile)) {
-                $verifyArgs += @("--profile", $VerifyProfile)
+                $verifyArgs += @("--profile", (ConvertTo-PosixSingleQuoted $VerifyProfile))
             }
             if ($TestVerityTamper) {
                 $verifyArgs += "--test-verity-tamper"
@@ -363,10 +411,11 @@ sudo -u builder bash -lc 'set -euo pipefail; export PATH=/opt/titaniumos-build/d
             Invoke-VmSshScript "sudo -u builder python3 /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/verify-kvm.py $verifyArgStr"
         }
         "pull-vhdx" {
-            if ([string]::IsNullOrWhiteSpace($Version)) { throw "-Version is required for pull-vhdx" }
+            Assert-SafeVersion $Version
             Ensure-VmRunning
             if (-not (Test-Path -LiteralPath $vmOutDir)) { New-Item -ItemType Directory -Path $vmOutDir -Force | Out-Null }
             $remoteZst = "/tmp/titaniumos-${Version}-amd64-titanium.vhdx.zst"
+            $qRemoteZst = ConvertTo-PosixSingleQuoted $remoteZst
             $localZst = Join-Path $vmOutDir "titaniumos-${Version}-amd64-titanium.vhdx.zst"
             $localVhdx = Join-Path $vmOutDir "titaniumos-${Version}-amd64-titanium.vhdx"
             Invoke-VmSshScript @"
@@ -375,11 +424,11 @@ RAW=/opt/titaniumos-build/chromiumos/src/build/images/amd64-titanium/latest/tita
 V=/tmp/tios-${Version}.vhdx
 qemu-img convert -f raw -O vhdx -o subformat=dynamic "`$RAW" "`$V"
 qemu-img check "`$V"
-zstd -T0 -3 -f -q "`$V" -o "$remoteZst"
+zstd -T0 -3 -f -q "`$V" -o $qRemoteZst
 rm -f "`$V"
 "@
             Invoke-Gcloud @("compute", "scp", "--quiet", "${VmName}:$remoteZst", $localZst, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
-            Invoke-VmSshScript "rm -f '$remoteZst'"
+            Invoke-VmSshScript "rm -f $qRemoteZst"
             Write-Host "Downloaded compressed VHDX to $localZst"
             if ($Extract) {
                 Expand-ZstdVhdx -SourceZst $localZst -DestinationVhdx $localVhdx
@@ -390,52 +439,56 @@ rm -f "`$V"
             }
         }
         "archive" {
-            if ([string]::IsNullOrWhiteSpace($Version)) { throw "-Version is required for archive" }
+            Assert-SafeVersion $Version
             if (-not (Test-Path -LiteralPath $DriveRoot)) { throw "Google Drive archive folder not found: $DriveRoot" }
             Ensure-VmRunning
             $withVhdxFlag = if ($LogsOnly) { "" } else { "--with-vhdx" }
-            $logArg = if (-not [string]::IsNullOrWhiteSpace($BuildLog)) { "--log $BuildLog" } else { "--log /opt/titaniumos-build/build_${Version}.log" }
-            $vArg = if (-not [string]::IsNullOrWhiteSpace($VerifyDir)) { "--verify-dir $VerifyDir" } else { "--verify-dir /tmp/titaniumos-kvm-verify" }
+            $qLogArg = if (-not [string]::IsNullOrWhiteSpace($BuildLog)) { "--log " + (ConvertTo-PosixSingleQuoted $BuildLog) } else { "--log " + (ConvertTo-PosixSingleQuoted "/opt/titaniumos-build/build_${Version}.log") }
+            $qVArg = if (-not [string]::IsNullOrWhiteSpace($VerifyDir)) { "--verify-dir " + (ConvertTo-PosixSingleQuoted $VerifyDir) } else { "--verify-dir /tmp/titaniumos-kvm-verify" }
             $remoteStage = "/tmp/titaniumos-archive-${Version}"
-            Invoke-VmSshScript "bash /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/package-build-archive.sh --version $Version $logArg $vArg $withVhdxFlag --out-dir $remoteStage"
+            $qRemoteStage = ConvertTo-PosixSingleQuoted $remoteStage
+            $qVersion = ConvertTo-PosixSingleQuoted $Version
+            Invoke-VmSshScript "bash /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo/scripts/gcp/package-build-archive.sh --version $qVersion $qLogArg $qVArg $withVhdxFlag --out-dir $qRemoteStage"
 
-            $localStage = Join-Path $env:TEMP "tios-archive-$Version"
-            if (Test-Path -LiteralPath $localStage) { Remove-Item -LiteralPath $localStage -Recurse -Force }
-            Invoke-Gcloud @("compute", "scp", "--quiet", "--recurse", "${VmName}:$remoteStage", $localStage, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
-            Invoke-VmSshScript "rm -rf '$remoteStage'"
-            $stagePayload = if (Test-Path -LiteralPath (Join-Path $localStage "builds")) { $localStage } else { Join-Path $localStage "titaniumos-archive-$Version" }
+            $localStage = Join-Path $env:TEMP ("tios-archive-$Version-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+            try {
+                if (Test-Path -LiteralPath $localStage) { Remove-Item -LiteralPath $localStage -Recurse -Force }
+                Invoke-Gcloud @("compute", "scp", "--quiet", "--recurse", "${VmName}:$remoteStage", $localStage, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
+                Invoke-VmSshScript "rm -rf $qRemoteStage"
+                $stagePayload = if (Test-Path -LiteralPath (Join-Path $localStage "builds")) { $localStage } else { Join-Path $localStage "titaniumos-archive-$Version" }
 
-            $tag = "${Version}-gcp-hyperv"
-            foreach ($sub in @("builds", "logs", "verification")) {
-                $dst = Join-Path (Join-Path $DriveRoot $sub) $tag
-                if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
-                $srcSub = Join-Path $stagePayload $sub
-                if (Test-Path -LiteralPath $srcSub) {
-                    $subItems = @(Get-ChildItem -LiteralPath $srcSub -Force)
-                    foreach ($item in $subItems) {
-                        Copy-Item -LiteralPath $item.FullName -Destination $dst -Recurse -Force
+                $tag = "${Version}-gcp-hyperv"
+                foreach ($sub in @("builds", "logs", "verification")) {
+                    $dst = Join-Path (Join-Path $DriveRoot $sub) $tag
+                    if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
+                    $srcSub = Join-Path $stagePayload $sub
+                    if (Test-Path -LiteralPath $srcSub) {
+                        $subItems = @(Get-ChildItem -LiteralPath $srcSub -Force)
+                        foreach ($item in $subItems) {
+                            Copy-Item -LiteralPath $item.FullName -Destination $dst -Recurse -Force
+                        }
                     }
                 }
-            }
 
-            $stagedSums = Join-Path $stagePayload "SHA512SUMS.txt"
-            if (-not (Test-Path -LiteralPath $stagedSums)) {
-                $stagedSums = Join-Path (Join-Path $stagePayload "builds") "SHA512SUMS.txt"
-            }
-            if (Test-Path -LiteralPath $stagedSums) {
-                $alignedLines = New-Object System.Collections.Generic.List[string]
-                foreach ($line in (Get-Content -LiteralPath $stagedSums -Encoding UTF8)) {
-                    if ($line -match '^([0-9a-fA-F]+\s+\*?)(builds|logs|verification)/(.+)$') {
-                        $alignedLines.Add("$($Matches[1])$($Matches[2])/$tag/$($Matches[3])")
-                    } elseif (-not [string]::IsNullOrWhiteSpace($line)) {
-                        $alignedLines.Add($line)
-                    }
+                $stagedSums = Join-Path $stagePayload "SHA512SUMS.txt"
+                if (-not (Test-Path -LiteralPath $stagedSums)) {
+                    $stagedSums = Join-Path (Join-Path $stagePayload "builds") "SHA512SUMS.txt"
                 }
-                $dstSums = Join-Path (Join-Path (Join-Path $DriveRoot "builds") $tag) "SHA512SUMS.txt"
-                [IO.File]::WriteAllText($dstSums, (($alignedLines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
+                if (Test-Path -LiteralPath $stagedSums) {
+                    $alignedLines = New-Object System.Collections.Generic.List[string]
+                    foreach ($line in (Get-Content -LiteralPath $stagedSums -Encoding UTF8)) {
+                        if ($line -match '^([0-9a-fA-F]+\s+\*?)(builds|logs|verification)/(.+)$') {
+                            $alignedLines.Add("$($Matches[1])$($Matches[2])/$tag/$($Matches[3])")
+                        } elseif (-not [string]::IsNullOrWhiteSpace($line)) {
+                            $alignedLines.Add($line)
+                        }
+                    }
+                    $dstSums = Join-Path (Join-Path (Join-Path $DriveRoot "builds") $tag) "SHA512SUMS.txt"
+                    [IO.File]::WriteAllText($dstSums, (($alignedLines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
+                }
+            } finally {
+                Remove-Item -LiteralPath $localStage -Recurse -Force -ErrorAction SilentlyContinue
             }
-
-            Remove-Item -LiteralPath $localStage -Recurse -Force
 
             $indexFile = Join-Path $DriveRoot "INDEX.md"
             if (Test-Path -LiteralPath $indexFile) {
@@ -469,7 +522,7 @@ rm -f "`$V"
                 $auditFile = Join-Path (Join-Path (Join-Path $DriveRoot "logs") $tag) "encstateful-audit.txt"
                 if (Test-Path -LiteralPath $auditFile) {
                     $auditText = Get-Content -LiteralPath $auditFile -Raw -Encoding UTF8
-                    if ($auditText -match '(?m)^KVM_ALL_GATES_PASS\s*$') {
+                    if ($auditText -match '(?m)^(KVM_ALL_GATES_PASS|KVM_LOCAL_OOBE_ALL_GATES_PASS)\s*$') {
                         $verStatus = "KVM verified"
                     }
                 }

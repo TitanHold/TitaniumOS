@@ -81,7 +81,7 @@ flowchart LR
   repo manifest -r -o "manifests/releases/titaniumos-${VERSION}.xml"
   git tag -s "v${VERSION}" -m "TitaniumOS ${VERSION} (ChromiumOS ${CROS_BRANCH})"
   ```
-- Keep `hardened_malloc` pinned to a stable release branch (`revision="13"` in [manifests/local_manifest.xml](../manifests/local_manifest.xml)) or tested release tag rather than unverified HEAD.
+- Keep `hardened_malloc` pinned to an audited full commit SHA (`caa826e2fa07c731d599dc47ed1814b5c08cdd97` in [manifests/local_manifest.xml](../manifests/local_manifest.xml)) rather than unverified floating HEAD.
 
 ### 3.2 Overlay-First Architecture & Minimal Atomic Patch Queue
 - **Never patch upstream code where Portage, sysctl, Kconfig, or policy JSON suffices.** All exclusions (`package.mask`, `make.defaults`, `profiles/appliance`), hardware/hardening Kconfigs, `nftables` rules, `usbguard`, `chrony`, and Chromium policies live inside `overlay-amd64-titanium/`, `kernel/`, and `gn/`.
@@ -220,7 +220,8 @@ equery-amd64-titanium list '*' > titaniumos-sbom.txt
 1. Validates [scripts/upstream-sources.json](../scripts/upstream-sources.json) schema (`schema_version == 1`), verifies all 7 active and 2 archived (`poll=false`) `upstreams`, verifies all 14 required `cvefeeds`, and asserts HTTPS-only URLs.
 2. Polls every active upstream fork/repo and all 14 CVE/firmware/microcode/hardware-CNA/graphics/hardening feeds.
 3. Clones `linux/security/vulns.git` (sparse checkout for the current year), filters recent CVEs against `excluded_kernel_prefixes`, and tags CVEs matching `enabled_driver_prefixes` in [scripts/hardware-baseline.json](../scripts/hardware-baseline.json) with `[HW-BASELINE]`.
-4. Publishes a Markdown triage summary to `GITHUB_STEP_SUMMARY`.
+4. Publishes a Markdown triage summary (HTML/Markdown-escaped) to `GITHUB_STEP_SUMMARY`, scanning both `{year - 1}` and `{year}` kernel CVE trees in January and capping HTTP feed reads at 2 MiB.
+5. Companion `.github/workflows/codeql.yml` performs CodeQL scanning across `python`, `rust` (`crates/titanium-entd`), and `actions` with least-privilege job-level `permissions:`, and `.github/workflows/ci.yml` runs a least-privilege SHA-pinned `zizmor` workflow security audit job (`online-audits: false`, `strict-collection: true`).
 
 ---
 

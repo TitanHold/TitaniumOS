@@ -26,6 +26,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --fuzz-seconds)
       FUZZ_SECONDS="${2:?missing value for --fuzz-seconds}"
+      if [[ ! "${FUZZ_SECONDS}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: --fuzz-seconds must be a non-negative integer, got: ${FUZZ_SECONDS}" >&2
+        exit 2
+      fi
       shift 2
       ;;
     -h|--help)
@@ -75,7 +79,7 @@ python3 "${REPO_ROOT}/tests/fuzz/fuzz_datapack_v5.py"
 python3 "${REPO_ROOT}/tests/fuzz/fuzz_rebrand_text.py"
 
 echo "=== [4/5] Tier 2 C/C++ ASan + UBSan Harnesses ==="
-TMP_BUILD="$(mktemp -d /tmp/tios-fuzz-build.XXXXXX)"
+TMP_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/tios-fuzz-build.XXXXXX")"
 trap 'rm -rf "${TMP_BUILD}"' EXIT
 
 CC_BIN="${CC:-gcc}"
@@ -139,10 +143,13 @@ if [[ "${FUZZ_SECONDS}" -gt 0 ]] && command -v clang >/dev/null 2>&1 && command 
       -max_total_time="${FUZZ_SECONDS}" \
       -artifact_prefix="${TMP_BUILD}/"; then
       echo "ERROR: libFuzzer target failed: ${bin}" >&2
+      local artifact_out="${TITANIUMOS_FUZZ_ARTIFACT_DIR:-${REPO_ROOT}/tests/fuzz}"
       local artifact
       for artifact in "${TMP_BUILD}"/crash-* "${TMP_BUILD}"/leak-* "${TMP_BUILD}"/timeout-* "${TMP_BUILD}"/oom-*; do
         if [[ -e "${artifact}" ]]; then
-          echo "ERROR: libFuzzer crash artifact: ${artifact}" >&2
+          mkdir -p "${artifact_out}"
+          cp -f "${artifact}" "${artifact_out}/"
+          echo "ERROR: libFuzzer crash artifact copied to: ${artifact_out}/$(basename "${artifact}")" >&2
         fi
       done
       return 1

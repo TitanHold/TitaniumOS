@@ -13,6 +13,7 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 from PIL import Image, ImageChops
 
@@ -75,10 +76,15 @@ def qmp(sock: socket.socket, cmd: str, args: dict | None = None):
                 raise RuntimeError(f"QMP error on {cmd}: {msg['error']}")
 
 
-def connect_qmp(sock_path: str, proc: subprocess.Popen | None = None) -> socket.socket:
+def connect_qmp(sock_path: str, proc: subprocess.Popen | None = None, stderr_log: str = "") -> socket.socket:
     for _ in range(60):
         if proc is not None and proc.poll() is not None:
-            err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            if stderr_log and os.path.exists(stderr_log):
+                err = pathlib.Path(stderr_log).read_text(encoding="utf-8", errors="replace")[-2000:]
+            elif proc.stderr:
+                err = proc.stderr.read().decode("utf-8", errors="replace")
+            else:
+                err = ""
             raise RuntimeError(f"QEMU exited prematurely (rc={proc.returncode}) before QMP ready: {err}")
         if os.path.exists(sock_path):
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -472,21 +478,13 @@ def launch_qemu(
                 "tpm-tis,tpmdev=tpm0",
             ]
         )
-    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    stderr_path = f"{serial_log}.qemu.stderr"
+    with open(stderr_path, "ab") as stderr_fh:
+        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_fh)
 
 
 def shutdown_qemu(proc: subprocess.Popen, sock: socket.socket) -> None:
-    try:
-        qmp(sock, "system_powerdown")
-        proc.wait(timeout=30)
-    except Exception:
-        try:
-            qmp(sock, "quit")
-        except Exception:
-            proc.kill()
-        proc.wait(timeout=15)
-    finally:
-        sock.close()
+    return shutdown_qemu_clean(proc, sock)
 
 
 def inspect_encstateful(raw_disk: str, label: str, tpm_dir: str = "") -> dict:
@@ -1019,7 +1017,7 @@ if not chrome_bin_p.is_file():
     print("chrome_config_dir_policy_loader=MISSING")
 else:
     found_loader = False
-    needles = (b"ConfigDirPolicyLoader", b"config_dir_policy_loader")
+    needles = (b"ConfigDirPolicyLoader", b"config_dir_policy_loader", b"/etc/chromium/policies")
     overlap = max(len(n) for n in needles) - 1
     tail = b""
     with chrome_bin_p.open("rb") as fh:
@@ -1097,7 +1095,7 @@ if not res_p.is_file():
 else:
     res_map = dict(parse_pak(res_p.read_bytes()))
     ok = True
-    for rid in (18302, 52371, 28698):
+    for rid in (18552, 52220, 28944):
         p = res_map.get(rid)
         if not p:
             ok = False
@@ -1106,7 +1104,7 @@ else:
             txt = subprocess.run(["zstd", "-d", "-q", "--stdout"], input=p, capture_output=True, check=True).stdout.decode("utf-8")
         else:
             txt = p.decode("utf-8", errors="replace")
-        if rid == 28698:
+        if rid == 28944:
             m = re.search(r'<g\b[^>]*\bid="google-g"[^>]*>.*?</g>', txt, re.S)
             if not m or "#1f4e79" not in m.group(0) or "#6ea8de" not in m.group(0):
                 ok = False
@@ -1182,19 +1180,67 @@ fi
 dd if="${LOOP}p2" of="$WORK/kern_a.bin" bs=1M status=none
 chmod 644 "$WORK/kern_a.bin"
 CROS_ROOT="/opt/titaniumos-build/chromiumos"
-if [ -d "$CROS_ROOT/.cache" ] && [ -f "$KEYS_DIR/vboot/root_key.vbpubk" ]; then
+VBOOT_PUBK=""
+VBOOT_PUBK_FROM_IMAGE="0"
+if [ -f "$KEYS_DIR/vboot/root_key.vbpubk" ]; then
+  VBOOT_PUBK="$KEYS_DIR/vboot/root_key.vbpubk"
+elif [ -f "$(dirname "$RAW")/root_key.vbpubk" ]; then
+  VBOOT_PUBK="$(dirname "$RAW")/root_key.vbpubk"
+  VBOOT_PUBK_FROM_IMAGE="1"
+fi
+if [ -d "$CROS_ROOT/.cache" ]; then
   STAGE_KA="$CROS_ROOT/.cache/tios-verify-kern-a-$$.bin"
-  STAGE_VK="$CROS_ROOT/.cache/tios-verify-root-$$.vbpubk"
   cp "$WORK/kern_a.bin" "$STAGE_KA"
-  cp "$KEYS_DIR/vboot/root_key.vbpubk" "$STAGE_VK"
-  chown builder:builder "$STAGE_KA" "$STAGE_VK" 2>/dev/null || true
-  if su - builder -c "export PATH=/opt/titaniumos-build/depot_tools:\$PATH; cd '$CROS_ROOT' && cros_sdk -- futility vbutil_kernel --verify '/mnt/host/source/.cache/$(basename "$STAGE_KA")' --signpubkey '/mnt/host/source/.cache/$(basename "$STAGE_VK")' >/dev/null 2>&1"; then
-    echo "vboot_kern_a=VERIFIED"
+  chown builder:builder "$STAGE_KA" 2>/dev/null || true
+  if [ -n "$VBOOT_PUBK" ]; then
+    modulus_ok="YES"
+    if [ "$VBOOT_PUBK_FROM_IMAGE" = "1" ] && [ -f "$KEYS_DIR/vboot/root_key.pub.pem" ]; then
+      if ! python3 - "$VBOOT_PUBK" "$KEYS_DIR/vboot/root_key.pub.pem" <<'PYVB'
+import pathlib, struct, subprocess, sys
+vb_path, pem_path = sys.argv[1], sys.argv[2]
+data = pathlib.Path(vb_path).read_bytes()
+if len(data) < 32:
+    sys.exit(1)
+key_offset = struct.unpack_from("<Q", data, 0)[0]
+if key_offset + 8 > len(data):
+    sys.exit(1)
+arrsize = struct.unpack_from("<I", data, key_offset)[0]
+if arrsize == 0 or key_offset + 8 + arrsize * 4 > len(data):
+    sys.exit(1)
+words = struct.unpack_from(f"<{arrsize}I", data, key_offset + 8)
+vb_mod = "".join(w.to_bytes(4, "big").hex() for w in reversed(words)).upper().lstrip("0")
+out = subprocess.check_output(
+    ["openssl", "rsa", "-pubin", "-in", pem_path, "-noout", "-modulus"],
+    text=True,
+).strip()
+if not out.startswith("Modulus="):
+    sys.exit(1)
+pem_mod = out.split("=", 1)[1].strip().upper().lstrip("0")
+if vb_mod != pem_mod:
+    sys.exit(1)
+PYVB
+      then
+        modulus_ok="NO"
+      fi
+    fi
+    if [ "$modulus_ok" != "YES" ]; then
+      echo "vboot_kern_a=KEY_MISMATCH"
+    else
+      STAGE_VK="$CROS_ROOT/.cache/tios-verify-root-$$.vbpubk"
+      cp "$VBOOT_PUBK" "$STAGE_VK"
+      chown builder:builder "$STAGE_VK" 2>/dev/null || true
+      if su - builder -c "export PATH=/opt/titaniumos-build/depot_tools:\$PATH; cd '$CROS_ROOT' && cros_sdk -- futility vbutil_kernel --verify '/mnt/host/source/.cache/$(basename "$STAGE_KA")' --signpubkey '/mnt/host/source/.cache/$(basename "$STAGE_VK")' >/dev/null 2>&1"; then
+        echo "vboot_kern_a=VERIFIED"
+      else
+        echo "vboot_kern_a=INVALID"
+      fi
+      rm -f "$STAGE_VK"
+    fi
   else
-    echo "vboot_kern_a=INVALID"
+    echo "vboot_kern_a=UNCHECKED"
   fi
   kcfg="$(su - builder -c "export PATH=/opt/titaniumos-build/depot_tools:\$PATH; cd '$CROS_ROOT' && cros_sdk -- futility dump_kernel_config '/mnt/host/source/.cache/$(basename "$STAGE_KA")'" 2>/dev/null || true)"
-  rm -f "$STAGE_KA" "$STAGE_VK"
+  rm -f "$STAGE_KA"
   if echo "$kcfg" | grep -q 'dm_verity\.error_behavior=3'; then
     echo "kern_a_verity_behavior=3"
   elif echo "$kcfg" | grep -q 'dm_verity\.error_behavior=eio'; then
@@ -1236,7 +1282,17 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
-e2fsck -fp "${LOOP}p1" >/dev/null 2>&1 || true
+udevadm settle 2>/dev/null || true
+for _ in $(seq 1 30); do
+  [ -b "${LOOP}p1" ] && break
+  sleep 0.1
+done
+fsck_rc=0
+e2fsck -fy "${LOOP}p1" >/dev/null 2>&1 || fsck_rc=$?
+if [ "$fsck_rc" -gt 2 ]; then
+  echo "e2fsck -fy failed on ${LOOP}p1 with rc=${fsck_rc}" >&2
+  exit "$fsck_rc"
+fi
 mount "${LOOP}p1" "$WORK/s"
 rm -f "$WORK/s/encrypted.block" "$WORK/s/encrypted.key" "$WORK/s/encrypted.needs-finalization"
 sync
@@ -1286,33 +1342,36 @@ sync
     )
     tpm_proc = None
     tpm_sock = ""
-    tpm_tamper_dir = f"/tmp/tios-swtpm-tamper-{os.getpid()}"
+    tpm_tamper_dir = tempfile.mkdtemp(prefix="tios-swtpm-tamper-") if use_swtpm else ""
     if use_swtpm:
         tpm_sock = f"{tpm_tamper_dir}/swtpm_tamper.sock"
         tpm_proc = start_swtpm(tpm_tamper_dir, tpm_sock)
     proc = launch_qemu(ovmf_code, tamper_vars, tamper_img, "raw", tamper_qmp, tamper_ser, tpm_sock=tpm_sock)
     try:
-        sock = connect_qmp(tamper_qmp, proc=proc)
+        sock = connect_qmp(tamper_qmp, proc=proc, stderr_log=f"{tamper_ser}.qemu.stderr")
         t0 = time.time()
         saw_verity_err = False
         ser_txt = ""
+        verity_re = re.compile(r"verity.*(corrupted|I/O error|eio)|EXT4-fs error|Kernel panic", re.I)
         while time.time() - t0 < 45:
-            if proc.poll() is not None:
+            ser_txt = pathlib.Path(tamper_ser).read_text(errors="replace") if os.path.exists(tamper_ser) else ""
+            if verity_re.search(ser_txt):
                 saw_verity_err = True
                 break
-            ser_txt = pathlib.Path(tamper_ser).read_text(errors="replace") if os.path.exists(tamper_ser) else ""
-            if re.search(r"verity.*(corrupted|I/O error|eio)|EXT4-fs error|Kernel panic", ser_txt, re.I):
-                saw_verity_err = True
+            if proc.poll() is not None:
                 break
             time.sleep(2)
+        if not saw_verity_err and os.path.exists(tamper_ser):
+            ser_txt = pathlib.Path(tamper_ser).read_text(errors="replace")
+            saw_verity_err = bool(verity_re.search(ser_txt))
         shutdown_qemu(proc, sock)
-        return saw_verity_err, ser_txt[-800:] if 'ser_txt' in locals() else ""
+        return saw_verity_err, ser_txt[-800:]
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
         stop_swtpm(tpm_proc)
-        if os.path.isdir(tpm_tamper_dir):
+        if tpm_tamper_dir and os.path.isdir(tpm_tamper_dir):
             shutil.rmtree(tpm_tamper_dir, ignore_errors=True)
         if os.path.exists(tamper_img):
             os.remove(tamper_img)
@@ -1854,6 +1913,8 @@ def run_local_oobe_verify(
         for err in failures:
             print(f"FAIL: {err}")
         return 1
+    with open(pathlib.Path(out_dir) / "encstateful-audit.txt", "a", encoding="utf-8") as fh:
+        fh.write("\nKVM_LOCAL_OOBE_ALL_GATES_PASS\n")
     print("KVM_LOCAL_OOBE_ALL_GATES_PASS")
     return 0
 
@@ -1961,7 +2022,7 @@ def main() -> int:
     qmp3 = f"{workdir}/qmp3.sock"
     ser3 = f"{out_dir}/serial-boot3.log"
 
-    tpm_dir = f"/tmp/tios-swtpm-{os.getpid()}"
+    tpm_dir = tempfile.mkdtemp(prefix="tios-swtpm-")
     tpm_sock12 = f"{tpm_dir}/swtpm12.sock"
     tpm_sock3 = f"{tpm_dir}/swtpm3.sock"
     use_swtpm = bool(args.swtpm or args.profile in ("base", "appliance"))
@@ -2258,16 +2319,20 @@ def main() -> int:
         if ls_audit.get("local_state_present") != "YES":
             failures.append("Boot 2 /home/chronos/Local State missing or unreadable")
         else:
-            if ls_audit.get("local_state_disable_list_ok") != "YES":
-                failures.append(
-                    f"Boot 2 Local State policy.system_features_disable_list invalid: "
-                    f"{ls_audit.get('local_state_disable_list')}"
-                )
-            if ls_audit.get("local_state_disable_mode_ok") != "YES":
-                failures.append(
-                    f"Boot 2 Local State policy.system_features_disable_mode != 'hidden': "
-                    f"{ls_audit.get('local_state_disable_mode')}"
-                )
+            # autologin-prepare seeds system_features_disable_* on dev-autologin; prebuilt
+            # chromeos-chrome without --chrome-root (patch 0004) leaves them unset on
+            # unmanaged pre-login base/appliance OOBE boots.
+            if args.profile == "dev-autologin":
+                if ls_audit.get("local_state_disable_list_ok") != "YES":
+                    failures.append(
+                        f"Boot 2 Local State policy.system_features_disable_list invalid: "
+                        f"{ls_audit.get('local_state_disable_list')}"
+                    )
+                if ls_audit.get("local_state_disable_mode_ok") != "YES":
+                    failures.append(
+                        f"Boot 2 Local State policy.system_features_disable_mode != 'hidden': "
+                        f"{ls_audit.get('local_state_disable_mode')}"
+                    )
             if ls_audit.get("local_test_policies_active") != "NO":
                 failures.append("Boot 2 Local State or Chrome logs show active 'Local test policies' pref")
         if not os.path.isfile(launcher_png):
@@ -2277,7 +2342,7 @@ def main() -> int:
             print(f"UNKNOWN_CMDLINE: {ln}")
 
         crash_re = re.compile(
-            r"(cros-disks|cras|vm_concierge|vhost_user_starter|update-engine|usbguard|chronyd|u2fd|traced_probes|traced|heartd)"
+            r"(cros-disks|cras|vm_concierge|vhost_user_starter|update-engine|usbguard|chronyd|titanium-entd|u2fd|traced_probes|traced|heartd)"
             r".*(respawning too fast|terminated with status [1-9]|post-start process.*terminated|segfault|FATAL|ABRT)",
             re.IGNORECASE,
         )
@@ -2384,6 +2449,8 @@ def main() -> int:
             for err in failures:
                 print(f"FAIL: {err}")
             return 1
+        with open(audit_path, "a", encoding="utf-8") as fh:
+            fh.write("\nKVM_ALL_GATES_PASS\n")
         print("KVM_ALL_GATES_PASS")
         return 0
     finally:

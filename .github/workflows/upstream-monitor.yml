@@ -33,6 +33,7 @@ jobs:
           import subprocess
           import tempfile
           import urllib.error
+          import urllib.parse
           import urllib.request
           import xml.etree.ElementTree as ET
 
@@ -99,13 +100,31 @@ jobs:
               if isinstance(drv_prefixes, list):
                   enabled_driver_prefixes = tuple(drv_prefixes)
 
+          MAX_FEED_BYTES = 2 * 1024 * 1024
+
+          def md_escape(val: str) -> str:
+              return (
+                  str(val)
+                  .replace("\r", " ")
+                  .replace("\n", " ")
+                  .replace("|", "/")
+                  .replace("<", "&lt;")
+                  .replace(">", "&gt;")
+                  .replace("`", "'")
+                  .replace("[", "(")
+                  .replace("]", ")")
+              )
+
           def fetch(url: str, data: bytes | None = None, headers: dict[str, str] | None = None) -> bytes:
               hdrs = {"User-Agent": "TitaniumOS-UpstreamMonitor/1.0"}
               if headers:
                   hdrs.update(headers)
               req = urllib.request.Request(url, data=data, headers=hdrs)
               with urllib.request.urlopen(req, timeout=15) as resp:
-                  return resp.read()
+                  body = resp.read(MAX_FEED_BYTES + 1)
+                  if len(body) > MAX_FEED_BYTES:
+                      raise ValueError(f"Response from {url} exceeded {MAX_FEED_BYTES} bytes")
+                  return body
 
           def parse_feed_titles(raw: bytes, limit: int = 5) -> list[str]:
               root = ET.fromstring(raw)
@@ -147,7 +166,7 @@ jobs:
                   else:
                       titles = parse_feed_titles(raw, limit=1)
                       sample = titles[0][:80] if titles else "ok"
-                  summary.append(f"| `{u['id']}` | `true` | OK | {sample.replace('|', '/')} |")
+                  summary.append(f"| `{u['id']}` | `true` | OK | {md_escape(sample)} |")
               except Exception as exc:
                   summary.append(f"| `{u['id']}` | `true` | WARN ({type(exc).__name__}) | - |")
 
@@ -169,7 +188,9 @@ jobs:
               furl = f["url"]
               try:
                   if ftype == "git" and f["id"] == "linux-cna-vulns-git":
-                      year = str(datetime.datetime.now(datetime.timezone.utc).year)
+                      now_utc = datetime.datetime.now(datetime.timezone.utc)
+                      years = [str(now_utc.year - 1), str(now_utc.year)] if now_utc.month == 1 else [str(now_utc.year)]
+                      sparse_dirs = [f"cve/published/{y}" for y in years]
                       with tempfile.TemporaryDirectory() as td:
                           vdir = pathlib.Path(td) / "vulns"
                           subprocess.run(
@@ -180,13 +201,16 @@ jobs:
                               timeout=120,
                           )
                           subprocess.run(
-                              ["git", "-C", str(vdir), "sparse-checkout", "set", f"cve/published/{year}"],
+                              ["git", "-C", str(vdir), "sparse-checkout", "set", *sparse_dirs],
                               check=True,
                               capture_output=True,
                               text=True,
                               timeout=60,
                           )
-                          cve_files = sorted(glob.glob(str(vdir / f"cve/published/{year}/CVE-*.json")))[-100:]
+                          cve_files: list[str] = []
+                          for y in years:
+                              cve_files.extend(sorted(glob.glob(str(vdir / f"cve/published/{y}/CVE-*.json"))))
+                          cve_files = sorted(cve_files)[-100:]
                           for cp in cve_files:
                               data = json.loads(pathlib.Path(cp).read_text(encoding="utf-8"))
                               cid = data.get("cveMetadata", {}).get("cveId", pathlib.Path(cp).stem)
@@ -200,7 +224,7 @@ jobs:
                                   hw_tag = "[HW-BASELINE] "
                               kernel_filtered_hits.append(f"{hw_tag}{cid} ({', '.join(pfiles[:3]) or 'no-programFiles'})")
                       summary.append(
-                          f"| `{f['id']}` | {f['category']} | OK | Checked {len(cve_files)} {year} CVEs; excluded {kernel_skipped_count}, relevant {len(kernel_filtered_hits)} |"
+                          f"| `{f['id']}` | {f['category']} | OK | Checked {len(cve_files)} {'/'.join(years)} CVEs; excluded {kernel_skipped_count}, relevant {len(kernel_filtered_hits)} |"
                       )
                   elif ftype == "osv-querybatch":
                       payload = json.dumps({
@@ -217,7 +241,7 @@ jobs:
                       summary.append(f"| `{f['id']}` | {f['category']} | OK | HEAD `{sha}` (CNAs: {cnas}) |")
                   elif ftype == "json":
                       hdrs = {}
-                      if "api.github.com" in furl and os.environ.get("GH_TOKEN"):
+                      if urllib.parse.urlparse(furl).hostname == "api.github.com" and os.environ.get("GH_TOKEN"):
                           hdrs["Authorization"] = f"Bearer {os.environ['GH_TOKEN']}"
                       obj = json.loads(fetch(furl, headers=hdrs))
                       if f["id"] == "chromeos-chromiumdash" and isinstance(obj, list) and obj:
@@ -233,7 +257,7 @@ jobs:
                   else:
                       titles = parse_feed_titles(fetch(furl), limit=2)
                       sample = "; ".join(titles)[:100] if titles else "ok"
-                      summary.append(f"| `{f['id']}` | {f['category']} | OK | {sample.replace('|', '/')} |")
+                      summary.append(f"| `{f['id']}` | {f['category']} | OK | {md_escape(sample)} |")
               except Exception as exc:
                   summary.append(f"| `{f['id']}` | {f['category']} | WARN ({type(exc).__name__}) | - |")
 
@@ -241,7 +265,7 @@ jobs:
               summary.extend([
                   "",
                   "### Non-Excluded Recent Kernel CVEs (Sample, max 25)",
-                  *[f"- {item}" for item in kernel_filtered_hits[-25:]],
+                  *[f"- {md_escape(item)}" for item in kernel_filtered_hits[-25:]],
               ])
 
           summary_txt = "\n".join(summary) + "\n"

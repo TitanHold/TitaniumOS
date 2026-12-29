@@ -36,12 +36,28 @@ jobs:
             }
             $tokens = $null
             $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
             if ($errors -and $errors.Count -gt 0) {
               $msg = ($errors | ForEach-Object { "$($_.Extent.StartLineNumber):$($_.Extent.StartColumnNumber) $($_.Message)" }) -join "`n"
               throw "PowerShell parse error(s) in $($f.FullName):`n$msg"
             }
-            Write-Host "OK: $($f.FullName) (ParseErrors=0, BOM-free UTF-8)"
+            $ps7Ast = $ast.FindAll({
+              param($node)
+              $tname = $node.GetType().Name
+              $tname -eq 'TernaryExpressionAst' -or $tname -eq 'PipelineChainAst'
+            }, $true)
+            if ($ps7Ast -and $ps7Ast.Count -gt 0) {
+              $lines = ($ps7Ast | ForEach-Object { "$($_.Extent.StartLineNumber):$($_.GetType().Name)" }) -join ', '
+              throw "PowerShell 7+-only AST syntax in $($f.FullName): $lines"
+            }
+            $ps7Tokens = @($tokens | Where-Object {
+              $_.Kind.ToString() -in @('QuestionQuestion', 'QuestionQuestionEquals', 'AndAnd', 'OrOr')
+            })
+            if ($ps7Tokens.Count -gt 0) {
+              $tlines = ($ps7Tokens | ForEach-Object { "$($_.Extent.StartLineNumber):$($_.Kind)" }) -join ', '
+              throw "PowerShell 7+-only token(s) in $($f.FullName): $tlines"
+            }
+            Write-Host "OK: $($f.FullName) (ParseErrors=0, PS5.1-safe, BOM-free UTF-8)"
           }
       - name: Install CI verification & fuzz dependencies
         run: |
@@ -97,4 +113,21 @@ jobs:
       - uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-deny
       - name: Audit advisories, bans, licenses, and sources
         working-directory: crates/titanium-entd
-        run: cargo deny --locked check advisories
+        run: cargo deny --locked check
+
+  zizmor:
+    name: GitHub Actions Security Audit (zizmor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+          annotations: true
+          online-audits: false
+          strict-collection: true

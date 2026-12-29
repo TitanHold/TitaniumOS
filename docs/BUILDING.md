@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/TitanHold/TitaniumOS/main/manifests
 repo sync -j"$(nproc)"
 ```
 
-> **Note — Deterministic build configuration (release tags pin exact manifest revisions):** During Alpha development, `manifests/local_manifest.xml` tracks `revision="main"` for `TitaniumOS` (and `refs/tags/13` for `hardened_malloc`) on top of ChromiumOS `stable`. Tagged releases snapshot commit-pinned `repo manifest -r` revisions across every checkout (see [docs/UPDATES_AND_PATCHING.md](UPDATES_AND_PATCHING.md) §3.1).
+> **Note — Deterministic build configuration (release tags pin exact manifest revisions):** During Alpha development, `manifests/local_manifest.xml` tracks `revision="main"` for `TitaniumOS` (and commit SHA `caa826e2fa07c731d599dc47ed1814b5c08cdd97` for `hardened_malloc`) on top of ChromiumOS `stable`. Tagged releases snapshot commit-pinned `repo manifest -r` revisions across every checkout (see [docs/UPDATES_AND_PATCHING.md](UPDATES_AND_PATCHING.md) §3.1).
 
 ## 2. Generate & Encrypt Offline Signing Keys
 
@@ -32,6 +32,7 @@ Generate UEFI Secure Boot (`PK`/`KEK`/`db` RSA-4096 keys, X.509 PEMs, DER certif
   --offutt-ctl /path/to/offutt-ctl
 
 # Protect private keys at rest using PKCS#8 scrypt + AES-256 (in /dev/shm tmpfs) and OpenSSH bcrypt
+# (fails closed if /dev/shm is unavailable unless TITANIUMOS_ALLOW_DISK_TMP=true is explicitly set)
 ./src/overlays/overlay-amd64-titanium-repo/scripts/encrypt-keys.sh ./titaniumos-keys
 ```
 
@@ -84,7 +85,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\TitaniumOS\scripts\gcp
   - `--profile <base|appliance|dev-autologin>`: Selects profile-specific `encstateful` and `rootfs_vm_host_tools_count` expectations (`0` for `appliance`, `>0` for `base`/`dev-autologin`; automatically attaches `swtpm` for `base` and `appliance`).
   - `--swtpm`: Attaches a persistent `swtpm` TPM 2.0 emulator across Boot 1, a full power-cycle `#RESET` into Boot 2 (clearing volatile `TPMA_NV_READLOCKED` while preserving `0x800005` NVRAM), and Boot 3 orphan-vault recovery.
   - `--test-verity-tamper`: Flips 1 bit inside `ROOT-A` on a throwaway image copy and asserts `dm-verity` rejects boot.
-  - Supports `--boot1-only` and `--skip-corners` for targeted diagnostics.
+  - Supports `--boot1-only` and `--skip-corners` for targeted diagnostics; appends `KVM_ALL_GATES_PASS` (or `KVM_LOCAL_OOBE_ALL_GATES_PASS`) to `encstateful-audit.txt` when all gates pass.
 - **Dev catalog refresh:** Offutt catalogs expire (`expires_at`). Before the builder's dev catalog lapses, run `scripts/gcp/refresh-dev-catalog.sh --catalog /opt/titaniumos-build/offutt-out/catalog.json --keys-dir <keys> [--ttl-hours 168]` on the builder. It keeps `<catalog>.bak-<UTC>`, runs `offutt-ctl refresh-catalog` (epoch + 1), checks the result with `offutt-ctl verify-catalog`, and restores the backup if verification fails. An encrypted `offutt-ed25519.key` is decrypted into tmpfs using `TITANIUMOS_KEY_PASSPHRASE_FD` or `TITANIUMOS_KEY_PASSPHRASE_FILE`, as in `build-image.sh`.
 
 ## 5. Local Hyper-V Gen 2 Testing (`vm/`)
@@ -138,4 +139,4 @@ bash scripts/run-tests.sh --strict --fuzz-seconds 0
 bash scripts/run-tests.sh --strict
 ```
 
-`--strict` fails immediately if required CI tools (`pytest`, `hypothesis`, `PIL`, `shellcheck`, `nft`, `clang`/`clang++`, `gcc`/`g++`, `jq`, `zstd`, `rsvg-convert`, `openssl`, `ssh-keygen`, or OpenSSL development headers) are missing.
+`--strict` fails immediately if required CI tools (`pytest`, `hypothesis`, `PIL`, `shellcheck`, `nft`, `clang`/`clang++`, `gcc`/`g++`, `jq`, `zstd`, `rsvg-convert`, `openssl`, `ssh-keygen`, or OpenSSL development headers) are missing. On libFuzzer failure, crash/leak/timeout/oom artifacts are copied into `${TITANIUMOS_FUZZ_ARTIFACT_DIR:-tests/fuzz}` before temporary build cleanup.

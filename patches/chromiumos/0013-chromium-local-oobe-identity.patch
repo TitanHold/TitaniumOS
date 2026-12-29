@@ -38,15 +38,16 @@ diff --git a/chromeos/ash/components/login/auth/public/user_context.h b/chromeos
 diff --git a/chromeos/ash/components/login/auth/public/user_context.cc b/chromeos/ash/components/login/auth/public/user_context.cc
 --- a/chromeos/ash/components/login/auth/public/user_context.cc
 +++ b/chromeos/ash/components/login/auth/public/user_context.cc
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,8 @@
  
  #include "chromeos/ash/components/login/auth/public/user_context.h"
  
 +#include <algorithm>
  #include <optional>
++#include <openssl/crypto.h>
  
  #include "ash/constants/ash_features.h"
-@@ -570,6 +571,22 @@
+@@ -570,6 +572,22 @@
    requires_password_confirmation_ = is_requried;
  }
  
@@ -69,13 +70,17 @@ diff --git a/chromeos/ash/components/login/auth/public/user_context.cc b/chromeo
  void UserContext::ClearSecrets() {
    key_.ClearSecret();
    password_key_.ClearSecret();
-@@ -581,6 +598,10 @@
+@@ -581,6 +599,14 @@
    gaia_password_.reset();
    saml_password_.reset();
    local_input_.reset();
-+  std::fill(local_setup_pin_.begin(), local_setup_pin_.end(), '\0');
++  if (!local_setup_pin_.empty()) {
++    OPENSSL_cleanse(local_setup_pin_.data(), local_setup_pin_.size());
++  }
 +  local_setup_pin_.clear();
-+  std::fill(local_setup_pin_salt_.begin(), local_setup_pin_salt_.end(), '\0');
++  if (!local_setup_pin_salt_.empty()) {
++    OPENSSL_cleanse(local_setup_pin_salt_.data(), local_setup_pin_salt_.size());
++  }
 +  local_setup_pin_salt_.clear();
    scraped_saml_passwords_.clear();
  }
@@ -565,7 +570,7 @@ diff --git a/chrome/browser/ui/webui/ash/login/gaia_screen_handler.cc b/chrome/b
  }
  
  void GaiaScreenHandler::Hide() {
-@@ -1380,9 +1478,122 @@
+@@ -1380,9 +1478,126 @@
      }
    }
  
@@ -659,6 +664,12 @@ diff --git a/chrome/browser/ui/webui/ash/login/gaia_screen_handler.cc b/chrome/b
 +                    "An account with that username already exists.");
 +    return;
 +  }
++  LoginDisplayHost* host = LoginDisplayHost::default_host();
++  if (!host) {
++    CallExternalAPI("showLocalAccountError",
++                    "Login host unavailable; please try again.");
++    return;
++  }
 +  std::string trimmed_display;
 +  base::TrimWhitespaceASCII(display_name, base::TRIM_ALL, &trimmed_display);
 +  if (trimmed_display.empty()) {
@@ -681,14 +692,12 @@ diff --git a/chrome/browser/ui/webui/ash/login/gaia_screen_handler.cc b/chrome/b
 +    user_context.SetLocalSetupPin(pin);
 +    user_context.SetLocalSetupPinSalt(pin_salt);
 +  }
-+  if (LoginDisplayHost::default_host()) {
-+    LoginDisplayHost::default_host()->SetDisplayEmail(*canonical_email);
-+    LoginDisplayHost::default_host()->CompleteLogin(user_context);
-+  }
++  host->SetDisplayEmail(*canonical_email);
++  host->CompleteLogin(user_context);
  }
  
  void GaiaScreenHandler::ShowSigninScreenForTest(const std::string& username,
-@@ -1581,6 +1792,10 @@
+@@ -1581,6 +1796,10 @@
  
  void GaiaScreenHandler::UpdateStateInternal(NetworkError::ErrorReason reason,
                                              bool force_update) {
@@ -924,16 +933,19 @@ diff --git a/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.
    }
  
    // Used in tests.
-@@ -552,6 +634,8 @@
+@@ -552,6 +634,11 @@
    override onBeforeHide(): void {
      super.onBeforeHide();
      this.isShown = false;
 +    this.localSubmitting = false;
 +    this.localAccountMode = false;
++    this.localPassword = '';
++    this.localPasswordConfirm = '';
++    this.localPin = '';
      this.authenticator.resetWebview();
    }
  
-@@ -974,6 +1058,10 @@
+@@ -974,6 +1061,10 @@
      if (!isScreenShown) {
        return;
      }
@@ -944,7 +956,7 @@ diff --git a/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.
      if (pinParams !== null) {
        this.setUIStep(DialogMode.PIN_DIALOG);
        return;
-@@ -1038,6 +1126,96 @@
+@@ -1038,6 +1129,99 @@
      this.userActed('activateQuickStart');
    }
  
@@ -1036,6 +1048,9 @@ diff --git a/chrome/browser/resources/chromeos/login/screens/common/gaia_signin.
 +      password,
 +      pin,
 +    ]);
++    this.localPassword = '';
++    this.localPasswordConfirm = '';
++    this.localPin = '';
 +  }
 +
    private setQuickStartEntryPointVisibility(visible: boolean): void {

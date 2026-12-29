@@ -247,7 +247,7 @@ class OtaE2eStageTests(unittest.TestCase):
         self.assertNotIn("stderr=subprocess.PIPE", src)
         self.assertIn("with MlDsa87CrosSdkSigner(", src)
         self.assertIn("files_pos = nss_out.find(", src)
-        self.assertIn('tpm_dir = f"/tmp/tios-ota-swtpm-{os.getpid()}"', src)
+        self.assertIn('tpm_dir = tempfile.mkdtemp(prefix="tios-ota-swtpm-")', src)
         self.assertNotIn('work_p / "swtpm"', src)
 
     def test_static_xml_replay_server_and_signed_expired_catalog(self) -> None:
