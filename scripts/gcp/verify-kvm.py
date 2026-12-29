@@ -993,9 +993,39 @@ else:
         "GenAiDefaultSettings": 2,
         "HelpMeWriteSettings": 2,
         "SystemFeaturesDisableMode": "hidden",
-        "SystemFeaturesDisableList": ["camera", "explore", "print_jobs", "scanning", "web_store"],
+        "SystemFeaturesDisableList": [
+            "camera",
+            "canvas",
+            "crosh",
+            "explore",
+            "gallery",
+            "gmail",
+            "google_calendar",
+            "google_chat",
+            "google_docs",
+            "google_drive",
+            "google_keep",
+            "google_maps",
+            "google_sheets",
+            "google_slides",
+            "print_jobs",
+            "recorder",
+            "scanning",
+            "terminal",
+            "vids",
+            "web_store",
+            "youtube",
+        ],
         "HideWebStoreIcon": True,
         "ProjectorEnabled": False,
+        "GeminiSettings": 1,
+        "AIModeSettings": 1,
+        "OrcaEnabled": False,
+        "CrostiniAllowed": False,
+        "VirtualMachinesAllowed": False,
+        "PhoneHubAllowed": False,
+        "EcheAllowed": False,
+        "FastPairEnabled": False,
         "PinnedLauncherApps": [
             "mgndgikekgjfcpckkfioiadnlibdjbkf",
             "fkiggjmkendpmbegkagpmagjepfkpmeb",
@@ -2287,11 +2317,7 @@ def main() -> int:
             "sysctl_perf_event_paranoid=3",
             "vkms_loaded=NO",
         ]
-        if args.profile == "dev-autologin":
-            required_hardening.append("service=vm_concierge status=RUNNING")
-        else:
-            # vm_concierge starts on start-user-session; pre-login base/appliance boots have no active user session.
-            required_hardening.append("service=vm_concierge status=NOT_RUNNING")
+        required_hardening.append("service=vm_concierge status=NOT_RUNNING")
 
         for token in required_hardening:
             if token not in h_text:
@@ -2424,13 +2450,9 @@ def main() -> int:
                 f"Expected zero unsigned *.ko modules, got {disk_boot.get('kernel_modules_unsigned')} "
                 f"({disk_boot.get('kernel_modules_unsigned_list', '')})"
             )
-        if args.profile == "appliance" and disk_boot.get("rootfs_vm_host_tools_count") != "0":
+        if disk_boot.get("rootfs_vm_host_tools_count") != "0":
             failures.append(
-                f"Appliance profile must exclude crosvm/vm_host_tools, found {disk_boot.get('rootfs_vm_host_tools_found')}"
-            )
-        elif args.profile != "appliance" and int(disk_boot.get("rootfs_vm_host_tools_count", "0")) == 0:
-            failures.append(
-                f"Profile '{args.profile}' must include crosvm/vm_host_tools artifacts in ROOT-A, found 0"
+                f"Profile '{args.profile}' must exclude crosvm/vm_host_tools, found {disk_boot.get('rootfs_vm_host_tools_found')}"
             )
 
         if args.test_verity_tamper:

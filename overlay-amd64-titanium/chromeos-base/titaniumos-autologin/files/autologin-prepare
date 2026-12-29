@@ -233,7 +233,7 @@ seed_local_state() {
             ]
         )
       | .policy = ((.policy // {}) + {
-          "system_features_disable_list": [1, 4, 5, 8, 12],
+          "system_features_disable_list": [1, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 27],
           "system_features_disable_mode": "hidden"
         })
       ' > "${tmp_state}"; then
@@ -332,11 +332,19 @@ seed_user_preferences() {
           end
         )
       | .hide_web_store_icon = true
+      | .crostini = ((.crostini // {}) + {"enabled": false})
+      | .nearby_sharing = ((.nearby_sharing // {}) + {"enabled": false})
+      | .gdata = ((.gdata // {}) + {"disabled": true})
       | .ash = (
           (.ash // {})
           + {
               "shelf": (((.ash // {}).shelf // {}) + {"mall_app_pin_rolls": ["v1"]}),
-              "projector": (((.ash // {}).projector // {}) + {"allow_by_policy": false})
+              "projector": (((.ash // {}).projector // {}) + {"allow_by_policy": false}),
+              "orca": (((.ash // {}).orca // {}) + {"enabled": false}),
+              "mahi": (((.ash // {}).mahi // {}) + {"enabled": false}),
+              "lobster": (((.ash // {}).lobster // {}) + {"enabled": false}),
+              "scanner": (((.ash // {}).scanner // {}) + {"enabled": false}),
+              "quick_answers": (((.ash // {}).quick_answers // {}) + {"enabled": false})
             }
         )
       | .policy_pinned_launcher_apps = [
