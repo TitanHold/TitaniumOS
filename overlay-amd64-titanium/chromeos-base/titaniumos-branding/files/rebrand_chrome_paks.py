@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Surgical, idempotent Chromium DataPack v5 rebrander for TitaniumOS."""
+"""Surgical, idempotent Chromium DataPack v5 & rootfs rebrander for TitaniumOS."""
 
 from __future__ import annotations
 
 import argparse
 import gzip
 import io
+import json
 import re
+import shutil
 import struct
 import subprocess
 from pathlib import Path
@@ -43,8 +45,8 @@ RESOURCES_PNG_MAP = {
     11185: ("icon_16.png", (16, 16)),
     11186: ("icon_24.png", (24, 24)),
     11189: ("icon_32.png", (32, 32)),
-    11150: ("icon_64.png", (64, 64)),    # alias 11187 -> 11150
-    11151: ("icon_128.png", (128, 128)), # alias 11188 -> 11151
+    11150: ("icon_64.png", (64, 64)),  # alias 11187 -> 11150
+    11151: ("icon_128.png", (128, 128)),  # alias 11188 -> 11151
     11190: ("icon_192.png", (192, 192)),
     11152: ("icon_256.png", (256, 256)),
 }
@@ -71,13 +73,76 @@ TITANIUM_ICONSET_GOOGLE_G = (
     '</g></g>'
 )
 
+TITANIUM_TOS_MARKER = "In official builds this space will show the terms of service."
+TITANIUM_TOS_HTML = """<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TitaniumOS License &amp; Attribution</title>
+<style>
+:root { color-scheme: light dark; }
+body { font-family: system-ui, sans-serif; line-height: 1.5; max-width: 720px; margin: 2rem auto; padding: 0 1.25rem; }
+</style>
+<h2>TitaniumOS License &amp; Open-Source Attribution</h2>
+<p>TitaniumOS is an independent hardened operating system maintained by the TitaniumOS Contributors and licensed primarily under the Apache License, Version 2.0 (see individual package notices in OS Credits).</p>
+<p>TitaniumOS is built on open-source software, including upstream Chromium, ChromiumOS, the Linux kernel, and Google open-source components. Upstream contributors are credited in the open-source license notices for their respective packages.</p>
+<p>TitaniumOS is not affiliated with, sponsored by, or endorsed by Google LLC.</p>
+</html>
+"""
+
+OLD_CREDITS_HEADING = "<h2>List of Packages used in Google ChromeOS</h2>"
+NEW_CREDITS_HEADING = (
+    "<h2>List of Open-Source Packages used in TitaniumOS</h2>\n"
+    "<p>TitaniumOS is an independent hardened operating system built on open-source software, "
+    "including upstream Chromium, ChromiumOS, Linux, and Google open-source components. "
+    "TitaniumOS is not affiliated with or endorsed by Google LLC.</p>"
+)
+
+MANIFEST_NAME_MAP: dict[str, str] = {
+    "Chrome": "Browser",
+    "Chrome OS XKB": "TitaniumOS XKB",
+    "Chrome OS Keyboard": "TitaniumOS Keyboard",
+    "Chrome OS IME (Pinyin)": "TitaniumOS IME (Pinyin)",
+    "Chrome OS IME (Zhuyin)": "TitaniumOS IME (Zhuyin)",
+    "Chrome OS IME (Cangjie)": "TitaniumOS IME (Cangjie)",
+    "Chromium OS IME (Pinyin)": "TitaniumOS IME (Pinyin)",
+    "Chromium OS IME (Zhuyin)": "TitaniumOS IME (Zhuyin)",
+    "Chromium OS IME (Cangjie)": "TitaniumOS IME (Cangjie)",
+    "Chrome OS Hangul IME": "TitaniumOS Hangul IME",
+    "Google Network Speech": "Network Speech",
+    "Reading Mode Google Docs Helper": "Reading Mode Document Helper",
+    "Chrome Goodies": "Browser Utilities",
+    "Gemini in Chrome": "AI Assistant (Disabled)",
+}
+
+# Exact / anchored primary-contributor copyright rewrites (applied before masking)
+COPYRIGHT_RULES: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(r"^Copyright (\{0,date,y\}|20\d\d) The Chromium Authors\. All [Rr]ights [Rr]eserved\.$"),
+        r"Copyright \1 TitaniumOS Contributors. Built on the Chromium and ChromiumOS open-source projects.",
+    ),
+    (
+        re.compile(r"^The Chromium Authors$"),
+        "TitaniumOS Contributors",
+    ),
+    (
+        re.compile(r"\bThe\s+Chromium(?:\s*OS)?\s+Authors\b"),
+        "TitaniumOS Contributors",
+    ),
+]
+
 # Patterns masked BEFORE string replacement so URLs, tags, ICU syntax,
-# legal notices, technical identifiers, and material/color prose are preserved.
+# legal/upstream-attribution notices, technical identifiers, and material prose are preserved.
 PROTECTED_SPAN_RE = re.compile(
     r"(?:"
     r"(?:chrome|chrome-extension|chrome-untrusted|chrome-search|https?|file)://[^\s\"'<>]+"
     r"|\b[a-z0-9.-]+\.google\.com(?:/[^\s\"'<>]*)?"
+    r"|\bgoogle\.com(?:/[^\s\"'<>.,;:!?)]*)?"
+    r"|\bplay\.google/[a-z0-9._/-]+"
     r"|\bg\.co/[^\s\"'<>.,;:!?)]+"
+    r"|Built on the Chromium and ChromiumOS open-source projects\."
+    r"|upstream Chromium, ChromiumOS, Linux, and Google open-source components"
+    r"|not affiliated with,? (?:sponsored by,? )?or endorsed by Google LLC"
     r"|(?:<a[^>]*>)?Chromium(?:</a>)?\s+open\s+source\s+project"
     r"|<[^>]+>"
     r"|\$i18n\{[^}]+\}"
@@ -87,7 +152,6 @@ PROTECTED_SPAN_RE = re.compile(
     r"|\{[0-9]+,[^}]+\}"
     r"|\b(?:chromedriver|chromoting|chromevox_[a-z0-9_]+|chromevox-[a-z0-9_-]+|chromeosflex_[a-z0-9_]*|chromeos-[a-z0-9_-]+|chrome-[a-z0-9_-]+|chrome_[a-z0-9_]+|chromium_[a-z0-9_]+)\b"
     r"|\bchrome\s+(?:spheres?|architectural|finish|plated|metallic)\b"
-    r"|\bThe\s+Chromium(?:\s*OS)?\s+Authors\b"
     r"|\bGoogle\s+(?:LLC|Inc\.?)\b"
     r")",
     re.IGNORECASE,
@@ -104,6 +168,12 @@ BRAND_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bchromebook\s+plus\b", re.IGNORECASE), "TitaniumOS device"),
     (re.compile(r"\bChromebooks\b", re.IGNORECASE), "TitaniumOS devices"),
     (re.compile(r"\bChromebook\b", re.IGNORECASE), "TitaniumOS device"),
+    (re.compile(r"\bChromeboxes\b", re.IGNORECASE), "TitaniumOS devices"),
+    (re.compile(r"\bChromebox\b", re.IGNORECASE), "TitaniumOS device"),
+    (re.compile(r"\bChromebases\b", re.IGNORECASE), "TitaniumOS devices"),
+    (re.compile(r"\bChromebase\b", re.IGNORECASE), "TitaniumOS device"),
+    (re.compile(r"\bChromebits\b", re.IGNORECASE), "TitaniumOS devices"),
+    (re.compile(r"\bChromebit\b", re.IGNORECASE), "TitaniumOS device"),
     (re.compile(r"\bChromeVox\s+screen\s+reader\b"), "Screen Reader"),
     (re.compile(r"\bchromevox\s+screen\s+reader\b", re.IGNORECASE), "screen reader"),
     (re.compile(r"\bChromeVox\b"), "Screen Reader"),
@@ -116,47 +186,112 @@ BRAND_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bchromecasts\b", re.IGNORECASE), "cast devices"),
     (re.compile(r"\bChromecast\b"), "Cast device"),
     (re.compile(r"\bchromecast\b", re.IGNORECASE), "cast device"),
+    # User & Account / Account phrases
     (re.compile(r"\bYou\s+and\s+Google\b"), "User & Account"),
-    (re.compile(r"\bGoogle\s+Account\s+password\b"), "local account password"),
+    (re.compile(r"\bGoogle\s+Account\s+password\b", re.IGNORECASE), "local account password"),
     (re.compile(r"\bGoogle\s+Accounts\b"), "Local Accounts"),
     (re.compile(r"\bGoogle\s+Account\b"), "Local Account"),
-    (re.compile(r"\bGoogle\s+accounts\b"), "local accounts"),
-    (re.compile(r"\bGoogle\s+account\b"), "local account"),
-    (re.compile(r"\bGoogle\s+Password\s+Manager\b"), "Password Manager"),
-    (re.compile(r"\bGoogle\s+Safe\s+Browsing\b"), "Safe Browsing"),
-    (re.compile(r"\bGoogle\s+Wallet\b"), "Digital Wallet"),
-    (re.compile(r"\bGoogle\s+Pay\b"), "Payment Service"),
-    (re.compile(r"\bGoogle\s+Play\s+Store\b"), "App Store"),
-    (re.compile(r"\bGoogle\s+Play\b"), "App Store"),
-    (re.compile(r"\bGoogle\s+Drive\b"), "Cloud Drive"),
+    (re.compile(r"\bGoogle\s+accounts\b", re.IGNORECASE), "local accounts"),
+    (re.compile(r"\bGoogle\s+account\b", re.IGNORECASE), "local account"),
+    (re.compile(r"\bGoogle\s+Password\s+Manager\b", re.IGNORECASE), "Password Manager"),
+    (re.compile(r"\bGoogle\s+password\b", re.IGNORECASE), "local account password"),
+    (re.compile(r"\bGoogle\s+Safe\s+Browsing\b", re.IGNORECASE), "Safe Browsing"),
+    (re.compile(r"\bGoogle\s+Wallet\b", re.IGNORECASE), "Digital Wallet"),
+    (re.compile(r"\bGoogle\s+Pay\b", re.IGNORECASE), "Payment Service"),
+    (re.compile(r"\bGoogle\s+Payments\s+Terms\s+of\s+Service\b", re.IGNORECASE), "Payment Terms of Service"),
+    (re.compile(r"\bGoogle\s+Play\s+Store\b", re.IGNORECASE), "App Store"),
+    (re.compile(r"\bGoogle\s+Play\b", re.IGNORECASE), "App Store"),
+    # Cloud / Productivity / AI / Media product names
+    (re.compile(r"\bGoogle\s+Drive\b", re.IGNORECASE), "Cloud Drive"),
     (re.compile(r"\bGoogle\s+Search\b"), "Web Search"),
-    (re.compile(r"\bGoogle\s+Lens\b"), "Visual Search"),
+    (re.compile(r"\bGoogle\s+search\b", re.IGNORECASE), "web search"),
+    (re.compile(r"\bGoogle\s+Lens\b", re.IGNORECASE), "Visual Search"),
     (re.compile(r"\bGoogle\s+Assistant\b"), "Voice Assistant"),
-    (re.compile(r"\bGoogle\s+AI\b"), "Cloud AI"),
-    (re.compile(r"\bGoogle\s+Translate\b"), "Translation Service"),
-    (re.compile(r"\bGoogle\s+Photos\b"), "Cloud Photos"),
-    (re.compile(r"\bGoogle\s+Docs\b"), "Cloud Docs"),
-    (re.compile(r"\bGoogle\s+Sheets\b"), "Cloud Sheets"),
-    (re.compile(r"\bGoogle\s+Slides\b"), "Cloud Slides"),
-    (re.compile(r"\bGoogle\s+Calendar\b"), "Cloud Calendar"),
-    (re.compile(r"\bGoogle\s+Contacts\b"), "Cloud Contacts"),
-    (re.compile(r"\bGoogle\s+Cloud\b(?!\s+(?:Drive|Photos|Docs|Sheets|Slides|Calendar|Contacts|AI)\b)"), "Cloud"),
-    (re.compile(r"\bGoogle\s+Workspace\b"), "Enterprise Workspace"),
-    (re.compile(r"\bGoogle\s+Admin\b"), "System Admin"),
-    (re.compile(r"\bGoogle\s+API\s+keys\b"), "Upstream API keys"),
-    (re.compile(r"\bGoogle\s+services\b"), "cloud services"),
-    (re.compile(r"\bGoogle\s+products\b"), "external services"),
-    (re.compile(r"\bGoogle\s+apps\b"), "external apps"),
-    (re.compile(r"\bGoogle\s+servers\b"), "remote servers"),
+    (re.compile(r"\bGoogle\s+assistant\b", re.IGNORECASE), "voice assistant"),
+    (re.compile(r"\bGoogle\s+AI\b", re.IGNORECASE), "Cloud AI"),
+    (re.compile(r"\bGoogle\s+Translate\b", re.IGNORECASE), "Translation Service"),
+    (re.compile(r"\bGoogle\s+Photos\b", re.IGNORECASE), "Cloud Photos"),
+    (re.compile(r"\bGoogle\s+Documents?\b", re.IGNORECASE), "Cloud Document"),
+    (re.compile(r"\bGoogle\s+Docs\b", re.IGNORECASE), "Cloud Docs"),
+    (re.compile(r"\bGoogle\s+Doc\b", re.IGNORECASE), "Cloud Doc"),
+    (re.compile(r"\bGoogle\s+Spreadsheets?\b", re.IGNORECASE), "Cloud Spreadsheet"),
+    (re.compile(r"\bGoogle\s+Sheets\b", re.IGNORECASE), "Cloud Sheets"),
+    (re.compile(r"\bGoogle\s+Sheet\b", re.IGNORECASE), "Cloud Sheet"),
+    (re.compile(r"\bGoogle\s+Presentations?\b", re.IGNORECASE), "Cloud Presentation"),
+    (re.compile(r"\bGoogle\s+Slides\b", re.IGNORECASE), "Cloud Slides"),
+    (re.compile(r"\bGoogle\s+Slide\b", re.IGNORECASE), "Cloud Slide"),
+    (re.compile(r"\bGoogle\s+Calendars?\b", re.IGNORECASE), "Cloud Calendar"),
+    (re.compile(r"\bGoogle\s+Contacts\b", re.IGNORECASE), "Cloud Contacts"),
+    (re.compile(r"\bGoogle\s+Sites\b", re.IGNORECASE), "Web Sites"),
+    (re.compile(r"\bGoogle\s+Site\b", re.IGNORECASE), "Web Site"),
+    (re.compile(r"\bGoogle\s+Keep\b", re.IGNORECASE), "Notes"),
+    (re.compile(r"\bGoogle\s+Forms\b", re.IGNORECASE), "Web Forms"),
+    (re.compile(r"\bGoogle\s+Form\b", re.IGNORECASE), "Web Form"),
+    (re.compile(r"\bGoogle\s+Drawings?\b", re.IGNORECASE), "Drawings"),
+    (re.compile(r"\bGoogle\s+Maps\b", re.IGNORECASE), "Maps"),
+    (re.compile(r"\bGoogle\s+Map\b", re.IGNORECASE), "Map"),
+    (re.compile(r"\bGoogle\s+Tasks\b"), "Tasks"),
+    (re.compile(r"\bGoogle\s+tasks\b", re.IGNORECASE), "tasks"),
+    (re.compile(r"\bGoogle\s+Classroom\b", re.IGNORECASE), "Classroom"),
+    (re.compile(r"\bGoogle\s+Cast\b", re.IGNORECASE), "Cast"),
+    (re.compile(r"\bGoogle\s+Home\b", re.IGNORECASE), "Home"),
+    (re.compile(r"\bGoogle\s+Meet\b", re.IGNORECASE), "Video Conferencing"),
+    (re.compile(r"\bGoogle\s+Beam\b", re.IGNORECASE), "Video Hardware"),
+    (re.compile(r"\bGoogle\s+Apps\s+Script\b", re.IGNORECASE), "Apps Script"),
+    (re.compile(r"\bGoogle\s+Jamboard\b", re.IGNORECASE), "Whiteboard"),
+    (re.compile(r"\bGoogle\s+Tables?\b", re.IGNORECASE), "Tables"),
+    (re.compile(r"\bGoogle\s+Projects?\b", re.IGNORECASE), "Project"),
+    (re.compile(r"\bGoogle\s+for\s+Education\b", re.IGNORECASE), "Education"),
+    (re.compile(r"\bGoogle\s+Advanced\s+Protection\s+Program\b", re.IGNORECASE), "Advanced Protection Program"),
+    (re.compile(r"\bGoogle\s+Disability\s+Support\b", re.IGNORECASE), "Accessibility Support"),
+    (re.compile(r"\bGoogle\s+Dashboard\b", re.IGNORECASE), "Account Dashboard"),
+    (re.compile(r"\bGoogle\s+membership\b", re.IGNORECASE), "external membership"),
+    (re.compile(r"\bGoogle\s+activity\b", re.IGNORECASE), "account activity"),
+    (re.compile(r"\bGoogle\s+Cloud\b(?!\s+(?:Drive|Photos|Docs|Sheets|Slides|Calendar|Contacts|AI)\b)", re.IGNORECASE), "Cloud"),
+    (re.compile(r"\bGoogle\s+Workspace\b", re.IGNORECASE), "Enterprise Workspace"),
+    (re.compile(r"\bGoogle\s+Admin\b", re.IGNORECASE), "System Admin"),
+    (re.compile(r"\bGoogle\s+API\s+keys\b", re.IGNORECASE), "Upstream API keys"),
+    (re.compile(r"\bGoogle\s+Services\b"), "External Services"),
+    (re.compile(r"\bGoogle\s+services\b", re.IGNORECASE), "external services"),
+    (re.compile(r"\ba\s+Google\s+service\b", re.IGNORECASE), "an external service"),
+    (re.compile(r"\bGoogle\s+service\b", re.IGNORECASE), "external service"),
+    (re.compile(r"\bGoogle\s+products\b", re.IGNORECASE), "external services"),
+    (re.compile(r"\bGoogle\s+apps\b", re.IGNORECASE), "external apps"),
+    (re.compile(r"\bGoogle\s+sites\b", re.IGNORECASE), "external sites"),
+    (re.compile(r"\bGoogle\s+servers\b", re.IGNORECASE), "remote servers"),
+    (re.compile(r"\bGoogle\s+name\s+servers\b", re.IGNORECASE), "public DNS servers"),
+    (re.compile(r"\bGoogle\s+cookies\b", re.IGNORECASE), "session cookies"),
+    (re.compile(r"\bGoogle\s+data\b", re.IGNORECASE), "cloud data"),
+    (re.compile(r"\bGoogle\s+voices\b", re.IGNORECASE), "cloud voices"),
+    (re.compile(r"\bGoogle\s+blue\b", re.IGNORECASE), "Steel blue"),
+    (re.compile(r"\bGoogle\s+icon\b", re.IGNORECASE), "App icon"),
+    (re.compile(r"\bGoogle\s+Profile\s+photo\b"), "Profile photo"),
+    (re.compile(r"\bGoogle\s+profile\s+photo\b", re.IGNORECASE), "profile photo"),
+    (re.compile(r"\bGoogle\s+Privacy\s+settings\b"), "Privacy settings"),
+    (re.compile(r"\bGoogle\s+privacy\s+settings\b", re.IGNORECASE), "privacy settings"),
     (re.compile(r"\bGoogle\s+Privacy\s+Policy\b"), "Privacy Policy"),
+    (re.compile(r"\bGoogle\s+privacy\s+policy\b", re.IGNORECASE), "privacy policy"),
     (re.compile(r"\bGoogle\s+Terms\s+of\s+Service\b"), "Terms of Service"),
-    (re.compile(r"\bGoogle\s+Help\b"), "Help"),
-    (re.compile(r"\bGoogle\s+Support\b"), "Support"),
-    (re.compile(r"\bChrome\s+Web\s+Store\b"), "Extension Store"),
-    (re.compile(r"\bChrome\s+Sync\b"), "Sync"),
-    (re.compile(r"\bSigned\s+in\s+to\s+Google\b"), "Signed in"),
-    (re.compile(r"\bSign\s+in\s+to\s+Google\b"), "Sign in"),
-    (re.compile(r"\bSearch\s+Google\b"), "Search the web"),
+    (re.compile(r"\bGoogle\s+terms\s+of\s+service\b", re.IGNORECASE), "terms of service"),
+    (re.compile(r"\bGoogle\s+Help\b", re.IGNORECASE), "Help"),
+    (re.compile(r"\bGoogle\s+Support\b", re.IGNORECASE), "Support"),
+    (re.compile(r"\bGoogle\s+smarts\b", re.IGNORECASE), "smart features"),
+    (re.compile(r"\bChrome\s+Web\s+Store\b", re.IGNORECASE), "Extension Store"),
+    (re.compile(r"\bChrome\s+Sync\b", re.IGNORECASE), "Sync"),
+    # Action / preposition phrases
+    (re.compile(r"\bSigned\s+in\s+to\s+Google\b", re.IGNORECASE), "Signed in"),
+    (re.compile(r"\bSign\s+in\s+to\s+Google\b", re.IGNORECASE), "Sign in"),
+    (re.compile(r"\bSearch\s+Google\b", re.IGNORECASE), "Search the web"),
+    (re.compile(r"\bAsk\s+Google\b", re.IGNORECASE), "Ask web search"),
+    (re.compile(r"\bCan['\u2019]t\s+reach\s+Google\b", re.IGNORECASE), "Can't reach the network"),
+    (re.compile(r"\bcan['\u2019]t\s+reach\s+Google\b", re.IGNORECASE), "can't reach the network"),
+    (re.compile(r"\bsearching\s+Google\b", re.IGNORECASE), "searching the web"),
+    (re.compile(r"\bnotify\s+Google\b", re.IGNORECASE), "send a report"),
+    (re.compile(r"\bAllow\s+Google\b", re.IGNORECASE), "Allow external services"),
+    (re.compile(r"\bLet\s+Google\b", re.IGNORECASE), "Allow external services to"),
+    (re.compile(r"\bacross\s+Google\b", re.IGNORECASE), "across external services"),
+    (re.compile(r"\bincluding\s+Google\b", re.IGNORECASE), "including external services"),
+    # Generic Chrome / Chromium browser product terms
     (re.compile(r"\b(?:Google\s+)?Chrome\s+Browsers\b"), "Browsers"),
     (re.compile(r"\b(?:Google\s+)?Chrome\s+browsers\b"), "browsers"),
     (re.compile(r"\b(?:google\s+)?chrome\s+browsers\b"), "browsers"),
@@ -181,12 +316,26 @@ BRAND_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bchromium\b"), "browser"),
     (re.compile(r"\bChrome\b"), "Browser"),
     (re.compile(r"\bchrome\b"), "browser"),
+    # Prepositional & possessive Google fallbacks
     (re.compile(r"\bGoogle['\u2019]s\b"), "external"),
     (re.compile(r"\bto\s+Google\b"), "to external servers"),
     (re.compile(r"\bfrom\s+Google\b"), "from external servers"),
     (re.compile(r"\bby\s+Google\b"), "externally"),
     (re.compile(r"\bwith\s+Google\b"), "with external services"),
+    (re.compile(r"\bon\s+Google\b"), "online"),
+    (re.compile(r"\bof\s+Google\b"), "of external services"),
+    (re.compile(r"\bfor\s+Google\b"), "for external services"),
+    (re.compile(r"\bin\s+Google\b"), "online"),
+    # Verb-phrase normalization before catch-all
+    (re.compile(r"\bGoogle\s+didn['\u2019]t\b"), "external filters didn't"),
+    (re.compile(r"\bGoogle\s+isn['\u2019]t\b"), "external service isn't"),
+    (re.compile(r"\bGoogle\s+(may|will|can|has|is|uses|collects|stores|saves|shares|sends|periodically)\b"), r"external services \1"),
+    # Final catch-all for any unmasked standalone Google token
+    (re.compile(r"\bGoogle\b", re.IGNORECASE), "external service"),
 ]
+
+# Standalone lowercase Settings search-keyword cleanup (no tags/URLs/sentences)
+KEYWORD_LIST_DROP = frozenset({"google", "g suite", "gsuite"})
 
 TAG_RE = re.compile(r"<[^>]+>")
 PLACEHOLDER_RE = re.compile(r"\$i18n\{[^}]+\}|\$[0-9]+")
@@ -268,8 +417,50 @@ def build_datapack_v5(encoding: int, items: list[tuple[int, bytes]], aliases: li
     return out
 
 
+def _clean_keyword_list(text: str) -> str | None:
+    """Drop google/g suite keywords from comma-separated lowercase Settings search lists."""
+    if "," not in text or any(ch in text for ch in ".?!<>{}$"):
+        return None
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) < 2 or not all(parts):
+        return None
+    # Only treat as search keyword list if tokens are short and mostly lowercase
+    if any(len(p) > 40 for p in parts):
+        return None
+    if not any(p.lower() in KEYWORD_LIST_DROP or "google" in p.lower() for p in parts):
+        return None
+    if any(p != p.lower() for p in parts):
+        return None
+    cleaned: list[str] = []
+    for tok in parts:
+        if tok in KEYWORD_LIST_DROP:
+            continue
+        # Remove standalone word "google" inside multi-word search phrases
+        tok_no_g = re.sub(r"\bgoogle\b", "", tok).strip()
+        tok_no_g = re.sub(r"\s{2,}", " ", tok_no_g)
+        if not tok_no_g or tok_no_g in KEYWORD_LIST_DROP:
+            continue
+        if tok_no_g not in cleaned:
+            cleaned.append(tok_no_g)
+    if not cleaned:
+        return "settings"
+    return ", ".join(cleaned)
+
+
 def rebrand_text_entry(text: str) -> str:
-    """Replace user-facing Chromium/ChromeOS terms while preserving protected spans."""
+    """Replace user-facing Chromium/ChromeOS/Google terms while preserving protected spans."""
+    # First rewrite primary contributor copyright lines so TitaniumOS is primary
+    # while upstream Chromium/ChromiumOS open-source attribution stays intact.
+    work_pre = text
+    for pat, repl in COPYRIGHT_RULES:
+        work_pre = pat.sub(repl, work_pre)
+
+    # Clean comma-separated lowercase Settings search keyword lists cleanly
+    if work_pre == text:
+        kw_cleaned = _clean_keyword_list(work_pre)
+        if kw_cleaned is not None:
+            work_pre = kw_cleaned
+
     masked: list[str] = []
 
     def _mask(match: re.Match[str]) -> str:
@@ -277,7 +468,7 @@ def rebrand_text_entry(text: str) -> str:
         masked.append(match.group(0))
         return token
 
-    work = PROTECTED_SPAN_RE.sub(_mask, text)
+    work = PROTECTED_SPAN_RE.sub(_mask, work_pre)
     for pat, repl in BRAND_RULES:
         work = pat.sub(repl, work)
 
@@ -298,8 +489,40 @@ def rebrand_text_entry(text: str) -> str:
     return rebuilt
 
 
+def zstd_compress_chrome_frame(payload: bytes) -> bytes:
+    """Compress payload into a single-segment, content-size, checksum-free zstd frame."""
+    res = subprocess.run(
+        ["zstd", "-c", "-q", "--no-check", "-19", f"--stream-size={len(payload)}"],
+        input=payload,
+        capture_output=True,
+        check=True,
+    )
+    frame = res.stdout
+    roundtrip = subprocess.run(["zstd", "-d", "-q", "--stdout"], input=frame, capture_output=True, check=True).stdout
+    if roundtrip != payload:
+        raise AssertionError("zstd round-trip mismatch")
+    return frame
+
+
+def _decompress_entry(payload: bytes) -> tuple[bytes, str]:
+    if payload[:4] == b"\x28\xb5\x2f\xfd":
+        data = subprocess.run(["zstd", "-d", "-q", "--stdout"], input=payload, capture_output=True, check=True).stdout
+        return data, "zstd"
+    if payload[:2] == b"\x1f\x8b":
+        return gzip.decompress(payload), "gzip"
+    return payload, "raw"
+
+
+def _recompress_entry(data: bytes, codec: str) -> bytes:
+    if codec == "zstd":
+        return zstd_compress_chrome_frame(data)
+    if codec == "gzip":
+        return gzip.compress(data, compresslevel=9, mtime=0)
+    return data
+
+
 def rebrand_en_us_pak(pak_path: Path) -> int:
-    """Rebrand locales/en-US.pak (preserving outer gzip and inner zstd/binary entries)."""
+    """Rebrand locales/en-US.pak (or en-GB.pak), including ToS HTML zstd entry."""
     raw = pak_path.read_bytes()
     is_gzip = raw[:2] == b"\x1f\x8b"
     data = gzip.decompress(raw) if is_gzip else raw
@@ -308,11 +531,29 @@ def rebrand_en_us_pak(pak_path: Path) -> int:
     if encoding != UTF8_ENCODING:
         raise ValueError(f"{pak_path} expected UTF-8 encoding=1, got {encoding}")
 
+    has_zstd = shutil.which("zstd") is not None
     changed = 0
     new_items: list[tuple[int, bytes]] = []
     for rid, payload in items:
-        # Leave inner zstd (e.g. rid=31420), gzip, or brotli payloads untouched
-        if payload[:4] == b"\x28\xb5\x2f\xfd" or payload[:2] == b"\x1f\x8b":
+        if payload[:4] == b"\x28\xb5\x2f\xfd":
+            if not has_zstd:
+                new_items.append((rid, payload))
+                continue
+            try:
+                decomp = subprocess.run(
+                    ["zstd", "-d", "-q", "--stdout"], input=payload, capture_output=True, check=True
+                ).stdout
+                txt = decomp.decode("utf-8")
+            except (subprocess.SubprocessError, UnicodeDecodeError, OSError):
+                new_items.append((rid, payload))
+                continue
+            if TITANIUM_TOS_MARKER in txt:
+                new_items.append((rid, zstd_compress_chrome_frame(TITANIUM_TOS_HTML.encode("utf-8"))))
+                changed += 1
+            else:
+                new_items.append((rid, payload))
+            continue
+        if payload[:2] == b"\x1f\x8b":
             new_items.append((rid, payload))
             continue
         try:
@@ -328,7 +569,6 @@ def rebrand_en_us_pak(pak_path: Path) -> int:
 
     repacked = build_datapack_v5(encoding, new_items, aliases)
     out_bytes = gzip.compress(repacked, compresslevel=9, mtime=0) if is_gzip else repacked
-    # Verify outer gzip round-trip
     if is_gzip:
         parse_datapack_v5(gzip.decompress(out_bytes))
     tmp_path = pak_path.with_suffix(pak_path.suffix + ".tmp")
@@ -365,21 +605,6 @@ def rebrand_percent_pak(pak_path: Path, png_map: dict[int, tuple[str, tuple[int,
     repacked = build_datapack_v5(encoding, list(item_dict.items()), aliases)
     pak_path.write_bytes(repacked)
     return replaced
-
-
-def zstd_compress_chrome_frame(payload: bytes) -> bytes:
-    """Compress payload into a single-segment, content-size, checksum-free zstd frame."""
-    res = subprocess.run(
-        ["zstd", "-c", "-q", "--no-check", "-19", f"--stream-size={len(payload)}"],
-        input=payload,
-        capture_output=True,
-        check=True,
-    )
-    frame = res.stdout
-    roundtrip = subprocess.run(["zstd", "-d", "-q", "--stdout"], input=frame, capture_output=True, check=True).stdout
-    if roundtrip != payload:
-        raise AssertionError("zstd round-trip mismatch")
-    return frame
 
 
 def replace_svg_group_by_id(svg_text: str, group_id: str, replacement: str) -> tuple[str, int]:
@@ -420,8 +645,42 @@ def replace_svg_group_by_id(svg_text: str, group_id: str, replacement: str) -> t
     return "".join(out), matches
 
 
+def rebrand_credits_html(html_text: str) -> tuple[str, bool]:
+    """Replace legacy Google ChromeOS credits heading with TitaniumOS + upstream credit."""
+    if OLD_CREDITS_HEADING not in html_text:
+        return html_text, False
+    return html_text.replace(OLD_CREDITS_HEADING, NEW_CREDITS_HEADING, 1), True
+
+
+def rebrand_manifest_json_text(manifest_text: str) -> tuple[str, bool]:
+    """Update user-facing name/description inside a component extension manifest JSON."""
+    try:
+        obj = json.loads(manifest_text)
+    except (json.JSONDecodeError, ValueError):
+        return manifest_text, False
+    if not isinstance(obj, dict) or "manifest_version" not in obj:
+        return manifest_text, False
+
+    changed = False
+    name = obj.get("name")
+    if isinstance(name, str):
+        new_name = MANIFEST_NAME_MAP.get(name, name)
+        if new_name != name:
+            obj["name"] = new_name
+            changed = True
+    desc = obj.get("description")
+    if isinstance(desc, str) and re.search(r"\b(?:Chrome\s*OS|Chromium\s*OS|Google|Chrome)\b", desc):
+        new_desc = rebrand_text_entry(desc)
+        if new_desc != desc:
+            obj["description"] = new_desc
+            changed = True
+    if not changed:
+        return manifest_text, False
+    return json.dumps(obj, ensure_ascii=False, indent=2) + "\n", True
+
+
 def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
-    """Replace targeted product logo PNGs and zstd-compressed SVGs in resources.pak."""
+    """Replace targeted PNGs, SVGs, extension manifests, and OS credits heading in resources.pak."""
     data = pak_path.read_bytes()
     encoding, items, aliases = parse_datapack_v5(data)
     item_dict = dict(items)
@@ -450,30 +709,18 @@ def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
         if rid not in item_dict:
             raise KeyError(f"Expected resource id {rid} missing from {pak_path}")
         cur_payload = item_dict[rid]
-        is_zstd = cur_payload[:4] == b"\x28\xb5\x2f\xfd"
-        if is_zstd:
-            decomp = subprocess.run(
-                ["zstd", "-d", "-q", "--stdout"], input=cur_payload, capture_output=True, check=True
-            ).stdout
-        else:
-            decomp = cur_payload
+        decomp, codec = _decompress_entry(cur_payload)
         if b"<svg" not in decomp and marker not in decomp:
             raise ValueError(f"Unexpected payload for rid={rid} in {pak_path}")
         new_svg = (assets_dir / "logos" / svg_name).read_bytes()
-        item_dict[rid] = zstd_compress_chrome_frame(new_svg) if is_zstd else new_svg
+        item_dict[rid] = _recompress_entry(new_svg, codec)
         svg_replaced += 1
 
     # Surgically replace only the <g id="google-g"> group inside multidevice-setup-icons-32
     if MULTIDEVICE_GOOGLE_G_RID not in item_dict:
         raise KeyError(f"Expected resource id {MULTIDEVICE_GOOGLE_G_RID} missing from {pak_path}")
-    iconset_payload = item_dict[MULTIDEVICE_GOOGLE_G_RID]
-    iconset_is_zstd = iconset_payload[:4] == b"\x28\xb5\x2f\xfd"
-    if iconset_is_zstd:
-        iconset_text = subprocess.run(
-            ["zstd", "-d", "-q", "--stdout"], input=iconset_payload, capture_output=True, check=True
-        ).stdout.decode("utf-8")
-    else:
-        iconset_text = iconset_payload.decode("utf-8")
+    iconset_bytes, iconset_codec = _decompress_entry(item_dict[MULTIDEVICE_GOOGLE_G_RID])
+    iconset_text = iconset_bytes.decode("utf-8")
     updated_iconset, g_matches = replace_svg_group_by_id(
         iconset_text, "google-g", TITANIUM_ICONSET_GOOGLE_G
     )
@@ -481,11 +728,39 @@ def rebrand_resources_pak(pak_path: Path, assets_dir: Path) -> tuple[int, int]:
         raise ValueError(
             f"Expected exactly 1 <g id=\"google-g\"> match in rid={MULTIDEVICE_GOOGLE_G_RID}, got {g_matches}"
         )
-    updated_iconset_bytes = updated_iconset.encode("utf-8")
-    item_dict[MULTIDEVICE_GOOGLE_G_RID] = (
-        zstd_compress_chrome_frame(updated_iconset_bytes) if iconset_is_zstd else updated_iconset_bytes
+    item_dict[MULTIDEVICE_GOOGLE_G_RID] = _recompress_entry(
+        updated_iconset.encode("utf-8"), iconset_codec
     )
     svg_replaced += 1
+
+    # RID-independent pass: rebrand component extension manifest names/descriptions
+    # and the OS credits HTML heading (preserving all license notices & upstream credit).
+    for rid in list(item_dict.keys()):
+        if rid in RESOURCES_PNG_MAP or rid in RESOURCES_SVG_MAP or rid == MULTIDEVICE_GOOGLE_G_RID:
+            continue
+        payload = item_dict[rid]
+        if payload[:4] in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"RIFF", b"OggS"):
+            continue
+        try:
+            decomp, codec = _decompress_entry(payload)
+        except (subprocess.SubprocessError, OSError, EOFError):
+            continue
+        if b'"manifest_version"' in decomp or OLD_CREDITS_HEADING.encode("utf-8") in decomp:
+            try:
+                text = decomp.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            updated = text
+            did_change = False
+            if '"manifest_version"' in updated:
+                updated, mc = rebrand_manifest_json_text(updated)
+                did_change = did_change or mc
+            if OLD_CREDITS_HEADING in updated:
+                updated, cc = rebrand_credits_html(updated)
+                did_change = did_change or cc
+            if did_change:
+                item_dict[rid] = _recompress_entry(updated.encode("utf-8"), codec)
+                svg_replaced += 1
 
     repacked = build_datapack_v5(encoding, list(item_dict.items()), aliases)
     pak_path.write_bytes(repacked)
@@ -513,7 +788,7 @@ def main() -> int:
     print(
         f"rebrand_chrome_paks: en-US={en_changes} strings, en-GB={en_gb_changes} strings, "
         f"100%={c100_changes} PNGs, 200%={c200_changes} PNGs, "
-        f"resources={res_pngs} PNGs + {res_svgs} SVGs"
+        f"resources={res_pngs} PNGs + {res_svgs} SVGs/entries"
     )
     return 0
 

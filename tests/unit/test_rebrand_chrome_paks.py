@@ -113,7 +113,20 @@ class RebrandTextRulesTests(unittest.TestCase):
             ('Powered by <a href="https://chromium.org">Chromium</a> open source project',
              'Powered by <a href="https://chromium.org">Chromium</a> open source project'),
             ("By The Chromium Authors for chromedriver and chromeos-base",
-             "By The Chromium Authors for chromedriver and chromeos-base"),
+             "By TitaniumOS Contributors for chromedriver and chromeos-base"),
+            ("The Chromium Authors", "TitaniumOS Contributors"),
+            ("Copyright {0,date,y} The Chromium Authors. All rights reserved.",
+             "Copyright {0,date,y} TitaniumOS Contributors. Built on the Chromium and ChromiumOS open-source projects."),
+            ("Copyright 2026 The Chromium Authors. All Rights Reserved.",
+             "Copyright 2026 TitaniumOS Contributors. Built on the Chromium and ChromiumOS open-source projects."),
+            ("Chromebox, Chromebase, and Chromebits",
+             "TitaniumOS device, TitaniumOS device, and TitaniumOS devices"),
+            ("google workspace, browser, workspace, browser, g suite, google, browser, gsuite",
+             "workspace, browser"),
+            ("browser, browser, browser, google", "browser"),
+            ("Ask Google", "Ask web search"),
+            ("Signed in using a Google service like Password Manager",
+             "Signed in using an external service like Password Manager"),
             ("Visit https://google.com/chrome or support.google.com/chrome for Chrome Web Store",
              "Visit https://google.com/chrome or support.google.com/chrome for Extension Store"),
             ("Open $1 in $i18n{ChromeLink} for {COUNT, plural, =1 {1 Chrome tab} other {# Chrome tabs}}",
@@ -135,7 +148,7 @@ class RebrandTextRulesTests(unittest.TestCase):
             ("Visit chrome://settings and chrome://os-settings in chrome",
              "Visit chrome://settings and chrome://os-settings in browser"),
             ("The Chromium OS Authors and chrome finish material",
-             "The Chromium OS Authors and chrome finish material"),
+             "TitaniumOS Contributors and chrome finish material"),
         ]
         for src, expected in cases:
             with self.subTest(src=src):
@@ -302,6 +315,33 @@ class RebrandCoverageAndCliTests(unittest.TestCase):
         self.assertEqual(MOD.CHROME_200_PNG_MAP[11346], ("wordmark_180x68.png", (180, 68)))
         self.assertEqual(MOD.CHROME_100_PNG_MAP[47120], ("avatar_384.png", (384, 384)))
         self.assertEqual(MOD.CHROME_200_PNG_MAP[47120], ("avatar_384.png", (384, 384)))
+
+    def test_manifest_and_credits_rebranding(self) -> None:
+        m_in = '{"manifest_version": 3, "name": "Chrome OS XKB", "description": "Google ChromeOS keyboard"}'
+        m_out, changed = MOD.rebrand_manifest_json_text(m_in)
+        self.assertTrue(changed)
+        self.assertIn('"TitaniumOS XKB"', m_out)
+        self.assertNotIn("Chrome OS", m_out)
+        self.assertNotIn("Google", m_out)
+        m_out2, changed2 = MOD.rebrand_manifest_json_text(m_out)
+        self.assertFalse(changed2)
+        self.assertEqual(m_out2, m_out)
+
+        m_in_g = '{"manifest_version": 3, "name": "Gemini in Chrome"}'
+        m_out_g, ch_g = MOD.rebrand_manifest_json_text(m_in_g)
+        self.assertTrue(ch_g)
+        self.assertIn('"AI Assistant (Disabled)"', m_out_g)
+
+        c_in = "<html><body><h2>List of Packages used in Google ChromeOS</h2><p>pkg</p></body></html>"
+        c_out, c_ch = MOD.rebrand_credits_html(c_in)
+        self.assertTrue(c_ch)
+        self.assertIn("List of Open-Source Packages used in TitaniumOS", c_out)
+        self.assertIn("Chromium", c_out)
+        self.assertIn("Google LLC", c_out)
+        self.assertNotIn("List of Packages used in Google ChromeOS", c_out)
+        c_out2, c_ch2 = MOD.rebrand_credits_html(c_out)
+        self.assertFalse(c_ch2)
+        self.assertEqual(c_out2, c_out)
 
     def test_rebrand_en_gb_pak(self) -> None:
         zstd_blob = b"\x28\xb5\x2f\xfd\x01\x02Google Chrome"

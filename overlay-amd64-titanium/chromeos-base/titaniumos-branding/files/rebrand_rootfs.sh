@@ -33,6 +33,73 @@ python3 "${BRAND_DIR}/rebrand_chrome_paks.py" \
   --chrome-dir "${CHROME_DIR}" \
   --assets-dir "${ASSETS_DIR}"
 
+# 2b. Input method manifest names, OS credits HTML, and boot messages
+python3 - "${ROOTFS_DIR}" <<'PYEOF'
+import json, pathlib, re, shutil, subprocess, sys
+
+rootfs = pathlib.Path(sys.argv[1])
+
+# Input method manifests
+im_dir = rootfs / "usr/share/chromeos-assets/input_methods"
+if im_dir.is_dir():
+    for mf in sorted(im_dir.glob("*/manifest.json")):
+        obj = json.loads(mf.read_text(encoding="utf-8"))
+        name = obj.get("name")
+        if isinstance(name, str):
+            new_name = re.sub(r"\b(?:Google\s+)?(?:Chrome|Chromium)\s*OS\b", "TitaniumOS", name)
+            if new_name != name:
+                obj["name"] = new_name
+                mf.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+# OS credits (about_os_credits.html.br): keep all package licenses & credit upstream Chromium/Google
+credits_br = rootfs / "opt/google/chrome/resources/about_os_credits.html.br"
+old_h2 = "<h2>List of Packages used in Google ChromeOS</h2>"
+new_h2 = (
+    "<h2>List of Open-Source Packages used in TitaniumOS</h2>\n"
+    "<p>TitaniumOS is an independent hardened operating system built on open-source software, "
+    "including upstream Chromium, ChromiumOS, Linux, and Google open-source components. "
+    "TitaniumOS is not affiliated with or endorsed by Google LLC.</p>"
+)
+if credits_br.is_file():
+    raw_br = credits_br.read_bytes()
+    html_bytes = None
+    use_cli = shutil.which("brotli") is not None
+    if use_cli:
+        html_bytes = subprocess.run(
+            ["brotli", "-d", "-c"], input=raw_br, capture_output=True, check=True
+        ).stdout
+    else:
+        try:
+            import brotli  # type: ignore
+            html_bytes = brotli.decompress(raw_br)
+        except ImportError:
+            print("WARNING: neither brotli CLI nor python brotli available; skipping about_os_credits.html.br", file=sys.stderr)
+    if html_bytes is not None:
+        html_text = html_bytes.decode("utf-8")
+        if old_h2 in html_text:
+            html_text = html_text.replace(old_h2, new_h2, 1)
+            out_raw = html_text.encode("utf-8")
+            if use_cli:
+                comp = subprocess.run(
+                    ["brotli", "-q", "6", "-c"], input=out_raw, capture_output=True, check=True
+                ).stdout
+            else:
+                import brotli  # type: ignore
+                comp = brotli.compress(out_raw, quality=6)
+            credits_br.write_bytes(comp)
+
+# Boot messages text
+bm_dir = rootfs / "usr/share/chromeos-assets/text/boot_messages/en"
+if bm_dir.is_dir():
+    for tf in sorted(bm_dir.glob("*.txt")):
+        txt = tf.read_text(encoding="utf-8")
+        updated = re.sub(r"\b(?:Google\s+)?(?:Chrome|Chromium)\s*OS(?:\s+Flex)?\b", "TitaniumOS", txt)
+        updated = re.sub(r"\bChromebooks\b", "TitaniumOS devices", updated)
+        updated = re.sub(r"\bChromebook\b", "TitaniumOS device", updated)
+        if updated != txt:
+            tf.write_text(updated, encoding="utf-8")
+PYEOF
+
 # 3. GRUB EFI template menuentry titles (keep slot ordering, vmlinuz.{A,B}, dm=, root=, cros_efi intact)
 GRUB_CFG="${ROOTFS_DIR}/boot/efi/boot/grub.cfg"
 if [[ -f "${GRUB_CFG}" ]]; then
