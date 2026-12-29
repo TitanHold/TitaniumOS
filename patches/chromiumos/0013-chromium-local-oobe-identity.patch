@@ -258,7 +258,7 @@ diff --git a/chrome/browser/ash/login/screens/user_creation_screen.cc b/chrome/b
 diff --git a/chrome/browser/ash/login/wizard_controller.cc b/chrome/browser/ash/login/wizard_controller.cc
 --- a/chrome/browser/ash/login/wizard_controller.cc
 +++ b/chrome/browser/ash/login/wizard_controller.cc
-@@ -733,6 +733,16 @@
+@@ -733,7 +733,17 @@
      case WelcomeScreen::Result::kNextOSInstall:
        controller_->ShowOsTrialScreen();
        return;
