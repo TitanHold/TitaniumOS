@@ -1181,6 +1181,53 @@ def check_no_ota_test_overrides(errors: list[str]) -> None:
             errors.append(f"{rel}: maps offutt.ca in a hosts-style line; update pinning must resolve the real host")
 
 
+def check_no_private_identifiers(errors: list[str]) -> None:
+    """Public repo must not leak private internal project/repo identifiers."""
+    terms = (
+        "guap" + "-ai",
+        "ph" + "oebe",
+        "mnemo" + "syne",
+        "tar" + "tarus",
+    )
+    forbidden_re = re.compile(r"\b(?:" + "|".join(re.escape(t) for t in terms) + r")\b", re.IGNORECASE)
+    scan_roots = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "CONTRIBUTING.md",
+        REPO_ROOT / "SECURITY.md",
+        REPO_ROOT / "docs",
+        REPO_ROOT / "scripts",
+        REPO_ROOT / "overlay-amd64-titanium",
+        REPO_ROOT / "patches",
+        REPO_ROOT / "crates",
+        REPO_ROOT / ".github",
+    ]
+    skip_dirs = {".git", "__pycache__", ".pytest_cache", ".hypothesis", "target", "node_modules"}
+    binary_exts = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".bin", ".der", ".crt", ".pyc"}
+
+    def _scan_file(path: Path) -> None:
+        if path.suffix.lower() in binary_exts or path.is_symlink():
+            return
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return
+        for lineno, line in enumerate(text.splitlines(), 1):
+            m = forbidden_re.search(line)
+            if m:
+                errors.append(f"{rel}:{lineno}: forbidden private identifier '{m.group(0)}'")
+
+    for root in scan_roots:
+        if root.is_file():
+            _scan_file(root)
+        elif root.is_dir():
+            for path in sorted(root.rglob("*")):
+                if any(part in skip_dirs for part in path.parts):
+                    continue
+                if path.is_file():
+                    _scan_file(path)
+
+
 def main() -> int:
     errors: list[str] = []
     check_required_files(errors)
@@ -1200,6 +1247,7 @@ def main() -> int:
     check_ci_workflows(errors)
     check_titanium_entd_sandbox(errors)
     check_no_ota_test_overrides(errors)
+    check_no_private_identifiers(errors)
 
     if errors:
         for err in errors:

@@ -5,7 +5,7 @@
 .DESCRIPTION
     Tracked copy under scripts/hyperv/. PowerShell 5.1-compatible, idempotent helper that checks Hyper-V
     tooling, verifies VM helper scripts, optionally hashes a raw USB image file, and emits a structured
-    JSON receipt for Phoebe. Use -WhatIf for a read-only preview without writing a receipt file.
+    JSON receipt for release verification. Use -WhatIf for a read-only preview without writing a receipt file.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(

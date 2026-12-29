@@ -12,7 +12,7 @@ param(
     [ValidateSet("up", "down", "status", "ssh", "sync", "build", "verify", "pull-vhdx", "archive")]
     [string]$Action = "status",
     [string]$Version = "",
-    [string]$Project = "guap-ai",
+    [string]$Project = $(if ($env:TITANIUMOS_GCP_PROJECT) { $env:TITANIUMOS_GCP_PROJECT } else { "" }),
     [string]$Zone = "northamerica-northeast1-b",
     [string]$VmName = "titaniumos-builder-1",
     [string]$DriveRoot = "G:\My Drive\TitaniumOS",
@@ -54,8 +54,15 @@ function Assert-SafeVersion {
     }
 }
 
+function Assert-ProjectConfigured {
+    if ([string]::IsNullOrWhiteSpace($Project)) {
+        throw "Missing GCP project ID. Pass -Project <GCP_PROJECT_ID> or set `$env:TITANIUMOS_GCP_PROJECT."
+    }
+}
+
 function Invoke-Gcloud {
     param([string[]]$ArgsList)
+    Assert-ProjectConfigured
     $finalArgs = @($ArgsList)
     if ($finalArgs -notcontains "--quiet") {
         $finalArgs += "--quiet"
@@ -74,6 +81,7 @@ function Invoke-Gcloud {
 }
 
 function Ensure-VmRunning {
+    Assert-ProjectConfigured
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {

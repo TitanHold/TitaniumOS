@@ -27,7 +27,23 @@ class RepoHardeningGateTests(unittest.TestCase):
         vr.check_ci_workflows(errors)
         vr.check_titanium_entd_sandbox(errors)
         vr.check_package_masks_and_profiles(errors)
+        vr.check_no_private_identifiers(errors)
         self.assertEqual(errors, [])
+
+    def test_private_identifier_gate_detects_leaks(self) -> None:
+        vr = _load_verify_repo()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "scripts").mkdir(parents=True)
+            (root / "scripts/helper.ps1").write_text('$Project = "guap-ai"\n', encoding="utf-8")
+            orig = vr.REPO_ROOT
+            try:
+                vr.REPO_ROOT = root
+                errors: list[str] = []
+                vr.check_no_private_identifiers(errors)
+                self.assertTrue(any("guap-ai" in e for e in errors))
+            finally:
+                vr.REPO_ROOT = orig
 
     def test_series_doc_drift_is_detected(self) -> None:
         vr = _load_verify_repo()
