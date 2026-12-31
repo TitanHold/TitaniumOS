@@ -11,16 +11,17 @@ RSA_BITS="4096"
 VBOOT_ROOT_BITS="8192"
 RELEASE_IDENTITY="release@titaniumos.org"
 OFFUTT_CTL="${OFFUTT_CTL:-}"
+OFFUTT_PROFILE="all"
 
 usage() {
   cat <<'EOF'
-Usage: generate-keys.sh [--out-dir <dir>] [--bits <4096>] [--vboot-root-bits <4096|8192>] [--release-identity <email>] [--offutt-ctl <path>]
+Usage: generate-keys.sh [--out-dir <dir>] [--bits <4096>] [--vboot-root-bits <4096|8192>] [--release-identity <email>] [--offutt-ctl <path>] [--profile <hybrid-p384|pure-mldsa87|hybrid-ed25519|all>]
 
 Generates air-gapped key hierarchy for TitaniumOS (amd64-titanium):
   <out-dir>/uefi/     PK, KEK, db RSA-4096 private keys, X.509 PEMs, DER certificates, and optional .esl/.auth payloads
   <out-dir>/vboot/    root_key & recovery_key (RSA-8192 default) + kernel_data_key (RSA-4096) PEMs (SHA-512 in futility)
   <out-dir>/release/  OpenSSH ECDSA P-521 id_ecdsa(.pub) + allowed_signers for factory/disk images & release artifacts
-  <out-dir>/offutt/   offutt-ed25519.key/.pub, offutt-mldsa87.key/.pub, and update-payload-key.pem/.pub.pem
+  <out-dir>/offutt/   offutt-p384.key/.pub, offutt-mldsa87.key/.pub, optional legacy offutt-ed25519.key/.pub, and update-payload-key.pem/.pub.pem
 EOF
 }
 
@@ -46,6 +47,10 @@ while [[ $# -gt 0 ]]; do
       OFFUTT_CTL="${2:?missing value for --offutt-ctl}"
       shift 2
       ;;
+    --profile)
+      OFFUTT_PROFILE="${2:?missing value for --profile}"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -57,6 +62,14 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+case "${OFFUTT_PROFILE}" in
+  all|hybrid-p384|pure-mldsa87|hybrid-ed25519) ;;
+  *)
+    echo "Error: --profile must be one of all, hybrid-p384, pure-mldsa87, hybrid-ed25519 (got '${OFFUTT_PROFILE}')" >&2
+    exit 2
+    ;;
+esac
 
 if [[ "${RSA_BITS}" != "4096" ]]; then
   echo "Error: --bits must be 4096 (RSA-2048 is prohibited; got '${RSA_BITS}')" >&2
@@ -162,10 +175,32 @@ if [[ -z "${OFFUTT_CTL}" ]] && command -v offutt-ctl >/dev/null 2>&1; then
 fi
 
 if [[ -n "${OFFUTT_CTL}" ]]; then
-  "${OFFUTT_CTL}" keygen --out-dir "${OUT_DIR}/offutt" --rsa-bits "${RSA_BITS}" >/dev/null
+  if "${OFFUTT_CTL}" keygen --help 2>&1 | grep -q -- '--profile'; then
+    "${OFFUTT_CTL}" keygen --out-dir "${OUT_DIR}/offutt" --rsa-bits "${RSA_BITS}" --profile "${OFFUTT_PROFILE}" >/dev/null
+  else
+    "${OFFUTT_CTL}" keygen --out-dir "${OUT_DIR}/offutt" --rsa-bits "${RSA_BITS}" >/dev/null
+  fi
+  if [[ "${OFFUTT_PROFILE}" == "all" || "${OFFUTT_PROFILE}" == "hybrid-p384" ]]; then
+    if [[ ! -f "${OUT_DIR}/offutt/offutt-p384.key" ]]; then
+      openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "${OUT_DIR}/offutt/offutt-p384.key" >/dev/null 2>&1
+      openssl pkey -in "${OUT_DIR}/offutt/offutt-p384.key" -pubout -out "${OUT_DIR}/offutt/offutt-p384.pub" >/dev/null 2>&1
+    fi
+  fi
+  if [[ "${OFFUTT_PROFILE}" == "hybrid-p384" || "${OFFUTT_PROFILE}" == "pure-mldsa87" ]]; then
+    rm -f "${OUT_DIR}/offutt/offutt-ed25519.key" "${OUT_DIR}/offutt/offutt-ed25519.pub"
+  fi
+  if [[ "${OFFUTT_PROFILE}" == "hybrid-ed25519" || "${OFFUTT_PROFILE}" == "pure-mldsa87" ]]; then
+    rm -f "${OUT_DIR}/offutt/offutt-p384.key" "${OUT_DIR}/offutt/offutt-p384.pub"
+  fi
 else
-  openssl genpkey -algorithm ED25519 -out "${OUT_DIR}/offutt/offutt-ed25519.key" >/dev/null 2>&1
-  openssl pkey -in "${OUT_DIR}/offutt/offutt-ed25519.key" -pubout -out "${OUT_DIR}/offutt/offutt-ed25519.pub" >/dev/null 2>&1
+  if [[ "${OFFUTT_PROFILE}" == "all" || "${OFFUTT_PROFILE}" == "hybrid-ed25519" ]]; then
+    openssl genpkey -algorithm ED25519 -out "${OUT_DIR}/offutt/offutt-ed25519.key" >/dev/null 2>&1
+    openssl pkey -in "${OUT_DIR}/offutt/offutt-ed25519.key" -pubout -out "${OUT_DIR}/offutt/offutt-ed25519.pub" >/dev/null 2>&1
+  fi
+  if [[ "${OFFUTT_PROFILE}" == "all" || "${OFFUTT_PROFILE}" == "hybrid-p384" ]]; then
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "${OUT_DIR}/offutt/offutt-p384.key" >/dev/null 2>&1
+    openssl pkey -in "${OUT_DIR}/offutt/offutt-p384.key" -pubout -out "${OUT_DIR}/offutt/offutt-p384.pub" >/dev/null 2>&1
+  fi
   openssl genpkey -algorithm RSA -pkeyopt "rsa_keygen_bits:${RSA_BITS}" -out "${OUT_DIR}/offutt/update-payload-key.pem" >/dev/null 2>&1
   openssl pkey -in "${OUT_DIR}/offutt/update-payload-key.pem" -pubout -out "${OUT_DIR}/offutt/update-payload-key.pub.pem" >/dev/null 2>&1
   if openssl genpkey -algorithm ML-DSA-87 -out "${OUT_DIR}/offutt/offutt-mldsa87.key" >/dev/null 2>&1; then
@@ -176,14 +211,16 @@ else
   fi
 fi
 
-chmod 0600 "${OUT_DIR}/offutt/offutt-ed25519.key" "${OUT_DIR}/offutt/update-payload-key.pem"
-chmod 0644 "${OUT_DIR}/offutt/offutt-ed25519.pub" "${OUT_DIR}/offutt/update-payload-key.pub.pem"
-if [[ -f "${OUT_DIR}/offutt/offutt-mldsa87.key" ]]; then
-  chmod 0600 "${OUT_DIR}/offutt/offutt-mldsa87.key"
-fi
-if [[ -f "${OUT_DIR}/offutt/offutt-mldsa87.pub" ]]; then
-  chmod 0644 "${OUT_DIR}/offutt/offutt-mldsa87.pub"
-fi
+for priv in "${OUT_DIR}/offutt/offutt-ed25519.key" "${OUT_DIR}/offutt/offutt-p384.key" "${OUT_DIR}/offutt/offutt-mldsa87.key" "${OUT_DIR}/offutt/update-payload-key.pem"; do
+  if [[ -f "${priv}" ]]; then
+    chmod 0600 "${priv}"
+  fi
+done
+for pub in "${OUT_DIR}/offutt/offutt-ed25519.pub" "${OUT_DIR}/offutt/offutt-p384.pub" "${OUT_DIR}/offutt/offutt-mldsa87.pub" "${OUT_DIR}/offutt/update-payload-key.pub.pem"; do
+  if [[ -f "${pub}" ]]; then
+    chmod 0644 "${pub}"
+  fi
+done
 
 uefi_exts="key,crt,der"
 if [[ "${UEFI_AUTH_GENERATED}" -eq 1 ]]; then
@@ -192,13 +229,20 @@ elif [[ "${UEFI_ESL_GENERATED}" -eq 1 ]]; then
   uefi_exts="key,crt,der,esl"
 fi
 
+offutt_keys_desc=""
+for k in offutt-ed25519.key offutt-p384.key offutt-mldsa87.key update-payload-key.pem; do
+  if [[ -f "${OUT_DIR}/offutt/${k}" ]]; then
+    offutt_keys_desc="${offutt_keys_desc:+${offutt_keys_desc},}${k}"
+  fi
+done
+
 echo "Generated TitaniumOS key hierarchy in: ${OUT_DIR}"
 echo "  UEFI Secure Boot : ${OUT_DIR}/uefi/{PK,KEK,db}.{${uefi_exts}} (RSA-${RSA_BITS})"
 echo "  vboot keys       : ${OUT_DIR}/vboot/{root_key,recovery_key}.pem (RSA-${VBOOT_ROOT_BITS}, SHA-512), kernel_data_key.pem (RSA-${RSA_BITS}, SHA-512)"
 echo "  Release SSH key  : ${OUT_DIR}/release/{id_ecdsa,id_ecdsa.pub,allowed_signers} (ECDSA P-521)"
 if [[ -f "${OUT_DIR}/offutt/offutt-mldsa87.key" ]]; then
-  echo "  Offutt keys      : ${OUT_DIR}/offutt/{offutt-ed25519.key,offutt-mldsa87.key,update-payload-key.pem} (Ed25519 + ML-DSA-87 + RSA-${RSA_BITS})"
+  echo "  Offutt keys      : ${OUT_DIR}/offutt/{${offutt_keys_desc}} (profile=${OFFUTT_PROFILE}, RSA-${RSA_BITS})"
 else
-  echo "  Offutt keys      : ${OUT_DIR}/offutt/{offutt-ed25519.key,update-payload-key.pem} (ML-DSA-87 skipped; re-run with --offutt-ctl)"
+  echo "  Offutt keys      : ${OUT_DIR}/offutt/{${offutt_keys_desc}} (profile=${OFFUTT_PROFILE}, ML-DSA-87 skipped; re-run with --offutt-ctl)"
 fi
 echo "Keep private keys (*.key, *.pem, id_ecdsa) offline; run scripts/encrypt-keys.sh to protect keys at rest."

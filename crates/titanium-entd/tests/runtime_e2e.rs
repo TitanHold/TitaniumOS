@@ -7,6 +7,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use fips204::ml_dsa_87;
 use fips204::traits::{KeyGen, SerDes, Signer as MlDsaSigner};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SanType};
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, KeyPair as RingKeyPair, ECDSA_P384_SHA384_FIXED_SIGNING};
 use rustls::pki_types::PrivateKeyDer;
 use rustls::{ServerConfig, StreamOwned};
 use serde_json::{json, Value};
@@ -18,11 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use titanium_entd::config::{DaemonConfig, DaemonState, ManagementMode};
 use titanium_entd::envelope::{
-    ed25519_key_id, envelope_signing_message, mldsa87_key_id, ActionParams, ActionPayload,
-    AuthPolicy, DohMode, LifecycleAction, NetworkOncPolicy, OffuttPolicy, PolicyPayload,
-    SessionMode, SignedActionEnvelope, SignedPolicyEnvelope, TelemetryPolicy, TelemetryTier,
-    TunnelMode, TunnelPolicy, Wifi8021xPolicy, ACTION_MLDSA_CONTEXT, ACTION_SCHEMA,
-    POLICY_MLDSA_CONTEXT, POLICY_SCHEMA,
+    ed25519_key_id, envelope_signing_message, mldsa87_key_id, p384_key_id, ActionParams,
+    ActionPayload, AuthPolicy, DohMode, LifecycleAction, NetworkOncPolicy, OffuttPolicy,
+    PolicyPayload, SessionMode, SignedActionEnvelope, SignedPolicyEnvelope, SigningProfile,
+    TelemetryPolicy, TelemetryTier, TunnelMode, TunnelPolicy, Wifi8021xPolicy,
+    ACTION_MLDSA_CONTEXT, ACTION_SCHEMA, P384_PUBKEY_SEC1_LEN, POLICY_MLDSA_CONTEXT, POLICY_SCHEMA,
 };
 use titanium_entd::fetcher::cert_sha256;
 use titanium_entd::ipc::{RuntimePaths, SpoolActionExecutor};
@@ -132,9 +134,12 @@ fn runtime_sync_once_fetches_verifies_emits_dropins_acks_and_ships_syslog() {
     let p_msg = envelope_signing_message(&policy_payload).unwrap();
     let policy_env = SignedPolicyEnvelope {
         payload: policy_payload,
-        key_id: ed25519_key_id(&org_ed_vk),
+        signing_profile: None,
+        key_id: Some(ed25519_key_id(&org_ed_vk)),
+        p384_key_id: None,
         pqc_key_id: mldsa87_key_id(&org_ml_pk),
-        signature_ed25519_b64: BASE64.encode(org_ed_sk.sign(&p_msg).to_bytes()),
+        signature_ed25519_b64: Some(BASE64.encode(org_ed_sk.sign(&p_msg).to_bytes())),
+        signature_p384_b64: None,
         signature_ml_dsa_87_b64: BASE64
             .encode(org_ml_sk.try_sign(&p_msg, POLICY_MLDSA_CONTEXT).unwrap()),
     };
@@ -156,9 +161,12 @@ fn runtime_sync_once_fetches_verifies_emits_dropins_acks_and_ships_syslog() {
     let a_msg = envelope_signing_message(&action_payload).unwrap();
     let action_env = SignedActionEnvelope {
         payload: action_payload,
-        key_id: ed25519_key_id(&org_ed_vk),
+        signing_profile: None,
+        key_id: Some(ed25519_key_id(&org_ed_vk)),
+        p384_key_id: None,
         pqc_key_id: mldsa87_key_id(&org_ml_pk),
-        signature_ed25519_b64: BASE64.encode(org_ed_sk.sign(&a_msg).to_bytes()),
+        signature_ed25519_b64: Some(BASE64.encode(org_ed_sk.sign(&a_msg).to_bytes())),
+        signature_p384_b64: None,
         signature_ml_dsa_87_b64: BASE64
             .encode(org_ml_sk.try_sign(&a_msg, ACTION_MLDSA_CONTEXT).unwrap()),
     };
@@ -318,6 +326,241 @@ fn runtime_sync_once_fetches_verifies_emits_dropins_acks_and_ships_syslog() {
     assert!(frames[1].contains("HEALTH"));
     assert_eq!(acked_bodies.lock().unwrap().len(), 1);
     assert!(acked_bodies.lock().unwrap()[0].contains("titanium-receipt-v1"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runtime_sync_once_supports_hybrid_p384_mldsa87_and_pure_mldsa87_profiles() {
+    let dir = std::env::temp_dir().join(format!("tios-runtime-p384-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    let run_dir = dir.join("run");
+    let usb_path = dir.join("usbguard/90-enterprise.conf");
+    fs::create_dir_all(&state_dir).unwrap();
+    let paths = RuntimePaths::from_roots(&state_dir, &run_dir, usb_path);
+
+    let (ca_pem, ca_pin, server_cfg) = make_tls_server();
+    let rng = SystemRandom::new();
+    let org_p384_pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng).unwrap();
+    let org_p384_kp = EcdsaKeyPair::from_pkcs8(
+        &ECDSA_P384_SHA384_FIXED_SIGNING,
+        org_p384_pkcs8.as_ref(),
+        &rng,
+    )
+    .unwrap();
+    let org_p384_pk: [u8; P384_PUBKEY_SEC1_LEN] =
+        org_p384_kp.public_key().as_ref().try_into().unwrap();
+    let dev_p384_pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng).unwrap();
+    let (org_ml_pk, org_ml_sk) = ml_dsa_87::KG::try_keygen().expect("ml-dsa-87 keygen");
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 31, 12, 0, 0).unwrap();
+    let ek = "d".repeat(64);
+
+    let mut browser_policy = BTreeMap::new();
+    browser_policy.insert("BookmarkBarEnabled".into(), json!(true));
+    let policy_payload = PolicyPayload {
+        schema: POLICY_SCHEMA.into(),
+        org_id: "corp.example".into(),
+        scope: "org_default".into(),
+        policy_epoch: 9,
+        issued_at: now - Duration::seconds(60),
+        expires_at: now + Duration::hours(24),
+        auth: AuthPolicy {
+            session_modes_allowed: vec![SessionMode::Persistent],
+            offline_lease_ttl_hours: 48,
+            min_password_length: 14,
+            allow_pin_unlock: true,
+            pin_min_length: 6,
+            idle_lock_seconds: 300,
+            kiosk_pwa: None,
+        },
+        network_onc: NetworkOncPolicy {
+            org_ca_pem_b64: Some(BASE64.encode(ca_pem.as_bytes())),
+            doh_mode: DohMode::Secure,
+            doh_templates: Some("https://dns.quad9.net/dns-query".into()),
+            wifi_8021x: None,
+            tunnel: TunnelPolicy {
+                mode: TunnelMode::None,
+                warp_org: None,
+                wireguard_endpoint: None,
+            },
+            allowed_enterprise_cidrs: vec!["10.20.0.10/32".into()],
+        },
+        browser_policy,
+        usbguard_allowlist_rules: vec![],
+        offutt: OffuttPolicy {
+            mirror_url: None,
+            channel: "stable".into(),
+            target_version_prefix: None,
+            min_allowed_version: Some("2026.12.31.1".into()),
+            scatter_max_days: 1,
+            maintenance_window_utc: None,
+        },
+        telemetry: TelemetryPolicy {
+            tier: TelemetryTier::None,
+            heartbeat_interval_seconds: 900,
+            syslog_tls_enabled: false,
+        },
+    };
+    let p_msg = envelope_signing_message(&policy_payload).unwrap();
+    let policy_env = SignedPolicyEnvelope {
+        payload: policy_payload,
+        signing_profile: Some(SigningProfile::HybridP384MlDsa87),
+        key_id: None,
+        p384_key_id: Some(p384_key_id(&org_p384_pk)),
+        pqc_key_id: mldsa87_key_id(&org_ml_pk),
+        signature_ed25519_b64: None,
+        signature_p384_b64: Some(BASE64.encode(org_p384_kp.sign(&rng, &p_msg).unwrap().as_ref())),
+        signature_ml_dsa_87_b64: BASE64
+            .encode(org_ml_sk.try_sign(&p_msg, POLICY_MLDSA_CONTEXT).unwrap()),
+    };
+    let policy_body = serde_json::to_vec(&policy_env).unwrap();
+
+    // PureMlDsa87 action envelope (no Ed25519 or P-384 org signatures).
+    let action_payload = ActionPayload {
+        schema: ACTION_SCHEMA.into(),
+        org_id: "corp.example".into(),
+        action_id: "act-p384-e2e-1".into(),
+        target_device_id: "d-p384-e2e".into(),
+        tpm_ek_sha256: ek.clone(),
+        action_seq: 1,
+        action: LifecycleAction::ForceOtaCheck,
+        params: ActionParams::default(),
+        issued_at: now - Duration::seconds(30),
+        expires_at: now + Duration::hours(1),
+    };
+    let a_msg = envelope_signing_message(&action_payload).unwrap();
+    let action_env = SignedActionEnvelope {
+        payload: action_payload,
+        signing_profile: Some(SigningProfile::PureMlDsa87),
+        key_id: None,
+        p384_key_id: None,
+        pqc_key_id: mldsa87_key_id(&org_ml_pk),
+        signature_ed25519_b64: None,
+        signature_p384_b64: None,
+        signature_ml_dsa_87_b64: BASE64
+            .encode(org_ml_sk.try_sign(&a_msg, ACTION_MLDSA_CONTEXT).unwrap()),
+    };
+    let action_body = serde_json::to_vec(&vec![action_env]).unwrap();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let acked_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let acked_clone = Arc::clone(&acked_bodies);
+    let http_cfg = Arc::clone(&server_cfg);
+    let http_thread = thread::spawn(move || {
+        for _ in 0..3 {
+            let (tcp, _) = http_listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(Arc::clone(&http_cfg)).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut buf = vec![0u8; 32 * 1024];
+            let n = tls.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp_body = if req.starts_with("GET /policy ") {
+                policy_body.clone()
+            } else if req.starts_with("GET /actions ") {
+                action_body.clone()
+            } else if req.starts_with("POST /v1/actions/act-p384-e2e-1/ack ") {
+                if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                    acked_clone.lock().unwrap().push(body.to_string());
+                }
+                b"{\"ok\":true}".to_vec()
+            } else {
+                b"{}".to_vec()
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            tls.write_all(hdr.as_bytes()).unwrap();
+            tls.write_all(&resp_body).unwrap();
+            tls.flush().unwrap();
+        }
+    });
+
+    let cfg = DaemonConfig {
+        management_mode: ManagementMode::SynologyTierA,
+        org_id: Some("corp.example".into()),
+        device_id: Some("d-p384-e2e".into()),
+        policy_url: Some(format!("https://127.0.0.1:{http_port}/policy")),
+        actions_url: Some(format!("https://127.0.0.1:{http_port}/actions")),
+        ack_base_url: Some(format!("https://127.0.0.1:{http_port}")),
+        syslog_tls_host: None,
+        org_tls_ca_pem_sha256: Some(ca_pin),
+        org_ed25519_key_id: None,
+        org_mldsa87_key_id: Some(mldsa87_key_id(&org_ml_pk)),
+    };
+    fs::write(
+        &paths.enrolled_config_path,
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    fs::write(&paths.org_ca_pem_path, ca_pem).unwrap();
+    // Provision ONLY org-p384.pub, org-mldsa87.pub, and device-p384.key (no Ed25519 keys on disk).
+    fs::write(
+        paths.org_ed25519_pub_path.with_file_name("org-p384.pub"),
+        BASE64.encode(org_p384_pk),
+    )
+    .unwrap();
+    fs::write(
+        &paths.org_mldsa87_pub_path,
+        BASE64.encode(org_ml_pk.clone().into_bytes()),
+    )
+    .unwrap();
+    fs::write(
+        paths
+            .device_ed25519_key_path
+            .with_file_name("device-p384.key"),
+        BASE64.encode(dev_p384_pkcs8.as_ref()),
+    )
+    .unwrap();
+    DaemonState {
+        org_id: Some("corp.example".into()),
+        device_id: Some("d-p384-e2e".into()),
+        tpm_ek_sha256: Some(ek),
+        last_enroll_epoch: 1,
+        last_policy_epoch: 0,
+        last_action_seq: 0,
+        ..DaemonState::default()
+    }
+    .save_atomic(&paths.state_path)
+    .unwrap();
+
+    let mut executor = SpoolActionExecutor::new(paths.action_spool_dir.clone());
+    let report = sync_once(
+        &paths,
+        &SubjectContext {
+            device_id: "d-p384-e2e".into(),
+            ..SubjectContext::default()
+        },
+        &mut executor,
+        now,
+        "2026.12.31.1",
+        "wks-p384",
+    )
+    .expect("sync_once with P-384 and PureMlDsa87 must succeed");
+
+    assert_eq!(
+        report,
+        SyncReport::Managed {
+            org_id: "corp.example".into(),
+            policy_epoch: 9,
+            floor_violations: 0,
+            actions_executed: 1,
+            receipts_acked: 1,
+            syslog_sent: 0,
+            mirror_active: false,
+        }
+    );
+
+    http_thread.join().unwrap();
+    let acks = acked_bodies.lock().unwrap();
+    assert_eq!(acks.len(), 1);
+    assert!(acks[0].contains("device_signature_p384_b64"));
+    assert!(!acks[0].contains("device_signature_ed25519_b64"));
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -141,11 +141,12 @@ diff --git a/update_engine/common/platform_constants.h b/update_engine/common/pl
 index febed4ed..f454a822 100644
 --- a/update_engine/common/platform_constants.h
 +++ b/update_engine/common/platform_constants.h
-@@ -25,6 +25,9 @@ extern const char kOmahaPlatformName[];
+@@ -25,6 +25,10 @@ extern const char kOmahaPlatformName[];
  // is used to sign the contents of the payload binary file: the manifest and the
  // whole payload.
  extern const char kUpdatePayloadPublicKeyPath[];
 +extern const char kOffuttCatalogEd25519KeyPath[];
++extern const char kOffuttCatalogP384KeyPath[];
 +extern const char kOffuttCatalogMlDsa87KeyPath[];
 +extern const char kTitaniumOsDefaultAppId[];
  
@@ -213,17 +214,20 @@ diff --git a/update_engine/cros/omaha_parser_data.cc b/update_engine/cros/omaha_
 index 6b97aef4..4b530472 100644
 --- a/update_engine/cros/omaha_parser_data.cc
 +++ b/update_engine/cros/omaha_parser_data.cc
-@@ -68,6 +68,14 @@ const char kAttrPollInterval[] = "PollInterval";
+@@ -68,6 +68,17 @@ const char kAttrPollInterval[] = "PollInterval";
  const char kAttrPowerwash[] = "Powerwash";
  const char kAttrPrompt[] = "Prompt";
  const char kAttrPublicKeyRsa[] = "PublicKeyRsa";
 +const char kAttrActionSha256[] = "sha256";
 +const char kAttrOffuttSha512[] = "OffuttSha512";
++const char kAttrOffuttProfile[] = "OffuttProfile";
 +const char kAttrOffuttSignatureEd25519[] = "OffuttSignatureEd25519";
++const char kAttrOffuttSignatureP384[] = "OffuttSignatureP384";
 +const char kAttrOffuttSignatureMlDsa87[] = "OffuttSignatureMlDsa87";
 +const char kAttrOffuttEpoch[] = "OffuttEpoch";
 +const char kAttrOffuttExpires[] = "OffuttExpires";
 +const char kAttrOffuttFreshnessEd25519[] = "OffuttFreshnessEd25519";
++const char kAttrOffuttFreshnessP384[] = "OffuttFreshnessP384";
 +const char kAttrOffuttFreshnessMlDsa87[] = "OffuttFreshnessMlDsa87";
  // Deprecated: "sha256"; Although we still need to pass it from the server for
  // backward compatibility.
@@ -232,39 +236,45 @@ diff --git a/update_engine/cros/omaha_parser_data.h b/update_engine/cros/omaha_p
 index 63a354a8..9cbc9d64 100644
 --- a/update_engine/cros/omaha_parser_data.h
 +++ b/update_engine/cros/omaha_parser_data.h
-@@ -65,6 +65,14 @@ extern const char kAttrPollInterval[];
+@@ -65,6 +65,17 @@ extern const char kAttrPollInterval[];
  extern const char kAttrPowerwash[];
  extern const char kAttrPrompt[];
  extern const char kAttrPublicKeyRsa[];
 +extern const char kAttrActionSha256[];
 +extern const char kAttrOffuttSha512[];
++extern const char kAttrOffuttProfile[];
 +extern const char kAttrOffuttSignatureEd25519[];
++extern const char kAttrOffuttSignatureP384[];
 +extern const char kAttrOffuttSignatureMlDsa87[];
 +extern const char kAttrOffuttEpoch[];
 +extern const char kAttrOffuttExpires[];
 +extern const char kAttrOffuttFreshnessEd25519[];
++extern const char kAttrOffuttFreshnessP384[];
 +extern const char kAttrOffuttFreshnessMlDsa87[];
  // |postinstall| values.
  extern const char kValPostInstall[];
  extern const char kValNoUpdate[];
-@@ -106,6 +114,10 @@ struct OmahaParserData {
+@@ -106,6 +117,12 @@ struct OmahaParserData {
        std::string disable_market_segment;
        std::string invalidate_last_update;
        std::string no_update_reason;
++      std::string offutt_profile;
 +      std::string offutt_epoch;
 +      std::string offutt_expires;
 +      std::string offutt_freshness_ed25519;
++      std::string offutt_freshness_p384;
 +      std::string offutt_freshness_mldsa87;
      } updatecheck;
  
      struct PostInstallAction {
-@@ -125,6 +137,10 @@ struct OmahaParserData {
+@@ -125,6 +142,11 @@ struct OmahaParserData {
        std::string powerwash_required;
        std::string disable_hash_checks;
        std::string disable_repeated_updates;
 +      std::string sha256;
 +      std::string offutt_sha512;
 +      std::string offutt_signature_ed25519;
++      std::string offutt_signature_p384;
 +      std::string offutt_signature_mldsa87;
      };
      std::optional<PostInstallAction> postinstall_action;
@@ -273,24 +283,27 @@ diff --git a/update_engine/cros/omaha_parser_xml.cc b/update_engine/cros/omaha_p
 index 50746d4f..1788b836 100644
 --- a/update_engine/cros/omaha_parser_xml.cc
 +++ b/update_engine/cros/omaha_parser_xml.cc
-@@ -101,6 +101,10 @@ void OmahaParserXml::ParserHandlerStart(void* user_data,
+@@ -101,6 +101,12 @@ void OmahaParserXml::ParserHandlerStart(void* user_data,
          .disable_market_segment = attrs[kAttrDisableMarketSegment],
          .invalidate_last_update = attrs[kAttrInvalidateLastUpdate],
          .no_update_reason = attrs[kAttrNoUpdateReason],
++        .offutt_profile = attrs[kAttrOffuttProfile],
 +        .offutt_epoch = attrs[kAttrOffuttEpoch],
 +        .offutt_expires = attrs[kAttrOffuttExpires],
 +        .offutt_freshness_ed25519 = attrs[kAttrOffuttFreshnessEd25519],
++        .offutt_freshness_p384 = attrs[kAttrOffuttFreshnessP384],
 +        .offutt_freshness_mldsa87 = attrs[kAttrOffuttFreshnessMlDsa87],
      };
    } else if (parser->current_path_ == "/response/app/updatecheck/urls/url") {
      data->apps.back().urls.push_back({.codebase = attrs[kAttrCodeBase]});
-@@ -141,6 +145,10 @@ void OmahaParserXml::ParserHandlerStart(void* user_data,
+@@ -141,6 +147,11 @@ void OmahaParserXml::ParserHandlerStart(void* user_data,
            .powerwash_required = attrs[kAttrPowerwash],
            .disable_hash_checks = attrs[kAttrDisableHashChecks],
            .disable_repeated_updates = attrs[kAttrDisableRepeatedUpdates],
 +          .sha256 = attrs[kAttrActionSha256],
 +          .offutt_sha512 = attrs[kAttrOffuttSha512],
 +          .offutt_signature_ed25519 = attrs[kAttrOffuttSignatureEd25519],
++          .offutt_signature_p384 = attrs[kAttrOffuttSignatureP384],
 +          .offutt_signature_mldsa87 = attrs[kAttrOffuttSignatureMlDsa87],
        };
        data->apps.back().postinstall_action = std::move(action);
@@ -299,7 +312,7 @@ diff --git a/update_engine/cros/omaha_request_action.cc b/update_engine/cros/oma
 index 07674e89..6975f8bc 100644
 --- a/update_engine/cros/omaha_request_action.cc
 +++ b/update_engine/cros/omaha_request_action.cc
-@@ -6,18 +6,36 @@
+@@ -6,18 +6,38 @@
  
  #include <inttypes.h>
  
@@ -320,7 +333,9 @@ index 07674e89..6975f8bc 100644
 +#include <base/base64.h>
  #include <base/files/file_util.h>
 +#include <openssl/bio.h>
++#include <openssl/bn.h>
 +#include <openssl/core_names.h>
++#include <openssl/ecdsa.h>
 +#include <openssl/evp.h>
 +#include <openssl/pem.h>
 +#if !defined(OPENSSL_VERSION_NUMBER) || (OPENSSL_VERSION_NUMBER < 0x30500000L)
@@ -336,7 +351,7 @@ index 07674e89..6975f8bc 100644
  #include <base/strings/stringprintf.h>
  #include <base/time/time.h>
  #include <brillo/key_value_store.h>
-@@ -252,6 +269,20 @@ void OmahaRequestAction::PerformAction() {
+@@ -252,6 +272,43 @@ void OmahaRequestAction::PerformAction() {
    // Set X-Goog-Update headers.
    auto* system_state = SystemState::Get();
    const auto* params = system_state->request_params();
@@ -351,13 +366,36 @@ index 07674e89..6975f8bc 100644
 +    return;
 +  }
 +  if (require_pqc_hybrid_sig_) {
++    std::string pqc_header = "ed25519+mldsa87";
++    brillo::KeyValueStore pqc_conf;
++    std::string profile_val;
++    if (pqc_conf.Load(base::FilePath("/etc/titaniumos/update_engine.conf")) &&
++        pqc_conf.GetString("OFFUTT_SIGNING_PROFILE", &profile_val) &&
++        !profile_val.empty()) {
++      const std::string trimmed(
++          base::TrimWhitespaceASCII(profile_val, base::TRIM_ALL));
++      if (trimmed == "hybrid_ed25519_mldsa87" ||
++          trimmed == "ed25519+mldsa87") {
++        pqc_header = "ed25519+mldsa87";
++      } else if (trimmed == "hybrid_p384_mldsa87" ||
++                 trimmed == "ecdsa-p384+mldsa87") {
++        pqc_header = "ecdsa-p384+mldsa87";
++      } else if (trimmed == "pure_mldsa87" || trimmed == "mldsa87") {
++        pqc_header = "mldsa87";
++      } else {
++        LOG(ERROR) << "Refusing Offutt update check: invalid OFFUTT_SIGNING_PROFILE '"
++                   << trimmed << "'.";
++        processor_->ActionComplete(this, ErrorCode::kOmahaRequestError);
++        return;
++      }
++    }
 +    http_fetcher_->SetHeader("X-TitaniumOS-Offutt", "1");
-+    http_fetcher_->SetHeader("X-TitaniumOS-PQC", "ed25519+mldsa87");
++    http_fetcher_->SetHeader("X-TitaniumOS-PQC", pqc_header);
 +  }
    auto* update_attempter = system_state->update_attempter();
    bool interactive = params->interactive() || !update_attempter->IsUpdating();
    http_fetcher_->SetHeader(kXGoogleUpdateInteractivity,
-@@ -365,6 +396,9 @@ bool OmahaRequestAction::ParsePackage(OmahaParserData::App* app,
+@@ -365,6 +422,9 @@ bool OmahaRequestAction::ParsePackage(OmahaParserData::App* app,
      }
  
      out_package.fp = package.fp;
@@ -367,7 +405,7 @@ index 07674e89..6975f8bc 100644
  
      if (i < app->postinstall_action->is_delta_payloads.size()) {
        out_package.is_delta =
-@@ -490,6 +524,637 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
+@@ -490,6 +550,827 @@ void OmahaRequestAction::PersistDisableMarketSegment(const string& value) {
    }
  }
  
@@ -392,8 +430,16 @@ index 07674e89..6975f8bc 100644
 +// Maximum allowed freshness window (30 days), matching Offutt MAX_CATALOG_TTL_SECS.
 +constexpr int64_t kOffuttMaxCatalogTtlSecs = 30LL * 86400LL;
 +constexpr size_t kOffuttMaxFieldBytes = 255;
++constexpr size_t kP384CoordBytes = 48;
++constexpr size_t kP384SignatureBytes = 96;
 +constexpr size_t kMlDsa87PublicKeyBytes = 2592;
 +constexpr size_t kMlDsa87SignatureBytes = 4627;
++
++enum class OffuttSigningProfile {
++  kHybridEd25519MlDsa87,
++  kHybridP384MlDsa87,
++  kPureMlDsa87,
++};
 +
 +using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 +using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
@@ -401,6 +447,7 @@ index 07674e89..6975f8bc 100644
 +    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
 +using EvpSignaturePtr =
 +    std::unique_ptr<EVP_SIGNATURE, decltype(&EVP_SIGNATURE_free)>;
++using EcdsaSigPtr = std::unique_ptr<ECDSA_SIG, decltype(&ECDSA_SIG_free)>;
 +using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
 +
 +bool IsValidMirrorAuthority(const std::string& authority) {
@@ -545,7 +592,7 @@ index 07674e89..6975f8bc 100644
 +}
 +
 +bool ShouldRequireOffuttPqc() {
-+  // Fail closed: require hybrid Ed25519 + ML-DSA-87 verification unless
++  // Fail closed: require hybrid/pure PQC verification unless
 +  // /etc/titaniumos/update_engine.conf explicitly sets REQUIRE_PQC_HYBRID_SIG=false.
 +  bool require_pqc = true;
 +  brillo::KeyValueStore store;
@@ -556,6 +603,60 @@ index 07674e89..6975f8bc 100644
 +    }
 +  }
 +  return require_pqc;
++}
++
++bool ParseOffuttSigningProfile(const std::string& raw,
++                               OffuttSigningProfile* out) {
++  const std::string trimmed(base::TrimWhitespaceASCII(raw, base::TRIM_ALL));
++  if (trimmed == "hybrid_ed25519_mldsa87" || trimmed == "ed25519+mldsa87") {
++    *out = OffuttSigningProfile::kHybridEd25519MlDsa87;
++    return true;
++  }
++  if (trimmed == "hybrid_p384_mldsa87" || trimmed == "ecdsa-p384+mldsa87") {
++    *out = OffuttSigningProfile::kHybridP384MlDsa87;
++    return true;
++  }
++  if (trimmed == "pure_mldsa87" || trimmed == "mldsa87") {
++    *out = OffuttSigningProfile::kPureMlDsa87;
++    return true;
++  }
++  return false;
++}
++
++bool ResolveOffuttSigningProfile(OffuttSigningProfile* out) {
++  *out = OffuttSigningProfile::kHybridEd25519MlDsa87;
++  brillo::KeyValueStore store;
++  if (!store.Load(base::FilePath(kOffuttUpdateEngineConfPath))) {
++    return true;
++  }
++  std::string val;
++  if (!store.GetString("OFFUTT_SIGNING_PROFILE", &val) || val.empty()) {
++    return true;
++  }
++  return ParseOffuttSigningProfile(val, out);
++}
++
++const char* OffuttProfileHeaderValue(OffuttSigningProfile profile) {
++  switch (profile) {
++    case OffuttSigningProfile::kHybridEd25519MlDsa87:
++      return "ed25519+mldsa87";
++    case OffuttSigningProfile::kHybridP384MlDsa87:
++      return "ecdsa-p384+mldsa87";
++    case OffuttSigningProfile::kPureMlDsa87:
++      return "mldsa87";
++  }
++  return "ed25519+mldsa87";
++}
++
++std::string GetOffuttConfStringOrDefault(const char* key,
++                                         const char* default_val) {
++  brillo::KeyValueStore store;
++  std::string val;
++  if (store.Load(base::FilePath(kOffuttUpdateEngineConfPath)) &&
++      store.GetString(key, &val) && !val.empty()) {
++    return val;
++  }
++  return std::string(default_val);
 +}
 +
 +EvpPkeyPtr LoadSpkiPemKey(const std::string& pem) {
@@ -681,27 +782,56 @@ index 07674e89..6975f8bc 100644
 +  return 0;
 +}
 +
-+bool LoadOffuttPinnedKeys(EvpPkeyPtr* ed_out, EvpPkeyPtr* ml_out) {
-+  std::string ed_pem, ml_pem;
-+  if (!base::ReadFileToString(
-+          base::FilePath(constants::kOffuttCatalogEd25519KeyPath), &ed_pem) ||
-+      !base::ReadFileToString(
-+          base::FilePath(constants::kOffuttCatalogMlDsa87KeyPath), &ml_pem)) {
-+    LOG(ERROR) << "Offutt verification failed: pinned public keys missing.";
++bool LoadOffuttPinnedKeys(OffuttSigningProfile profile,
++                          EvpPkeyPtr* ed_out,
++                          EvpPkeyPtr* p384_out,
++                          EvpPkeyPtr* ml_out) {
++  const std::string ml_path = GetOffuttConfStringOrDefault(
++      "OFFUTT_MLDSA87_PUBKEY_PATH", constants::kOffuttCatalogMlDsa87KeyPath);
++  std::string ml_pem;
++  if (!base::ReadFileToString(base::FilePath(ml_path), &ml_pem)) {
++    LOG(ERROR) << "Offutt verification failed: pinned ML-DSA-87 public key missing.";
 +    return false;
 +  }
-+  EvpPkeyPtr ed_pkey = LoadSpkiPemKey(ed_pem);
 +  EvpPkeyPtr ml_pkey = LoadMlDsa87PubKey(ml_pem);
-+  if (!ed_pkey || !ml_pkey) {
-+    LOG(ERROR) << "Offutt verification failed: unable to parse pinned public keys.";
++  if (!ml_pkey || !(EVP_PKEY_is_a(ml_pkey.get(), "ML-DSA-87") == 1)) {
++    LOG(ERROR) << "Offutt verification failed: invalid pinned ML-DSA-87 public key.";
 +    return false;
 +  }
-+  if (!(EVP_PKEY_is_a(ed_pkey.get(), "ED25519") == 1 &&
-+        EVP_PKEY_is_a(ml_pkey.get(), "ML-DSA-87") == 1)) {
-+    LOG(ERROR) << "Offutt verification failed: unexpected pinned public key type.";
-+    return false;
++
++  EvpPkeyPtr ed_pkey(nullptr, &EVP_PKEY_free);
++  EvpPkeyPtr p384_pkey(nullptr, &EVP_PKEY_free);
++  if (profile == OffuttSigningProfile::kHybridEd25519MlDsa87) {
++    const std::string ed_path = GetOffuttConfStringOrDefault(
++        "OFFUTT_ED25519_PUBKEY_PATH", constants::kOffuttCatalogEd25519KeyPath);
++    std::string ed_pem;
++    if (!base::ReadFileToString(base::FilePath(ed_path), &ed_pem)) {
++      LOG(ERROR) << "Offutt verification failed: pinned Ed25519 public key missing.";
++      return false;
++    }
++    ed_pkey = LoadSpkiPemKey(ed_pem);
++    if (!ed_pkey || !(EVP_PKEY_is_a(ed_pkey.get(), "ED25519") == 1)) {
++      LOG(ERROR) << "Offutt verification failed: unexpected pinned Ed25519 public key type.";
++      return false;
++    }
++  } else if (profile == OffuttSigningProfile::kHybridP384MlDsa87) {
++    const std::string p384_path = GetOffuttConfStringOrDefault(
++        "OFFUTT_P384_PUBKEY_PATH", constants::kOffuttCatalogP384KeyPath);
++    std::string p384_pem;
++    if (!base::ReadFileToString(base::FilePath(p384_path), &p384_pem)) {
++      LOG(ERROR) << "Offutt verification failed: pinned P-384 public key missing.";
++      return false;
++    }
++    p384_pkey = LoadSpkiPemKey(p384_pem);
++    if (!p384_pkey || EVP_PKEY_is_a(p384_pkey.get(), "EC") != 1 ||
++        EVP_PKEY_bits(p384_pkey.get()) != 384) {
++      LOG(ERROR) << "Offutt verification failed: unexpected pinned P-384 public key type.";
++      return false;
++    }
 +  }
++
 +  *ed_out = std::move(ed_pkey);
++  *p384_out = std::move(p384_pkey);
 +  *ml_out = std::move(ml_pkey);
 +  return true;
 +}
@@ -716,6 +846,44 @@ index 07674e89..6975f8bc 100644
 +         EVP_DigestVerify(ctx.get(),
 +                          reinterpret_cast<const uint8_t*>(sig.data()),
 +                          sig.size(),
++                          reinterpret_cast<const uint8_t*>(msg.data()),
++                          msg.size()) == 1;
++}
++
++bool VerifyOffuttP384(EVP_PKEY* pkey,
++                      const std::string& sig_raw,
++                      const std::string& msg) {
++  if (sig_raw.size() != kP384SignatureBytes) {
++    return false;
++  }
++  EcdsaSigPtr ecdsa_sig(ECDSA_SIG_new(), &ECDSA_SIG_free);
++  if (!ecdsa_sig) {
++    return false;
++  }
++  BIGNUM* r = BN_bin2bn(reinterpret_cast<const uint8_t*>(sig_raw.data()),
++                        kP384CoordBytes, nullptr);
++  BIGNUM* s = BN_bin2bn(
++      reinterpret_cast<const uint8_t*>(sig_raw.data() + kP384CoordBytes),
++      kP384CoordBytes, nullptr);
++  if (!r || !s || ECDSA_SIG_set0(ecdsa_sig.get(), r, s) != 1) {
++    BN_free(r);
++    BN_free(s);
++    return false;
++  }
++  int der_len = i2d_ECDSA_SIG(ecdsa_sig.get(), nullptr);
++  if (der_len <= 0) {
++    return false;
++  }
++  std::vector<uint8_t> der(static_cast<size_t>(der_len));
++  uint8_t* p = der.data();
++  if (i2d_ECDSA_SIG(ecdsa_sig.get(), &p) != der_len) {
++    return false;
++  }
++  EvpMdCtxPtr ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
++  return ctx &&
++         EVP_DigestVerifyInit(ctx.get(), nullptr, EVP_sha384(), nullptr,
++                              pkey) == 1 &&
++         EVP_DigestVerify(ctx.get(), der.data(), der.size(),
 +                          reinterpret_cast<const uint8_t*>(msg.data()),
 +                          msg.size()) == 1;
 +}
@@ -742,13 +910,34 @@ index 07674e89..6975f8bc 100644
 +                         msg.size()) == 1;
 +}
 +
-+bool DecodeOffuttSignatures(const std::string& ed_b64,
-+                            const std::string& ml_b64,
-+                            std::string* ed_sig,
-+                            std::string* ml_sig) {
-+  return base::Base64Decode(ed_b64, ed_sig) && ed_sig->size() == 64 &&
-+         base::Base64Decode(ml_b64, ml_sig) &&
-+         ml_sig->size() == kMlDsa87SignatureBytes;
++bool DecodeOffuttProfileSignatures(OffuttSigningProfile profile,
++                                   const std::string& ed_b64,
++                                   const std::string& p384_b64,
++                                   const std::string& ml_b64,
++                                   std::string* ed_sig,
++                                   std::string* p384_sig,
++                                   std::string* ml_sig) {
++  if (!base::Base64Decode(ml_b64, ml_sig) ||
++      ml_sig->size() != kMlDsa87SignatureBytes) {
++    return false;
++  }
++  switch (profile) {
++    case OffuttSigningProfile::kHybridEd25519MlDsa87:
++      if (!p384_b64.empty() || !base::Base64Decode(ed_b64, ed_sig) ||
++          ed_sig->size() != 64) {
++        return false;
++      }
++      return true;
++    case OffuttSigningProfile::kHybridP384MlDsa87:
++      if (!ed_b64.empty() || !base::Base64Decode(p384_b64, p384_sig) ||
++          p384_sig->size() != kP384SignatureBytes) {
++        return false;
++      }
++      return true;
++    case OffuttSigningProfile::kPureMlDsa87:
++      return ed_b64.empty() && p384_b64.empty();
++  }
++  return false;
 +}
 +
 +// Verifies the offline-signed freshness statement that Offutt attaches to
@@ -766,7 +955,21 @@ index 07674e89..6975f8bc 100644
 +  if (!ShouldRequireOffuttPqc()) {
 +    return true;
 +  }
++  OffuttSigningProfile profile = OffuttSigningProfile::kHybridEd25519MlDsa87;
++  if (!ResolveOffuttSigningProfile(&profile)) {
++    LOG(ERROR) << "Offutt freshness verification failed: invalid OFFUTT_SIGNING_PROFILE.";
++    return false;
++  }
 +  const auto& uc = app.updatecheck;
++  if (!uc.offutt_profile.empty()) {
++    OffuttSigningProfile resp_profile = OffuttSigningProfile::kHybridEd25519MlDsa87;
++    if (!ParseOffuttSigningProfile(uc.offutt_profile, &resp_profile) ||
++        resp_profile != profile) {
++      LOG(ERROR) << "Offutt freshness verification failed: profile mismatch ('"
++                 << uc.offutt_profile << "').";
++      return false;
++    }
++  }
 +  uint64_t epoch = 0;
 +  int64_t expires_at = 0;
 +  if (!base::StringToUint64(uc.offutt_epoch, &epoch) ||
@@ -775,10 +978,10 @@ index 07674e89..6975f8bc 100644
 +               << "OffuttEpoch/OffuttExpires.";
 +    return false;
 +  }
-+  std::string ed_sig, ml_sig;
-+  if (!DecodeOffuttSignatures(uc.offutt_freshness_ed25519,
-+                              uc.offutt_freshness_mldsa87, &ed_sig,
-+                              &ml_sig)) {
++  std::string ed_sig, p384_sig, ml_sig;
++  if (!DecodeOffuttProfileSignatures(
++          profile, uc.offutt_freshness_ed25519, uc.offutt_freshness_p384,
++          uc.offutt_freshness_mldsa87, &ed_sig, &p384_sig, &ml_sig)) {
 +    LOG(ERROR) << "Offutt freshness verification failed: missing or malformed "
 +               << "freshness signatures.";
 +    return false;
@@ -794,14 +997,24 @@ index 07674e89..6975f8bc 100644
 +  AppendOffuttLe64(&msg, static_cast<uint64_t>(expires_at));
 +
 +  EvpPkeyPtr ed_pkey(nullptr, &EVP_PKEY_free);
++  EvpPkeyPtr p384_pkey(nullptr, &EVP_PKEY_free);
 +  EvpPkeyPtr ml_pkey(nullptr, &EVP_PKEY_free);
-+  if (!LoadOffuttPinnedKeys(&ed_pkey, &ml_pkey)) {
++  if (!LoadOffuttPinnedKeys(profile, &ed_pkey, &p384_pkey, &ml_pkey)) {
 +    return false;
 +  }
-+  if (!VerifyOffuttEd25519(ed_pkey.get(), ed_sig, msg) ||
-+      !VerifyOffuttMlDsa87(ml_pkey.get(), ml_sig, msg,
++  if (profile == OffuttSigningProfile::kHybridEd25519MlDsa87 &&
++      !VerifyOffuttEd25519(ed_pkey.get(), ed_sig, msg)) {
++    LOG(ERROR) << "Offutt Ed25519 freshness signature verification failed.";
++    return false;
++  }
++  if (profile == OffuttSigningProfile::kHybridP384MlDsa87 &&
++      !VerifyOffuttP384(p384_pkey.get(), p384_sig, msg)) {
++    LOG(ERROR) << "Offutt P-384 freshness signature verification failed.";
++    return false;
++  }
++  if (!VerifyOffuttMlDsa87(ml_pkey.get(), ml_sig, msg,
 +                           kOffuttFreshnessMldsaContext)) {
-+    LOG(ERROR) << "Offutt freshness signature verification failed.";
++    LOG(ERROR) << "Offutt ML-DSA-87 freshness signature verification failed.";
 +    return false;
 +  }
 +
@@ -866,25 +1079,29 @@ index 07674e89..6975f8bc 100644
 +  if (!ShouldRequireOffuttPqc()) {
 +    return true;
 +  }
++  OffuttSigningProfile profile = OffuttSigningProfile::kHybridEd25519MlDsa87;
++  if (!ResolveOffuttSigningProfile(&profile)) {
++    LOG(ERROR) << "Offutt PQC verification failed: invalid OFFUTT_SIGNING_PROFILE.";
++    return false;
++  }
 +  if (!app.postinstall_action.has_value() || app.packages.size() != 1) {
 +    LOG(ERROR) << "Offutt PQC verification failed: expected one postinstall "
 +               << "action and exactly one package.";
 +    return false;
 +  }
 +  const auto& action = *app.postinstall_action;
-+  if (action.offutt_sha512.empty() ||
-+      action.offutt_signature_ed25519.empty() ||
-+      action.offutt_signature_mldsa87.empty()) {
-+    LOG(ERROR) << "Offutt PQC verification failed: missing SHA-512 or PQC signature attributes.";
++  if (action.offutt_sha512.empty() || action.offutt_signature_mldsa87.empty()) {
++    LOG(ERROR) << "Offutt PQC verification failed: missing SHA-512 or ML-DSA-87 signature attributes.";
 +    return false;
 +  }
 +
-+  std::string sha512_bytes, ed_sig_bytes, ml_sig_bytes;
++  std::string sha512_bytes, ed_sig_bytes, p384_sig_bytes, ml_sig_bytes;
 +  if (!base::Base64Decode(action.offutt_sha512, &sha512_bytes) ||
 +      sha512_bytes.size() != 64 ||
-+      !DecodeOffuttSignatures(action.offutt_signature_ed25519,
-+                              action.offutt_signature_mldsa87, &ed_sig_bytes,
-+                              &ml_sig_bytes)) {
++      !DecodeOffuttProfileSignatures(
++          profile, action.offutt_signature_ed25519,
++          action.offutt_signature_p384, action.offutt_signature_mldsa87,
++          &ed_sig_bytes, &p384_sig_bytes, &ml_sig_bytes)) {
 +    LOG(ERROR) << "Offutt PQC verification failed: malformed base64 digest or signature.";
 +    return false;
 +  }
@@ -958,19 +1175,30 @@ index 07674e89..6975f8bc 100644
 +  }
 +
 +  EvpPkeyPtr ed_pkey(nullptr, &EVP_PKEY_free);
++  EvpPkeyPtr p384_pkey(nullptr, &EVP_PKEY_free);
 +  EvpPkeyPtr ml_pkey(nullptr, &EVP_PKEY_free);
-+  if (!LoadOffuttPinnedKeys(&ed_pkey, &ml_pkey)) {
++  if (!LoadOffuttPinnedKeys(profile, &ed_pkey, &p384_pkey, &ml_pkey)) {
 +    return false;
 +  }
 +
-+  // 1. Ed25519 over "offutt-payload-v2:" || sha256 || size_le || fields.
-+  std::string msg_ed(kOffuttPayloadSigDomain);
-+  msg_ed.append(sha256_bytes);
-+  AppendOffuttLe64(&msg_ed, payload_size);
-+  msg_ed.append(fields);
-+  if (!VerifyOffuttEd25519(ed_pkey.get(), ed_sig_bytes, msg_ed)) {
-+    LOG(ERROR) << "Offutt Ed25519 payload signature verification failed.";
-+    return false;
++  // 1. Classical v2 payload signature (Ed25519 or P-384) over
++  //    "offutt-payload-v2:" || sha256 || size_le || fields (omitted in pure_mldsa87).
++  if (profile == OffuttSigningProfile::kHybridEd25519MlDsa87 ||
++      profile == OffuttSigningProfile::kHybridP384MlDsa87) {
++    std::string msg_cls(kOffuttPayloadSigDomain);
++    msg_cls.append(sha256_bytes);
++    AppendOffuttLe64(&msg_cls, payload_size);
++    msg_cls.append(fields);
++    if (profile == OffuttSigningProfile::kHybridEd25519MlDsa87 &&
++        !VerifyOffuttEd25519(ed_pkey.get(), ed_sig_bytes, msg_cls)) {
++      LOG(ERROR) << "Offutt Ed25519 payload signature verification failed.";
++      return false;
++    }
++    if (profile == OffuttSigningProfile::kHybridP384MlDsa87 &&
++        !VerifyOffuttP384(p384_pkey.get(), p384_sig_bytes, msg_cls)) {
++      LOG(ERROR) << "Offutt P-384 payload signature verification failed.";
++      return false;
++    }
 +  }
 +
 +  // 2. FIPS 204 ML-DSA-87 over
@@ -986,8 +1214,8 @@ index 07674e89..6975f8bc 100644
 +    return false;
 +  }
 +
-+  LOG(INFO) << "Verified Offutt v2 hybrid Ed25519 + ML-DSA-87 + SHA-512 "
-+            << "signatures for " << (is_delta ? "delta" : "full")
++  LOG(INFO) << "Verified Offutt v2 (" << OffuttProfileHeaderValue(profile)
++            << ") + SHA-512 signatures for " << (is_delta ? "delta" : "full")
 +            << " update " << current_version << " -> " << target_version;
 +  return true;
 +}
@@ -1005,7 +1233,7 @@ index 07674e89..6975f8bc 100644
  bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
    if (parser_data_.apps.empty()) {
      completer->set_code(ErrorCode::kOmahaResponseInvalid);
-@@ -504,6 +1169,30 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -504,6 +1385,30 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
                     [&params](const OmahaParserData::App& app) {
                       return app.id == params->GetAppId();
                     });
@@ -1036,7 +1264,7 @@ index 07674e89..6975f8bc 100644
    if (platform_app == parser_data_.apps.end()) {
      LOG(WARNING) << "Platform App is missing.";
    } else {
-@@ -585,6 +1274,53 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
+@@ -585,6 +1490,53 @@ bool OmahaRequestAction::ParseResponse(ScopedActionCompleter* completer) {
      }
    }
  
@@ -1090,7 +1318,7 @@ index 07674e89..6975f8bc 100644
    return true;
  }
  
-@@ -807,15 +1543,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
+@@ -807,15 +1759,13 @@ void OmahaRequestAction::TransferComplete(HttpFetcher* fetcher,
      return;
    }
  
@@ -1186,7 +1414,7 @@ diff --git a/update_engine/cros/platform_constants_chromeos.cc b/update_engine/c
 index 4f475198..fc2d7968 100644
 --- a/update_engine/cros/platform_constants_chromeos.cc
 +++ b/update_engine/cros/platform_constants_chromeos.cc
-@@ -8,13 +8,19 @@ namespace chromeos_update_engine {
+@@ -8,13 +8,21 @@ namespace chromeos_update_engine {
  namespace constants {
  
  const char kOmahaDefaultProductionURL[] =
@@ -1201,6 +1429,8 @@ index 4f475198..fc2d7968 100644
      "/usr/share/update_engine/update-payload-key.pub.pem";
 +const char kOffuttCatalogEd25519KeyPath[] =
 +    "/usr/share/update_engine/offutt-ed25519.pub";
++const char kOffuttCatalogP384KeyPath[] =
++    "/usr/share/update_engine/offutt-p384.pub";
 +const char kOffuttCatalogMlDsa87KeyPath[] =
 +    "/usr/share/update_engine/offutt-mldsa87.pub";
 +const char kTitaniumOsDefaultAppId[] =
