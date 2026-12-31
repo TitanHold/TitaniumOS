@@ -571,6 +571,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn exchanges_authorization_code_over_pinned_tls13_loopback() {
         use crate::fetcher::{build_tls13_pinned_config, cert_sha256};
         use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SanType};

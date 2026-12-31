@@ -304,7 +304,7 @@ pub(crate) fn connect_any_addr(
         let remaining = remaining_timeout(deadline)?;
         // Cap per-address wait so a silently unreachable first address (e.g. IPv6 ::1
         // on an IPv4-only listener on Windows) leaves headroom for remaining candidates.
-        let candidates_left = (addrs.len() - idx) as u32;
+        let candidates_left = u32::try_from(addrs.len() - idx).unwrap_or(u32::MAX);
         let fair_share = remaining
             .checked_div(candidates_left)
             .unwrap_or(remaining)
@@ -730,6 +730,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn connect_any_addr_succeeds_via_localhost_resolution() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -740,6 +741,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn loopback_tls13_pinned_fetch_succeeds_and_rejects_wrong_ca() {
         let (ca_der, ca_pin, leaf_der, leaf_key) = make_test_ca_and_leaf();
         let (other_ca_der, other_ca_pin, _, _) = make_test_ca_and_leaf();
@@ -792,6 +794,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn rejects_tls12_only_server() {
         let (ca_der, ca_pin, leaf_der, leaf_key) = make_test_ca_and_leaf();
         let server_provider = tls_crypto_provider();

@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -101,6 +104,90 @@ jobs:
             tests/fuzz/oom-*
           if-no-files-found: ignore
 
+  entd-rust:
+    name: titanium-entd Format, Clippy & Nextest
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/titanium-entd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/titanium-entd
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo nextest run --profile ci --locked
+
+  entd-miri:
+    name: titanium-entd Miri Tree Borrows
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: crates/titanium-entd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: nightly
+          components: miri
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/titanium-entd
+      - name: Run Miri (-Zmiri-tree-borrows)
+        env:
+          MIRIFLAGS: "-Zmiri-tree-borrows"
+        run: cargo +nightly miri test --lib --locked
+
+  entd-kani:
+    name: titanium-entd Kani Bounded Model Checking
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/titanium-entd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: model-checking/kani-github-action@daca1b75a96ce3884435ebaeeb73073ffa7edfbd
+      - name: Run Kani proofs
+        run: cargo kani --locked
+
+  entd-mutants:
+    name: titanium-entd Mutation Testing (cargo-mutants)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    defaults:
+      run:
+        working-directory: crates/titanium-entd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd
+        with:
+          tool: cargo-nextest,cargo-mutants
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/titanium-entd
+      - name: Run cargo-mutants
+        run: cargo mutants --test-tool nextest --timeout 120 -- --locked
+
   deny:
     name: Security & License Audit (titanium-entd cargo-deny)
     runs-on: ubuntu-latest
@@ -110,10 +197,30 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-deny
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd
+        with:
+          tool: cargo-deny
       - name: Audit advisories, bans, licenses, and sources
         working-directory: crates/titanium-entd
-        run: cargo deny --locked check
+        run: cargo deny --locked check advisories bans licenses sources
+
+  entd-vet:
+    name: Supply-Chain Audit (titanium-entd cargo-vet)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: crates/titanium-entd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd
+        with:
+          tool: cargo-vet
+      - name: Verify cargo-vet supply-chain audits
+        run: cargo vet check --locked
 
   zizmor:
     name: GitHub Actions Security Audit (zizmor)

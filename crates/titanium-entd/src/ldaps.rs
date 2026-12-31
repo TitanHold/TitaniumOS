@@ -184,15 +184,15 @@ pub fn check_ad_account_state(
 
 fn encode_ber_len(len: usize, out: &mut Vec<u8>) {
     if len < 0x80 {
-        out.push(len as u8);
-    } else if len <= 0xff {
+        out.push(u8::try_from(len).unwrap_or(0));
+    } else if let Ok(b) = u8::try_from(len) {
         out.push(0x81);
-        out.push(len as u8);
-    } else if len <= 0xffff {
+        out.push(b);
+    } else if let Ok(w) = u16::try_from(len) {
         out.push(0x82);
-        out.extend_from_slice(&(len as u16).to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
     } else {
-        let bytes = (len as u32).to_be_bytes();
+        let bytes = u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes();
         out.push(0x84);
         out.extend_from_slice(&bytes);
     }
@@ -679,6 +679,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn multi_dc_failover_and_tls13_group_resolution() {
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -752,6 +753,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn rfc2307_posix_group_resolution_and_bind_rejection_without_failover() {
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

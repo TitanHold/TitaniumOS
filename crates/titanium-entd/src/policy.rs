@@ -541,6 +541,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn atomic_writer_creates_and_replaces_lf_only_json() {
         let dir =
             std::env::temp_dir().join(format!("titanium-entd-policy-test-{}", std::process::id()));

@@ -1,0 +1,11 @@
+examine_globs = [
+  "src/envelope.rs",
+  "src/hardening.rs",
+  "src/policy.rs",
+  "src/usbguard.rs",
+  "src/actions.rs",
+]
+exclude_globs = [
+  "src/main.rs",
+  "tests/**",
+]

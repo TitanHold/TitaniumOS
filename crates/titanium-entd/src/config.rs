@@ -303,6 +303,7 @@ mod tests {
     use std::fs;
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn missing_file_fast_exits_unmanaged() {
         let path = std::env::temp_dir().join("titanium-entd-nonexistent-config-test.json");
         let _ = fs::remove_file(&path);
