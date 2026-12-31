@@ -13,7 +13,7 @@ Pure-Rust sovereign enterprise policy daemon, hybrid post-quantum (`Ed25519 + NI
   - `cargo-mutants` (`.config/mutants.toml`) targeting `envelope.rs`, `hardening.rs`, `policy.rs`, `usbguard.rs`, and `actions.rs` in Linux CI.
   - Miri (`-Zmiri-tree-borrows`) over pure-memory cryptographic and policy unit tests (`#[cfg_attr(miri, ignore)]` on filesystem/TCP tests).
   - Kani (`#[cfg(kani)]` `proof_epoch_and_seq_anti_rollback` in `src/envelope.rs`) verifying anti-rollback and anti-replay invariants.
-- **Cross-Ecosystem Alignment:** Aligns with the TitanHold Rust hardening standards (`google/zerocopy` for binary parsers in sibling suites, `google/anneal` Lean 4 MIR verification on `Tartarus`, and pure-Rust software-rendered `iced` (`tiny-skia`) UIs replacing Win32 `winsafe` surfaces).
+- **Cross-Ecosystem Alignment:** Aligns with the TitanHold Rust hardening standards (`google/zerocopy` for binary parsers in sibling suites, `google/anneal` Lean 4 MIR verification for zero-dependency security kernels, and pure-Rust software-rendered `iced` (`tiny-skia`) UIs replacing Win32 `winsafe` surfaces).
 
 See [`../../docs/HARDENING.md`](../../docs/HARDENING.md) for the full TitaniumOS hardening matrix.
 

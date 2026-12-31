@@ -70,7 +70,7 @@ At `boot-complete`, `titaniumos-hardening-audit.conf` logs runtime posture to sy
    - **Mutation Testing (`cargo-mutants`):** `.config/mutants.toml` targets `envelope.rs`, `hardening.rs`, `policy.rs`, `usbguard.rs`, and `actions.rs` in scheduled/manual Linux CI runs (`entd-mutants`).
    - **Miri (`-Zmiri-tree-borrows`):** `entd-miri` runs `cargo +nightly miri test --lib --locked` over pure-memory cryptographic/policy logic (filesystem and loopback TCP tests are marked `#[cfg_attr(miri, ignore)]`).
    - **Kani Bounded Model Checking (`#[cfg(kani)]`):** `src/envelope.rs` defines `#[kani::proof] fn proof_epoch_and_seq_anti_rollback` verifying epoch regression and action-sequence replay fail-closed invariants (`entd-kani`).
-   - **Formal MIR Verification (`google/anneal`):** Zero-dependency TitanHold security kernels (`Tartarus`) apply `google/anneal` Lean 4 MIR verification with Receipt Schema v3 inspection.
+   - **Formal MIR Verification (`google/anneal`):** Zero-dependency TitanHold security kernels apply `google/anneal` Lean 4 MIR verification with Receipt Schema v3 inspection.
 4. **UI Security Posture (Ecosystem):** TitanHold desktop applications standardize on pure-Rust software-rendered `iced` (`tiny-skia`) and retire `winsafe`/Win32 GUI crates to eliminate Win32 COM/HWND/GDI `unsafe` attack surface.
 
 See [`crates/titanium-entd/README.md`](../crates/titanium-entd/README.md) for local verification commands.
