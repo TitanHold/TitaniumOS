@@ -1466,6 +1466,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn verifies_offutt_cross_crate_vectors_byte_for_byte() {
         let fix = load_fixture();
         let (ed_vk, ml_pk, now) = fixture_keys(&fix);
@@ -1606,6 +1607,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn rejects_single_sig_downgrade_tampering_and_wrong_key_ids() {
         let fix = load_fixture();
         let (ed_vk, ml_pk, now) = fixture_keys(&fix);
@@ -1653,6 +1655,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn rejects_replay_regression_expiry_and_unknown_actions() {
         let fix = load_fixture();
         let (ed_vk, ml_pk, now) = fixture_keys(&fix);

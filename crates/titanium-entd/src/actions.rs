@@ -289,6 +289,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn executes_verified_action_emits_signed_receipt_and_blocks_replay() {
         let fix: Value = serde_json::from_str(FIXTURE_JSON).unwrap();
         let org_ed_vk =
@@ -387,6 +388,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn exercises_all_five_actions_grace_bounds_and_ek_mismatch() {
         use crate::envelope::{
             envelope_signing_message, mldsa87_key_id, ActionParams, ACTION_MLDSA_CONTEXT,
@@ -514,6 +516,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn verifies_offutt_cross_crate_receipt_vector_byte_for_byte() {
         let fix: Value = serde_json::from_str(FIXTURE_JSON).unwrap();
         let entry = &fix["receipt"];
