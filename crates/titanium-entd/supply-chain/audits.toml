@@ -1,4 +1,14 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.thiserror]]
+who = "TitanHold Security"
+criteria = "safe-to-deploy"
+delta = "2.0.21 -> 2.0.24"
+notes = "Reviewed dtolnay/thiserror 2.0.21..2.0.24: version bump and doc URL/typo only; no runtime code, unsafe, or dependency changes."
+
+[[audits.thiserror-impl]]
+who = "TitanHold Security"
+criteria = "safe-to-deploy"
+delta = "2.0.21 -> 2.0.24"
+notes = "Reviewed dtolnay/thiserror impl 2.0.21..2.0.24: attr.rs shorthand ':' token peek and fmt.rs whitespace trim + non-spec diagnostic guard; no unsafe, I/O, or new dependencies."
