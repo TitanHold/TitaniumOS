@@ -490,6 +490,9 @@ pub trait EnterprisePayload: Serialize + DeserializeOwned {
     fn issued_at(&self) -> DateTime<Utc>;
     fn expires_at(&self) -> DateTime<Utc>;
     fn validate_payload(&self) -> Result<()>;
+    fn validate_for_profile(&self, _profile: SigningProfile) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl EnterprisePayload for EnrollPayload {
@@ -577,6 +580,61 @@ impl EnterprisePayload for EnrollPayload {
             return Err(EnvelopeError::InvalidEnvelope(
                 "trust_anchors must provide offutt_mldsa87_pubkey_b64 whenever an Offutt classical anchor is specified (hybrid downgrade rejected)".into(),
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_for_profile(&self, profile: SigningProfile) -> Result<()> {
+        match profile {
+            SigningProfile::HybridEd25519MlDsa87 => {
+                if self.trust_anchors.org_ed25519_pubkey_b64.is_none() {
+                    return Err(EnvelopeError::InvalidEnvelope(
+                        "trust_anchors.org_ed25519_pubkey_b64 is required for hybrid_ed25519_mldsa87"
+                            .into(),
+                    ));
+                }
+                if self.trust_anchors.offutt_mldsa87_pubkey_b64.is_some()
+                    && self.trust_anchors.offutt_ed25519_pubkey_b64.is_none()
+                {
+                    return Err(EnvelopeError::InvalidEnvelope(
+                        "trust_anchors.offutt_ed25519_pubkey_b64 and trust_anchors.offutt_mldsa87_pubkey_b64 must either both be present or both be null".into(),
+                    ));
+                }
+            }
+            SigningProfile::HybridP384MlDsa87 => {
+                if self.trust_anchors.org_p384_pubkey_b64.is_none() {
+                    return Err(EnvelopeError::InvalidEnvelope(
+                        "trust_anchors.org_p384_pubkey_b64 is required for hybrid_p384_mldsa87"
+                            .into(),
+                    ));
+                }
+                if self.trust_anchors.org_ed25519_pubkey_b64.is_some()
+                    || self.trust_anchors.offutt_ed25519_pubkey_b64.is_some()
+                {
+                    return Err(EnvelopeError::InvalidEnvelope(
+                        "forbidden <384-bit Ed25519 trust anchor present in hybrid_p384_mldsa87"
+                            .into(),
+                    ));
+                }
+                if self.trust_anchors.offutt_mldsa87_pubkey_b64.is_some()
+                    && self.trust_anchors.offutt_p384_pubkey_b64.is_none()
+                {
+                    return Err(EnvelopeError::InvalidEnvelope(
+                        "trust_anchors.offutt_p384_pubkey_b64 is required when offutt_mldsa87_pubkey_b64 is set under hybrid_p384_mldsa87".into(),
+                    ));
+                }
+            }
+            SigningProfile::PureMlDsa87 => {
+                if self.trust_anchors.org_ed25519_pubkey_b64.is_some()
+                    || self.trust_anchors.offutt_ed25519_pubkey_b64.is_some()
+                    || self.trust_anchors.org_p384_pubkey_b64.is_some()
+                    || self.trust_anchors.offutt_p384_pubkey_b64.is_some()
+                {
+                    return Err(EnvelopeError::InvalidEnvelope(
+                        "classical trust anchors are forbidden in pure_mldsa87 profile".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -1372,6 +1430,7 @@ pub fn verify_envelope_with_keys<'a, T: EnterprisePayload>(
     }
 
     envelope.payload.validate_payload()?;
+    envelope.payload.validate_for_profile(profile)?;
 
     let signing_msg = envelope_signing_message(&envelope.payload)?;
     match profile {
@@ -2316,6 +2375,301 @@ mod tests {
         let mut pure_with_ed = pure_policy;
         pure_with_ed.signature_ed25519_b64 = Some("AAAA".into());
         assert!(verify_policy_envelope_with_keys(&pure_with_ed, &keys_p384, &opts).is_err());
+
+        // Signed enroll envelopes violating validate_for_profile MUST fail verify_enroll_envelope_with_keys:
+        // 1. HybridP384MlDsa87 missing org_p384_pubkey_b64 (both classical org anchors None).
+        let mut hybrid_missing_p384 = enroll_env.payload.clone();
+        hybrid_missing_p384.trust_anchors.org_p384_pubkey_b64 = None;
+        hybrid_missing_p384.trust_anchors.offutt_p384_pubkey_b64 = None;
+        hybrid_missing_p384.trust_anchors.offutt_mldsa87_pubkey_b64 = None;
+        let m1 = envelope_signing_message(&hybrid_missing_p384).unwrap();
+        let e1 = SignedEnrollEnvelope {
+            payload: hybrid_missing_p384,
+            signing_profile: Some(SigningProfile::HybridP384MlDsa87),
+            key_id: None,
+            p384_key_id: Some(p384_key_id(&p384_pk)),
+            pqc_key_id: mldsa87_key_id(&ml_pk),
+            signature_ed25519_b64: None,
+            signature_p384_b64: Some(BASE64.encode(p384_kp.sign(&rng, &m1).unwrap().as_ref())),
+            signature_ml_dsa_87_b64: BASE64
+                .encode(ml_sk.try_sign(&m1, ENROLL_MLDSA_CONTEXT).unwrap()),
+        };
+        assert!(verify_enroll_envelope_with_keys(&e1, &keys_p384, &opts).is_err());
+
+        // 2. HybridP384MlDsa87 carrying <384-bit Ed25519 anchor.
+        let mut hybrid_with_ed = enroll_env.payload.clone();
+        hybrid_with_ed.trust_anchors.org_ed25519_pubkey_b64 = Some(BASE64.encode(ed_vk.as_bytes()));
+        let m2 = envelope_signing_message(&hybrid_with_ed).unwrap();
+        let e2 = SignedEnrollEnvelope {
+            payload: hybrid_with_ed,
+            signing_profile: Some(SigningProfile::HybridP384MlDsa87),
+            key_id: None,
+            p384_key_id: Some(p384_key_id(&p384_pk)),
+            pqc_key_id: mldsa87_key_id(&ml_pk),
+            signature_ed25519_b64: None,
+            signature_p384_b64: Some(BASE64.encode(p384_kp.sign(&rng, &m2).unwrap().as_ref())),
+            signature_ml_dsa_87_b64: BASE64
+                .encode(ml_sk.try_sign(&m2, ENROLL_MLDSA_CONTEXT).unwrap()),
+        };
+        assert!(verify_enroll_envelope_with_keys(&e2, &keys_p384, &opts).is_err());
+
+        // 3. HybridP384MlDsa87 setting offutt_mldsa87_pubkey_b64 without offutt_p384_pubkey_b64.
+        let mut hybrid_missing_offutt_p384 = enroll_env.payload.clone();
+        hybrid_missing_offutt_p384
+            .trust_anchors
+            .offutt_p384_pubkey_b64 = None;
+        let m3 = envelope_signing_message(&hybrid_missing_offutt_p384).unwrap();
+        let e3 = SignedEnrollEnvelope {
+            payload: hybrid_missing_offutt_p384,
+            signing_profile: Some(SigningProfile::HybridP384MlDsa87),
+            key_id: None,
+            p384_key_id: Some(p384_key_id(&p384_pk)),
+            pqc_key_id: mldsa87_key_id(&ml_pk),
+            signature_ed25519_b64: None,
+            signature_p384_b64: Some(BASE64.encode(p384_kp.sign(&rng, &m3).unwrap().as_ref())),
+            signature_ml_dsa_87_b64: BASE64
+                .encode(ml_sk.try_sign(&m3, ENROLL_MLDSA_CONTEXT).unwrap()),
+        };
+        assert!(verify_enroll_envelope_with_keys(&e3, &keys_p384, &opts).is_err());
+
+        // 4. PureMlDsa87 carrying classical P-384 or Ed25519 anchor.
+        let m4 = envelope_signing_message(&enroll_env.payload).unwrap();
+        let e4 = SignedEnrollEnvelope {
+            payload: enroll_env.payload,
+            signing_profile: Some(SigningProfile::PureMlDsa87),
+            key_id: None,
+            p384_key_id: None,
+            pqc_key_id: mldsa87_key_id(&ml_pk),
+            signature_ed25519_b64: None,
+            signature_p384_b64: None,
+            signature_ml_dsa_87_b64: BASE64
+                .encode(ml_sk.try_sign(&m4, ENROLL_MLDSA_CONTEXT).unwrap()),
+        };
+        assert!(verify_enroll_envelope_with_keys(&e4, &pure_keys, &opts).is_err());
+    }
+
+    #[test]
+    fn enroll_validate_for_profile_rejects_mismatched_and_weak_anchors() {
+        let fix = load_fixture();
+        let base_enroll: SignedEnrollEnvelope =
+            serde_json::from_value(fix["enroll"]["envelope"].clone()).unwrap();
+        let ed_b64 = base_enroll
+            .payload
+            .trust_anchors
+            .org_ed25519_pubkey_b64
+            .clone()
+            .unwrap();
+        let ml_b64 = base_enroll
+            .payload
+            .trust_anchors
+            .org_mldsa87_pubkey_b64
+            .clone();
+        let fake_p384 = BASE64.encode([0x04u8; P384_PUBKEY_SEC1_LEN]);
+
+        // 1. Hybrid profiles reject missing required classical org anchor (both None).
+        let mut no_classical = base_enroll.payload.clone();
+        no_classical.trust_anchors.org_ed25519_pubkey_b64 = None;
+        no_classical.trust_anchors.org_p384_pubkey_b64 = None;
+        assert!(no_classical
+            .validate_for_profile(SigningProfile::HybridEd25519MlDsa87)
+            .is_err());
+        assert!(no_classical
+            .validate_for_profile(SigningProfile::HybridP384MlDsa87)
+            .is_err());
+        // PureMlDsa87 accepts no classical anchors.
+        assert!(no_classical
+            .validate_for_profile(SigningProfile::PureMlDsa87)
+            .is_ok());
+
+        // 2. HybridP384MlDsa87 and PureMlDsa87 reject <384-bit Ed25519 anchors, and PureMlDsa87 rejects P-384 anchors.
+        let mut p384_with_org_ed = no_classical.clone();
+        p384_with_org_ed.trust_anchors.org_p384_pubkey_b64 = Some(fake_p384.clone());
+        p384_with_org_ed.trust_anchors.org_ed25519_pubkey_b64 = Some(ed_b64.clone());
+        assert!(p384_with_org_ed
+            .validate_for_profile(SigningProfile::HybridP384MlDsa87)
+            .is_err());
+
+        let mut p384_with_offutt_ed = no_classical.clone();
+        p384_with_offutt_ed.trust_anchors.org_p384_pubkey_b64 = Some(fake_p384.clone());
+        p384_with_offutt_ed.trust_anchors.offutt_ed25519_pubkey_b64 = Some(ed_b64.clone());
+        p384_with_offutt_ed.trust_anchors.offutt_mldsa87_pubkey_b64 = Some(ml_b64.clone());
+        assert!(p384_with_offutt_ed
+            .validate_for_profile(SigningProfile::HybridP384MlDsa87)
+            .is_err());
+
+        let mut pure_with_ed = no_classical.clone();
+        pure_with_ed.trust_anchors.org_ed25519_pubkey_b64 = Some(ed_b64.clone());
+        assert!(pure_with_ed
+            .validate_for_profile(SigningProfile::PureMlDsa87)
+            .is_err());
+
+        let mut pure_with_offutt_ed = no_classical.clone();
+        pure_with_offutt_ed.trust_anchors.offutt_ed25519_pubkey_b64 = Some(ed_b64);
+        assert!(pure_with_offutt_ed
+            .validate_for_profile(SigningProfile::PureMlDsa87)
+            .is_err());
+
+        let mut pure_with_p384 = no_classical.clone();
+        pure_with_p384.trust_anchors.org_p384_pubkey_b64 = Some(fake_p384.clone());
+        assert!(pure_with_p384
+            .validate_for_profile(SigningProfile::PureMlDsa87)
+            .is_err());
+
+        let mut pure_with_offutt_p384 = no_classical.clone();
+        pure_with_offutt_p384.trust_anchors.offutt_p384_pubkey_b64 = Some(fake_p384.clone());
+        assert!(pure_with_offutt_p384
+            .validate_for_profile(SigningProfile::PureMlDsa87)
+            .is_err());
+
+        // 3. HybridP384MlDsa87 rejects offutt_mldsa87_pubkey_b64 without offutt_p384_pubkey_b64,
+        //    and HybridEd25519MlDsa87 rejects offutt_mldsa87_pubkey_b64 without offutt_ed25519_pubkey_b64.
+        let mut p384_missing_offutt_p384 = no_classical.clone();
+        p384_missing_offutt_p384.trust_anchors.org_p384_pubkey_b64 = Some(fake_p384.clone());
+        p384_missing_offutt_p384
+            .trust_anchors
+            .offutt_mldsa87_pubkey_b64 = Some(ml_b64.clone());
+        assert!(p384_missing_offutt_p384
+            .validate_for_profile(SigningProfile::HybridP384MlDsa87)
+            .is_err());
+
+        let mut ed_missing_offutt_ed = base_enroll.payload;
+        ed_missing_offutt_ed.trust_anchors.offutt_mldsa87_pubkey_b64 = Some(ml_b64);
+        assert!(ed_missing_offutt_ed
+            .validate_for_profile(SigningProfile::HybridEd25519MlDsa87)
+            .is_err());
+
+        p384_missing_offutt_p384
+            .trust_anchors
+            .offutt_p384_pubkey_b64 = Some(fake_p384);
+        assert!(p384_missing_offutt_p384
+            .validate_for_profile(SigningProfile::HybridP384MlDsa87)
+            .is_ok());
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "ring P-384 FFI and slow PQC lattice crypto under Miri; verified natively"
+    )]
+    fn verifies_offutt_profile_vectors_byte_for_byte() {
+        use crate::actions::{ActionReceipt, SignedActionReceipt, RECEIPT_DOMAIN_PREFIX};
+
+        const PROFILE_FIXTURE_JSON: &str =
+            include_str!("../tests/fixtures/enterprise_vectors_profiles.json");
+        let fix: Value =
+            serde_json::from_str(PROFILE_FIXTURE_JSON).expect("valid profile vectors fixture");
+
+        let p384_pk = decode_p384_pubkey_b64(fix["p384_pubkey_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            decode_p384_pubkey_str(fix["p384_spki_pem"].as_str().unwrap()).unwrap(),
+            p384_pk
+        );
+        assert_eq!(p384_key_id(&p384_pk), fix["p384_key_id"].as_str().unwrap());
+        let ml_pk = decode_mldsa87_pubkey_b64(fix["mldsa87_pubkey_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(mldsa87_key_id(&ml_pk), fix["pqc_key_id"].as_str().unwrap());
+        let now = DateTime::parse_from_rfc3339(fix["verify_now"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // 1. hybrid_p384_mldsa87 profile vectors
+        let h_keys = OrgVerifyingKeys {
+            ed25519: None,
+            p384_sec1: Some(&p384_pk),
+            mldsa87: &ml_pk,
+        };
+        let h = &fix["hybrid_p384_mldsa87"];
+
+        let h_enroll_raw = serde_json::to_string(&h["enroll"]["envelope"]).unwrap();
+        let h_enroll: SignedEnrollEnvelope = serde_json::from_str(&h_enroll_raw).unwrap();
+        let h_enroll_canon = canonical_json_bytes(&h_enroll.payload).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&h_enroll_canon).unwrap(),
+            h["enroll"]["canonical_json"].as_str().unwrap()
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&h_enroll_canon)),
+            h["enroll"]["canonical_sha256"].as_str().unwrap()
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(
+                envelope_signing_message(&h_enroll.payload).unwrap()
+            )),
+            h["enroll"]["signing_message_sha256"].as_str().unwrap()
+        );
+        let mut h_opts = VerifyOptions::at(now);
+        h_opts.expected_org_id = Some("corp.example".into());
+        h_opts.required_profile = Some(SigningProfile::HybridP384MlDsa87);
+        verify_enroll_envelope_with_keys(&h_enroll, &h_keys, &h_opts).unwrap();
+
+        let h_policy_raw = serde_json::to_string(&h["policy"]["envelope"]).unwrap();
+        let h_policy: SignedPolicyEnvelope = serde_json::from_str(&h_policy_raw).unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(
+                envelope_signing_message(&h_policy.payload).unwrap()
+            )),
+            h["policy"]["signing_message_sha256"].as_str().unwrap()
+        );
+        verify_policy_envelope_with_keys(&h_policy, &h_keys, &h_opts).unwrap();
+
+        let h_action_raw = serde_json::to_string(&h["action"]["envelope"]).unwrap();
+        let h_action: SignedActionEnvelope = serde_json::from_str(&h_action_raw).unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(
+                envelope_signing_message(&h_action.payload).unwrap()
+            )),
+            h["action"]["signing_message_sha256"].as_str().unwrap()
+        );
+        verify_action_envelope_with_keys(&h_action, &h_keys, &h_opts).unwrap();
+
+        // Cross-crate P-384 device receipt vector
+        let r = &h["receipt"];
+        let dev_p384_pk =
+            decode_p384_pubkey_b64(r["device_p384_pubkey_b64"].as_str().unwrap()).unwrap();
+        let wire: SignedActionReceipt = serde_json::from_value(r["wire"].clone()).unwrap();
+        assert_eq!(wire.device_key_id, r["device_key_id"].as_str().unwrap());
+        let r_canon = canonical_json_bytes(&wire.receipt).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&r_canon).unwrap(),
+            r["canonical_json"].as_str().unwrap()
+        );
+        let _: ActionReceipt = wire.receipt.clone();
+        let mut r_msg = RECEIPT_DOMAIN_PREFIX.to_vec();
+        r_msg.extend_from_slice(&r_canon);
+        verify_p384_b64(
+            &dev_p384_pk,
+            &r_msg,
+            wire.device_signature_p384_b64.as_deref().unwrap(),
+        )
+        .unwrap();
+
+        // 2. pure_mldsa87 profile vectors
+        let p_keys = OrgVerifyingKeys {
+            ed25519: None,
+            p384_sec1: None,
+            mldsa87: &ml_pk,
+        };
+        let p = &fix["pure_mldsa87"];
+        let mut p_opts = VerifyOptions::at(now);
+        p_opts.expected_org_id = Some("corp.example".into());
+        p_opts.required_profile = Some(SigningProfile::PureMlDsa87);
+
+        let p_enroll_raw = serde_json::to_string(&p["enroll"]["envelope"]).unwrap();
+        let p_enroll: SignedEnrollEnvelope = serde_json::from_str(&p_enroll_raw).unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(
+                envelope_signing_message(&p_enroll.payload).unwrap()
+            )),
+            p["enroll"]["signing_message_sha256"].as_str().unwrap()
+        );
+        verify_enroll_envelope_with_keys(&p_enroll, &p_keys, &p_opts).unwrap();
+
+        let p_policy_raw = serde_json::to_string(&p["policy"]["envelope"]).unwrap();
+        let p_policy: SignedPolicyEnvelope = serde_json::from_str(&p_policy_raw).unwrap();
+        verify_policy_envelope_with_keys(&p_policy, &p_keys, &p_opts).unwrap();
+
+        let p_action_raw = serde_json::to_string(&p["action"]["envelope"]).unwrap();
+        let p_action: SignedActionEnvelope = serde_json::from_str(&p_action_raw).unwrap();
+        verify_action_envelope_with_keys(&p_action, &p_keys, &p_opts).unwrap();
     }
 }
 
