@@ -19,13 +19,18 @@
 - **Zero C LDAP/Kerberos/Samba attack surface:** `chromeos-base/authpolicyd`, `smbprovider`, `smbfs`, `krb5`, and `samba` remain **permanently masked** in `profiles/base/package.mask`.
 - **IPC boundary:** Communicates over allowlisted D-Bus interfaces with `session_manager`, `cryptohomed` (`UserDataAuth`), `attestationd`, `chapsd`, `shill`, and `update_engine` — never executing arbitrary shell scripts or spawning `/bin/sh`.
 
-### `ADR-ENT-003`: Hybrid Classical + Post-Quantum Offline Authority (`Ed25519 + FIPS 204 ML-DSA-87`)
-- Mirrors Offutt `schema_version = 3` trust separation so a compromised **Cloudflare Worker/R2 bucket**, **Synology NAS**, or **Windows Server / IIS / Domain Admin account** cannot forge enrollment mandates, policies, or remote lifecycle actions.
-- Every authoritative control-plane object carries **both** a classical `Ed25519` signature (`key_id`, first 8 bytes of SHA-256 of the raw public key in lowercase hex) **and** a NIST FIPS 204 `ML-DSA-87` (Category 5) signature (`pqc_key_id`) with strict domain-separation contexts:
+### `ADR-ENT-003`: Hybrid & Pure Post-Quantum Offline Authority (`ECDSA P-384` / `Ed25519` + `ML-DSA-87` / Pure `ML-DSA-87`)
+- Mirrors Offutt `schema_version = 3` trust separation and the Dec 30, 2026 USG/NIST transition baseline so a compromised **Cloudflare Worker/R2 bucket**, **Synology NAS**, or **Windows Server / IIS / Domain Admin account** cannot forge enrollment mandates, policies, or remote lifecycle actions.
+- Supports three `SigningProfile` modes on every authoritative control-plane object (`SignedEnvelope<T>`):
+  - `hybrid_p384_mldsa87` (`ecdsa-p384+mldsa87`): CNSA-aligned interim hybrid requiring `ECDSA P-384 + SHA-384` (`p384_key_id`, `signature_p384_b64` — 96-byte IEEE P1363 `r || s` over 97-byte SEC1 anchors) **and** NIST FIPS 204 `ML-DSA-87` (`pqc_key_id`, `signature_ml_dsa_87_b64`).
+  - `pure_mldsa87` (`mldsa87`): Post-2027 strict pure PQC mode requiring FIPS 204 `ML-DSA-87` only and prohibiting classical signatures or `< 384`-bit curves.
+  - `hybrid_ed25519_mldsa87` (`ed25519+mldsa87`): Backward-compatible legacy v1/v2 `Ed25519 + ML-DSA-87` mode (used when `signing_profile` is omitted).
+- Domain-separation prefixes & `ML-DSA-87` contexts remain fixed:
   - Enrollment manifest: `titanium-enroll-v1`
   - Signed policy bundle: `titanium-policy-v1`
   - Bounded lifecycle action: `titanium-action-v1`
-- Every envelope enforces a monotonic `epoch` / `action_seq` and bounded `expires_at` anti-freeze TTL. Devices reject regressed epochs, expired envelopes, unknown key IDs, or single-signature downgrades.
+  - Device completion receipt: `titanium-receipt-v1` (`device_signature_p384_b64` or legacy `device_signature_ed25519_b64`)
+- Every envelope enforces a monotonic `epoch` / `action_seq` and bounded `expires_at` anti-freeze TTL. Devices reject regressed epochs, expired envelopes, unknown key IDs, or profile/signature downgrades.
 
 ### `ADR-ENT-004`: Unified Identity Engine — Synology Directory/LDAP & Windows Server AD DS
 TitaniumOS supports **Synology Directory Server** (Samba 4 AD DC), **Synology LDAP Server** (OpenLDAP `slapd`), and **Windows Server 2022/2025 Active Directory Domain Services (AD DS)** without domain-joining via Samba, Kerberos, or SMB `SYSVOL`/`Registry.pol` GPO parsing on the endpoint:
@@ -139,7 +144,7 @@ flowchart TD
 2. **URL + QR / Manual Org Pin:** Operator enters the management endpoint URL (e.g., `https://fleet.corp.example` or `https://fleet.nas.corp.internal`) and confirms the **short `key_id` + `pqc_key_id` fingerprint** visually before trust-on-first-use finishes.
 3. **Pre-staged stateful seed:** Factory/staging script writes signed enrollment bundle into `/var/lib/titaniumos-ent/bootstrap/` on the `STATE` partition (never inside `dm-verity` `ROOT-A`, keeping OS images identical and reproducible across organizations).
 
-### 3.2 `titanium-enroll-v1` Schema
+### 3.2 `titanium-enroll-v1` Schema (`hybrid_p384_mldsa87` Example)
 ```json
 {
   "schema": "titanium-enroll-v1",
@@ -165,10 +170,10 @@ flowchart TD
     "telemetry_api_url": null
   },
   "trust_anchors": {
-    "org_ed25519_pubkey_b64": "<BASE64_RAW_32B_ED25519_PK>",
+    "org_p384_pubkey_b64": "<BASE64_RAW_97B_SEC1_P384_PK>",
     "org_mldsa87_pubkey_b64": "<BASE64_RAW_MLDSA87_PK>",
     "org_tls_ca_pem_sha256": "<HEX_SHA256_ROOT_CA>",
-    "offutt_ed25519_pubkey_b64": "<BASE64_OFFUTT_ED25519_PK>",
+    "offutt_p384_pubkey_b64": "<BASE64_RAW_97B_OFFUTT_P384_PK>",
     "offutt_mldsa87_pubkey_b64": "<BASE64_OFFUTT_MLDSA87_PK>"
   },
   "device_pin": {
@@ -176,9 +181,10 @@ flowchart TD
     "require_tpm_ek_attestation": true,
     "require_chaps_mtls": true
   },
-  "key_id": "<8_BYTE_HEX>",
+  "signing_profile": "hybrid_p384_mldsa87",
+  "p384_key_id": "<8_BYTE_HEX>",
   "pqc_key_id": "<8_BYTE_HEX>",
-  "signature_ed25519_b64": "<BASE64>",
+  "signature_p384_b64": "<BASE64_96B_IEEE_P1363>",
   "signature_ml_dsa_87_b64": "<BASE64>"
 }
 ```
@@ -225,8 +231,9 @@ sequenceDiagram
 ```
 
 ### 4.2 Verifier Hardening Rules
+- **Outbound TLS 1.3 PQC (`titanium-entd`):** Uses pure-Rust `rustls` + `fips203` (`X25519MLKEM768` preferred, `SECP384R1` sole classical fallback; `X25519` and `SECP256R1` disabled).
 - **Cloudflare Access OIDC / Access JWT:**
-  - Verify `CF_Authorization` / OIDC ID token signature against pinned team JWKS (`https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`), strict `iss`, `aud`, `exp`, `nbf`, `iat` (skew `<= 60s`), and `nonce`.
+  - Verify `CF_Authorization` / OIDC ID token signature against pinned team JWKS (`https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, accepting `ES384` and FIPS 204 `ML-DSA-87` by default; legacy `EdDSA` rejected unless explicitly opted in; `ES256`/`RS256`/`HS256`/`none` always rejected), strict `iss`, `aud`, `exp`, `nbf`, `iat` (skew `<= 60s`), and `nonce`.
   - When WARP is enrolled, verify device posture integration UID and require `chapsd` mTLS on control-plane endpoints.
 - **Synology SSO Server OIDC (`DSM 7.2+`) & Windows Server AD FS OIDC:**
   - Requires valid FQDN TLS certificate matching the pinned org Root CA (never QuickConnect or bare IP).
@@ -253,7 +260,7 @@ sequenceDiagram
 ### 5.1 Policy Layering & Hardening Floor Validator
 1. **Immutable base layer (`dm-verity`):** `/etc/chromium/policies/managed/titaniumos-hardening.json` and `titaniumos-branding.json` remain read-only on `ROOT-A` (zero overlapping keys).
 2. **Signed enterprise layer (`/run/titaniumos/policies/managed/90-enterprise.json`):** Written atomically (`0644`, `root:chronos`) by `titanium-entd` **only after**:
-   - Verifying **both** `Ed25519` and `FIPS 204 ML-DSA-87` signatures under context `titanium-policy-v1`.
+   - Verifying the active `SigningProfile` signatures (`hybrid_p384_mldsa87`, `pure_mldsa87`, or legacy `hybrid_ed25519_mldsa87`) under context `titanium-policy-v1`.
    - Confirming `policy_epoch >= last_seen_epoch` and `now < expires_at`.
    - Running the **Hardening Floor Validator** (`ADR-ENT-007`), which rejects or strips any forbidden key attempting to weaken `SitePerProcess`, `HttpsOnlyMode`, `SSLVersionMin`, `PostQuantumKeyAgreementEnabled`, telemetry disables, or `AUTH_FACTOR_TYPE_CRYPTOHOME_RECOVERY`.
 3. **Overlay precedence (lowest -> highest):**
@@ -321,9 +328,10 @@ sequenceDiagram
     "heartbeat_interval_seconds": 900,
     "syslog_tls_enabled": true
   },
-  "key_id": "<8_BYTE_HEX>",
+  "signing_profile": "hybrid_p384_mldsa87",
+  "p384_key_id": "<8_BYTE_HEX>",
   "pqc_key_id": "<8_BYTE_HEX>",
-  "signature_ed25519_b64": "<BASE64>",
+  "signature_p384_b64": "<BASE64_96B_IEEE_P1363>",
   "signature_ml_dsa_87_b64": "<BASE64>"
 }
 ```
@@ -341,9 +349,9 @@ sequenceDiagram
 
 Planned workstream **`PATCH-OTA-MIRROR`** extends `update_engine` (`0002-update-engine-offutt-pinning.patch`) so enterprise devices can pull OTA payloads over local gigabit/10GbE LAN from a **Synology Web Station HTTPS mirror** or **Windows Server IIS + DFSR branch-replicated HTTPS mirror** without weakening cryptographic verification:
 
-1. **Signed mirror allowlist:** `update_engine` continues rejecting arbitrary HTTP or unsigned URLs. It accepts a non-`https://offutt.ca/` base URL **only** when `titanium-entd` supplies an active, dual-signed (`Ed25519 + ML-DSA-87`) `titanium-policy-v1` specifying `offutt.mirror_url` using `https://` and verified against the pinned org TLS CA.
+1. **Signed mirror allowlist:** `update_engine` continues rejecting arbitrary HTTP or unsigned URLs. It accepts a non-`https://offutt.ca/` base URL **only** when `titanium-entd` supplies an active, PQC-verified (`hybrid_p384_mldsa87`, `pure_mldsa87`, or legacy `hybrid_ed25519_mldsa87`) `titanium-policy-v1` specifying `offutt.mirror_url` using `https://` and verified against the pinned org TLS CA.
 2. **Zero mirror trust:** The Synology mirror, Windows IIS + DFSR mirror, or Cloudflare R2 CDN cache is completely untrusted for integrity and freshness. `update_engine` **still enforces**:
-   - Offline **Ed25519 + FIPS 204 ML-DSA-87** `SignedCatalogEnvelope` verification (`offutt-catalog-v2`).
+   - Offline **`SigningProfile`** (`ECDSA P-384 + ML-DSA-87`, strict `ML-DSA-87`, or legacy `Ed25519 + ML-DSA-87`) `SignedCatalogEnvelope` verification (`offutt-catalog-v2`).
    - Offline freshness statement (`offutt-freshness-v1`) anti-freeze `expires_at` and monotonic `OffuttEpoch`.
    - Payload v2 binding (`app_id`, `board`, `channel`, `version`, `source_version`), `RSA-4096` `MetadataSignatureRsa`, streaming **SHA-256**, and streaming **SHA-512** (`OffuttSha512`).
 3. **Enterprise fleet rollout controls:**
@@ -425,22 +433,23 @@ flowchart LR
   },
   "issued_at": "2026-12-20T12:05:00Z",
   "expires_at": "2026-12-20T13:05:00Z",
-  "key_id": "<8_BYTE_HEX>",
+  "signing_profile": "hybrid_p384_mldsa87",
+  "p384_key_id": "<8_BYTE_HEX>",
   "pqc_key_id": "<8_BYTE_HEX>",
-  "signature_ed25519_b64": "<BASE64>",
+  "signature_p384_b64": "<BASE64_96B_IEEE_P1363>",
   "signature_ml_dsa_87_b64": "<BASE64>"
 }
 ```
 
 ### 8.2 Verification & Execution Semantics
-- **Replay & misrouting protection:** `titanium-entd` requires exact match on `org_id`, `target_device_id`, and local `tpm_ek_sha256`, strictly monotonic `action_seq > last_executed_seq`, `now < expires_at`, and valid dual `Ed25519 + ML-DSA-87` signatures (`titanium-action-v1`).
+- **Replay & misrouting protection:** `titanium-entd` requires exact match on `org_id`, `target_device_id`, and local `tpm_ek_sha256`, strictly monotonic `action_seq > last_executed_seq`, `now < expires_at`, and valid profile-enforced `ML-DSA-87` (+ `ECDSA P-384` or legacy `Ed25519`) signatures (`titanium-action-v1`).
 - **Allowed action handlers:**
   1. `FORCE_OTA_CHECK`: Triggers D-Bus `update_engine` check honoring active policy mirror/channel.
   2. `LOCK_SESSION`: Invokes `session_manager` screen lock immediately.
   3. `REVOKE_AUTH_LEASE`: Deletes cached offline enterprise verifier (forcing fresh OIDC/LDAPS login next unlock; preserves local encrypted data until wiped).
   4. `REBOOT_SCHEDULED`: Displays desktop countdown notice (`grace_seconds`, bounded `0..86400`), then calls `powerd` clean reboot.
   5. `REMOTE_WIPE`: Clears `cryptohome` keys and initiates verified powerwash via `session_manager` `InitiateDeviceWipe` (only valid with `tpm_ek_sha256` match and dual offline PQC signature; emits best-effort receipt prior to reboot).
-- **Receipts:** Emits signed completion receipt (`action_id`, `action_seq`, `status`, `completed_at`, `device_sig`) via `/v1/actions/{action_id}/ack` (`Tier B`/Cloudflare) and structured RFC 5424 syslog event (`Tier A`).
+- **Receipts:** Emits signed completion receipt (`action_id`, `action_seq`, `status`, `completed_at`, `device_key_id`, `device_signature_p384_b64` / legacy `device_signature_ed25519_b64`) via `/v1/actions/{action_id}/ack` (`Tier B`/Cloudflare) and structured RFC 5424 syslog event (`Tier A`).
 
 ---
 

@@ -1,12 +1,17 @@
-//! Offline hybrid PQC (`Ed25519 + NIST FIPS 204 ML-DSA-87`) enterprise envelope
-//! verifier for TitaniumOS (`titanium-enroll-v1`, `titanium-policy-v1`, and
-//! `titanium-action-v1`).
+//! Offline hybrid/pure PQC enterprise envelope verifier for TitaniumOS
+//! (`titanium-enroll-v1`, `titanium-policy-v1`, and `titanium-action-v1`).
+//!
+//! Supports three signing profiles (`SigningProfile`):
+//! - `hybrid_ed25519_mldsa87` (`ed25519+mldsa87`): legacy v1/v2 backward-compatible hybrid
+//! - `hybrid_p384_mldsa87` (`ecdsa-p384+mldsa87`): CNSA-aligned `ECDSA P-384 + SHA-384 + ML-DSA-87`
+//! - `pure_mldsa87` (`mldsa87`): post-2027 strict FIPS 204 `ML-DSA-87` only
 //!
 //! Wire format and canonical serialization match `offutt-core::enterprise`
 //! byte-for-byte.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::str::FromStr;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -14,6 +19,8 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use fips204::ml_dsa_87;
 use fips204::traits::{SerDes, Verifier as MlDsaVerifier};
+use ring::digest::{digest as ring_digest, SHA256 as RING_SHA256};
+use ring::signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED};
 use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -50,12 +57,99 @@ pub const MAX_JSON_DEPTH: usize = 32;
 
 pub const CANONICAL_CHANNELS: [&str; 4] = ["stable", "beta", "alpha", "canary"];
 
-const RESERVED_SIG_FIELDS: [&str; 4] = [
+/// Uncompressed SEC1 `P-384` public key length (`0x04 || X(48) || Y(48)`).
+pub const P384_PUBKEY_SEC1_LEN: usize = 97;
+/// Raw IEEE P1363 `ECDSA P-384` signature length (`r(48 BE) || s(48 BE)`).
+pub const P384_SIG_LEN: usize = 96;
+
+/// DER SubjectPublicKeyInfo prefix for NIST `P-384` (`secp384r1`) uncompressed keys.
+const P384_SPKI_DER_PREFIX: [u8; 23] = [
+    0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+    0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+];
+
+const RESERVED_SIG_FIELDS: [&str; 7] = [
+    "signing_profile",
     "key_id",
+    "p384_key_id",
     "pqc_key_id",
     "signature_ed25519_b64",
+    "signature_p384_b64",
     "signature_ml_dsa_87_b64",
 ];
+
+/// Cryptographic signing/verification profile for Offutt catalogs, Omaha responses,
+/// and `titanium-entd` enterprise envelopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SigningProfile {
+    /// Backward-compatible v1/v2 hybrid `Ed25519 + FIPS 204 ML-DSA-87`.
+    #[default]
+    HybridEd25519MlDsa87,
+    /// CNSA-aligned interim hybrid `ECDSA P-384 (SHA-384) + FIPS 204 ML-DSA-87`.
+    HybridP384MlDsa87,
+    /// Post-2027 strict pure PQC `FIPS 204 ML-DSA-87` only (zero classical signatures).
+    PureMlDsa87,
+}
+
+impl SigningProfile {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HybridEd25519MlDsa87 => "hybrid_ed25519_mldsa87",
+            Self::HybridP384MlDsa87 => "hybrid_p384_mldsa87",
+            Self::PureMlDsa87 => "pure_mldsa87",
+        }
+    }
+
+    #[must_use]
+    pub const fn omaha_header_value(self) -> &'static str {
+        match self {
+            Self::HybridEd25519MlDsa87 => "ed25519+mldsa87",
+            Self::HybridP384MlDsa87 => "ecdsa-p384+mldsa87",
+            Self::PureMlDsa87 => "mldsa87",
+        }
+    }
+}
+
+impl fmt::Display for SigningProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SigningProfile {
+    type Err = EnvelopeError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "hybrid_ed25519_mldsa87" | "ed25519+mldsa87" => Ok(Self::HybridEd25519MlDsa87),
+            "hybrid_p384_mldsa87" | "ecdsa-p384+mldsa87" => Ok(Self::HybridP384MlDsa87),
+            "pure_mldsa87" | "mldsa87" => Ok(Self::PureMlDsa87),
+            other => Err(EnvelopeError::InvalidEnvelope(format!(
+                "unsupported signing_profile '{other}'"
+            ))),
+        }
+    }
+}
+
+impl Serialize for SigningProfile {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SigningProfile {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_str(&raw).map_err(de::Error::custom)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum EnvelopeError {
@@ -238,11 +332,16 @@ pub struct EnrollEndpoints {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollTrustAnchors {
-    pub org_ed25519_pubkey_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_ed25519_pubkey_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_p384_pubkey_b64: Option<String>,
     pub org_mldsa87_pubkey_b64: String,
     pub org_tls_ca_pem_sha256: String,
     #[serde(default)]
     pub offutt_ed25519_pubkey_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offutt_p384_pubkey_b64: Option<String>,
     #[serde(default)]
     pub offutt_mldsa87_pubkey_b64: Option<String>,
 }
@@ -452,27 +551,32 @@ impl EnterprisePayload for EnrollPayload {
         if let Some(ref url) = self.endpoints.telemetry_api_url {
             validate_https_url("endpoints.telemetry_api_url", url)?;
         }
-        decode_ed25519_pubkey_b64(&self.trust_anchors.org_ed25519_pubkey_b64)?;
+        if let Some(ref ed_pk) = self.trust_anchors.org_ed25519_pubkey_b64 {
+            decode_ed25519_pubkey_b64(ed_pk)?;
+        }
+        if let Some(ref p384_pk) = self.trust_anchors.org_p384_pubkey_b64 {
+            decode_p384_pubkey_b64(p384_pk)?;
+        }
         decode_mldsa87_pubkey_b64(&self.trust_anchors.org_mldsa87_pubkey_b64)?;
         validate_hex_exact(
             "trust_anchors.org_tls_ca_pem_sha256",
             &self.trust_anchors.org_tls_ca_pem_sha256,
             64,
         )?;
-        match (
-            self.trust_anchors.offutt_ed25519_pubkey_b64.as_deref(),
-            self.trust_anchors.offutt_mldsa87_pubkey_b64.as_deref(),
-        ) {
-            (Some(ed_pk), Some(ml_pk)) => {
-                decode_ed25519_pubkey_b64(ed_pk)?;
-                decode_mldsa87_pubkey_b64(ml_pk)?;
-            }
-            (None, None) => {}
-            _ => {
-                return Err(EnvelopeError::InvalidEnvelope(
-                    "trust_anchors must provide both offutt_ed25519_pubkey_b64 and offutt_mldsa87_pubkey_b64 or neither (hybrid downgrade rejected)".into(),
-                ));
-            }
+        let has_offutt_ed = self.trust_anchors.offutt_ed25519_pubkey_b64.is_some();
+        let has_offutt_p384 = self.trust_anchors.offutt_p384_pubkey_b64.is_some();
+        if let Some(ed_pk) = self.trust_anchors.offutt_ed25519_pubkey_b64.as_deref() {
+            decode_ed25519_pubkey_b64(ed_pk)?;
+        }
+        if let Some(p384_pk) = self.trust_anchors.offutt_p384_pubkey_b64.as_deref() {
+            decode_p384_pubkey_b64(p384_pk)?;
+        }
+        if let Some(ml_pk) = self.trust_anchors.offutt_mldsa87_pubkey_b64.as_deref() {
+            decode_mldsa87_pubkey_b64(ml_pk)?;
+        } else if has_offutt_ed || has_offutt_p384 {
+            return Err(EnvelopeError::InvalidEnvelope(
+                "trust_anchors must provide offutt_mldsa87_pubkey_b64 whenever an Offutt classical anchor is specified (hybrid downgrade rejected)".into(),
+            ));
         }
         Ok(())
     }
@@ -608,13 +712,17 @@ impl EnterprisePayload for ActionPayload {
     }
 }
 
-/// Flat dual-signed enterprise envelope (`Ed25519 + FIPS 204 ML-DSA-87`).
+/// Flat signed enterprise envelope supporting `hybrid_ed25519_mldsa87`,
+/// `hybrid_p384_mldsa87`, and `pure_mldsa87`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedEnvelope<T> {
     pub payload: T,
-    pub key_id: String,
+    pub signing_profile: Option<SigningProfile>,
+    pub key_id: Option<String>,
+    pub p384_key_id: Option<String>,
     pub pqc_key_id: String,
-    pub signature_ed25519_b64: String,
+    pub signature_ed25519_b64: Option<String>,
+    pub signature_p384_b64: Option<String>,
     pub signature_ml_dsa_87_b64: String,
 }
 
@@ -638,14 +746,32 @@ impl<T: Serialize> Serialize for SignedEnvelope<T> {
                 )));
             }
         }
-        let mut map =
-            serializer.serialize_map(Some(payload_obj.len() + RESERVED_SIG_FIELDS.len()))?;
+        let extra_fields = 2
+            + usize::from(self.signing_profile.is_some())
+            + usize::from(self.key_id.is_some())
+            + usize::from(self.p384_key_id.is_some())
+            + usize::from(self.signature_ed25519_b64.is_some())
+            + usize::from(self.signature_p384_b64.is_some());
+        let mut map = serializer.serialize_map(Some(payload_obj.len() + extra_fields))?;
         for (k, v) in payload_obj {
             map.serialize_entry(k, v)?;
         }
-        map.serialize_entry("key_id", &self.key_id)?;
+        if let Some(profile) = self.signing_profile {
+            map.serialize_entry("signing_profile", &profile)?;
+        }
+        if let Some(ref kid) = self.key_id {
+            map.serialize_entry("key_id", kid)?;
+        }
+        if let Some(ref p384_kid) = self.p384_key_id {
+            map.serialize_entry("p384_key_id", p384_kid)?;
+        }
         map.serialize_entry("pqc_key_id", &self.pqc_key_id)?;
-        map.serialize_entry("signature_ed25519_b64", &self.signature_ed25519_b64)?;
+        if let Some(ref ed_sig) = self.signature_ed25519_b64 {
+            map.serialize_entry("signature_ed25519_b64", ed_sig)?;
+        }
+        if let Some(ref p384_sig) = self.signature_p384_b64 {
+            map.serialize_entry("signature_p384_b64", p384_sig)?;
+        }
         map.serialize_entry("signature_ml_dsa_87_b64", &self.signature_ml_dsa_87_b64)?;
         map.end()
     }
@@ -788,9 +914,12 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for SignedEnvelope<T> {
                 A: MapAccess<'de>,
             {
                 let mut seen = BTreeSet::new();
+                let mut signing_profile: Option<SigningProfile> = None;
                 let mut key_id: Option<String> = None;
+                let mut p384_key_id: Option<String> = None;
                 let mut pqc_key_id: Option<String> = None;
                 let mut signature_ed25519_b64: Option<String> = None;
+                let mut signature_p384_b64: Option<String> = None;
                 let mut signature_ml_dsa_87_b64: Option<String> = None;
                 let mut payload_map = serde_json::Map::new();
 
@@ -799,10 +928,17 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for SignedEnvelope<T> {
                         return Err(de::Error::custom(format!("duplicate JSON field '{key}'")));
                     }
                     match key.as_str() {
-                        "key_id" => key_id = Some(map.next_value::<String>()?),
+                        "signing_profile" => {
+                            signing_profile = map.next_value::<Option<SigningProfile>>()?
+                        }
+                        "key_id" => key_id = map.next_value::<Option<String>>()?,
+                        "p384_key_id" => p384_key_id = map.next_value::<Option<String>>()?,
                         "pqc_key_id" => pqc_key_id = Some(map.next_value::<String>()?),
                         "signature_ed25519_b64" => {
-                            signature_ed25519_b64 = Some(map.next_value::<String>()?)
+                            signature_ed25519_b64 = map.next_value::<Option<String>>()?
+                        }
+                        "signature_p384_b64" => {
+                            signature_p384_b64 = map.next_value::<Option<String>>()?
                         }
                         "signature_ml_dsa_87_b64" => {
                             signature_ml_dsa_87_b64 = Some(map.next_value::<String>()?)
@@ -814,11 +950,8 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for SignedEnvelope<T> {
                     }
                 }
 
-                let key_id = key_id.ok_or_else(|| de::Error::missing_field("key_id"))?;
                 let pqc_key_id =
                     pqc_key_id.ok_or_else(|| de::Error::missing_field("pqc_key_id"))?;
-                let signature_ed25519_b64 = signature_ed25519_b64
-                    .ok_or_else(|| de::Error::missing_field("signature_ed25519_b64"))?;
                 let signature_ml_dsa_87_b64 = signature_ml_dsa_87_b64
                     .ok_or_else(|| de::Error::missing_field("signature_ml_dsa_87_b64"))?;
 
@@ -827,9 +960,12 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for SignedEnvelope<T> {
 
                 Ok(SignedEnvelope {
                     payload,
+                    signing_profile,
                     key_id,
+                    p384_key_id,
                     pqc_key_id,
                     signature_ed25519_b64,
+                    signature_p384_b64,
                     signature_ml_dsa_87_b64,
                 })
             }
@@ -848,6 +984,7 @@ pub struct VerifyOptions {
     pub last_action_seq: Option<u64>,
     pub expected_device_id: Option<String>,
     pub expected_tpm_ek_sha256: Option<String>,
+    pub required_profile: Option<SigningProfile>,
 }
 
 impl VerifyOptions {
@@ -861,7 +998,26 @@ impl VerifyOptions {
             last_action_seq: None,
             expected_device_id: None,
             expected_tpm_ek_sha256: None,
+            required_profile: None,
         }
+    }
+}
+
+/// Organization verifying keys supplied to profile-aware envelope verification.
+#[derive(Clone, Copy)]
+pub struct OrgVerifyingKeys<'a> {
+    pub ed25519: Option<&'a VerifyingKey>,
+    pub p384_sec1: Option<&'a [u8; P384_PUBKEY_SEC1_LEN]>,
+    pub mldsa87: &'a ml_dsa_87::PublicKey,
+}
+
+impl fmt::Debug for OrgVerifyingKeys<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OrgVerifyingKeys")
+            .field("ed25519", &self.ed25519.map(ed25519_key_id))
+            .field("p384_sec1", &self.p384_sec1.map(p384_key_id))
+            .field("mldsa87", &mldsa87_key_id(self.mldsa87))
+            .finish()
     }
 }
 
@@ -877,6 +1033,13 @@ pub enum AnySignedEnvelope {
 pub fn ed25519_key_id(verifying_key: &VerifyingKey) -> String {
     let digest = Sha256::digest(verifying_key.as_bytes());
     hex::encode(&digest[..8])
+}
+
+/// Computes `p384_key_id` as the first 8 bytes of `SHA-256(sec1_97B)` in lowercase hex.
+#[must_use]
+pub fn p384_key_id(sec1_pubkey: &[u8; P384_PUBKEY_SEC1_LEN]) -> String {
+    let digest = ring_digest(&RING_SHA256, sec1_pubkey);
+    hex::encode(&digest.as_ref()[..8])
 }
 
 /// Computes `pqc_key_id` as the first 8 bytes of `SHA-256(raw_mldsa87_pk)` in lowercase hex.
@@ -896,6 +1059,58 @@ pub fn decode_ed25519_pubkey_b64(b64: &str) -> Result<VerifyingKey> {
     })?;
     VerifyingKey::from_bytes(&arr)
         .map_err(|e| EnvelopeError::InvalidEnvelope(format!("invalid Ed25519 public key: {e}")))
+}
+
+/// Decodes a 97-byte uncompressed SEC1 `P-384` public key (`0x04 || X(48) || Y(48)`) from standard Base64.
+pub fn decode_p384_pubkey_b64(b64: &str) -> Result<[u8; P384_PUBKEY_SEC1_LEN]> {
+    let raw = BASE64
+        .decode(b64)
+        .map_err(|e| EnvelopeError::InvalidEnvelope(format!("invalid P-384 pubkey b64: {e}")))?;
+    let arr: [u8; P384_PUBKEY_SEC1_LEN] = raw.try_into().map_err(|_| {
+        EnvelopeError::InvalidEnvelope(format!(
+            "P-384 pubkey must decode to exactly {P384_PUBKEY_SEC1_LEN} raw SEC1 bytes"
+        ))
+    })?;
+    if arr[0] != 0x04 || arr[1..].iter().all(|&b| b == 0) {
+        return Err(EnvelopeError::InvalidEnvelope(
+            "P-384 pubkey must be a non-zero 97-byte uncompressed SEC1 point".into(),
+        ));
+    }
+    Ok(arr)
+}
+
+/// Decodes a `P-384` public key from either SPKI PEM (`-----BEGIN PUBLIC KEY-----`)
+/// or raw 97-byte uncompressed SEC1 Base64.
+pub fn decode_p384_pubkey_str(text: &str) -> Result<[u8; P384_PUBKEY_SEC1_LEN]> {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("-----BEGIN PUBLIC KEY-----") {
+        let Some((body, _)) = rest.split_once("-----END PUBLIC KEY-----") else {
+            return Err(EnvelopeError::InvalidEnvelope(
+                "truncated P-384 SPKI PEM public key".into(),
+            ));
+        };
+        let clean: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let der = BASE64.decode(&clean).map_err(|e| {
+            EnvelopeError::InvalidEnvelope(format!("invalid P-384 SPKI PEM base64: {e}"))
+        })?;
+        if der.len() != P384_SPKI_DER_PREFIX.len() + P384_PUBKEY_SEC1_LEN
+            || !der.starts_with(&P384_SPKI_DER_PREFIX)
+        {
+            return Err(EnvelopeError::InvalidEnvelope(
+                "P-384 SPKI PEM must be an uncompressed secp384r1 SubjectPublicKeyInfo".into(),
+            ));
+        }
+        let mut arr = [0u8; P384_PUBKEY_SEC1_LEN];
+        arr.copy_from_slice(&der[P384_SPKI_DER_PREFIX.len()..]);
+        if arr[0] != 0x04 || arr[1..].iter().all(|&b| b == 0) {
+            return Err(EnvelopeError::InvalidEnvelope(
+                "P-384 SPKI PEM contains invalid uncompressed SEC1 point".into(),
+            ));
+        }
+        Ok(arr)
+    } else {
+        decode_p384_pubkey_b64(trimmed)
+    }
 }
 
 /// Decodes a raw 2592-byte FIPS 204 ML-DSA-87 public key from standard Base64.
@@ -994,6 +1209,24 @@ fn verify_ed25519_b64(
         .map_err(|e| EnvelopeError::InvalidSignature(format!("Ed25519 verify failed: {e}")))
 }
 
+fn verify_p384_b64(
+    sec1_pubkey: &[u8; P384_PUBKEY_SEC1_LEN],
+    data: &[u8],
+    signature_b64: &str,
+) -> Result<()> {
+    let raw = BASE64
+        .decode(signature_b64)
+        .map_err(|e| EnvelopeError::InvalidSignature(format!("invalid P-384 base64: {e}")))?;
+    if raw.len() != P384_SIG_LEN {
+        return Err(EnvelopeError::InvalidSignature(format!(
+            "invalid P-384 sig length (expected {P384_SIG_LEN} raw IEEE P1363 bytes)"
+        )));
+    }
+    UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, sec1_pubkey)
+        .verify(data, &raw)
+        .map_err(|_| EnvelopeError::InvalidSignature("ECDSA P-384 verify failed".into()))
+}
+
 fn verify_mldsa87_b64(
     public_key: &ml_dsa_87::PublicKey,
     data: &[u8],
@@ -1017,31 +1250,26 @@ fn verify_mldsa87_b64(
     Ok(())
 }
 
-/// Verifies key IDs, BOTH Ed25519 and FIPS 204 ML-DSA-87 signatures, schema invariants,
+/// Verifies key IDs, profile-mandated signature(s), schema invariants,
 /// and anti-freeze timestamp bounds on a signed enterprise envelope.
-pub fn verify_envelope<'a, T: EnterprisePayload>(
+pub fn verify_envelope_with_keys<'a, T: EnterprisePayload>(
     envelope: &'a SignedEnvelope<T>,
-    ed_verifying_key: &VerifyingKey,
-    mldsa_verifying_key: &ml_dsa_87::PublicKey,
+    keys: &OrgVerifyingKeys<'_>,
     opts: &VerifyOptions,
 ) -> Result<&'a T> {
-    validate_hex_exact("key_id", &envelope.key_id, 16)?;
-    validate_hex_exact("pqc_key_id", &envelope.pqc_key_id, 16)?;
-
-    let expected_key_id = ed25519_key_id(ed_verifying_key);
-    let key_matches: bool = envelope
-        .key_id
-        .as_bytes()
-        .ct_eq(expected_key_id.as_bytes())
-        .into();
-    if !key_matches {
-        return Err(EnvelopeError::InvalidSignature(format!(
-            "envelope key_id '{}' does not match Ed25519 verifying key '{expected_key_id}'",
-            envelope.key_id
-        )));
+    let profile = envelope.signing_profile.unwrap_or_default();
+    if let Some(required) = opts.required_profile {
+        if profile != required {
+            return Err(EnvelopeError::InvalidSignature(format!(
+                "envelope signing_profile '{}' does not match required '{}'",
+                profile.as_str(),
+                required.as_str()
+            )));
+        }
     }
 
-    let expected_pqc_key_id = mldsa87_key_id(mldsa_verifying_key);
+    validate_hex_exact("pqc_key_id", &envelope.pqc_key_id, 16)?;
+    let expected_pqc_key_id = mldsa87_key_id(keys.mldsa87);
     let pqc_key_matches: bool = envelope
         .pqc_key_id
         .as_bytes()
@@ -1053,14 +1281,6 @@ pub fn verify_envelope<'a, T: EnterprisePayload>(
             envelope.pqc_key_id
         )));
     }
-
-    if envelope.signature_ed25519_b64.is_empty()
-        || envelope.signature_ed25519_b64.trim() != envelope.signature_ed25519_b64
-    {
-        return Err(EnvelopeError::InvalidSignature(
-            "missing or non-canonical Ed25519 signature".into(),
-        ));
-    }
     if envelope.signature_ml_dsa_87_b64.is_empty()
         || envelope.signature_ml_dsa_87_b64.trim() != envelope.signature_ml_dsa_87_b64
     {
@@ -1069,17 +1289,115 @@ pub fn verify_envelope<'a, T: EnterprisePayload>(
         ));
     }
 
+    match profile {
+        SigningProfile::HybridEd25519MlDsa87 => {
+            if envelope.p384_key_id.is_some() || envelope.signature_p384_b64.is_some() {
+                return Err(EnvelopeError::InvalidSignature(
+                    "hybrid_ed25519_mldsa87 envelope must not carry P-384 signature fields".into(),
+                ));
+            }
+            let ed_vk = keys.ed25519.ok_or_else(|| {
+                EnvelopeError::InvalidSignature(
+                    "missing Ed25519 verifying key for hybrid_ed25519_mldsa87 profile".into(),
+                )
+            })?;
+            let key_id = envelope
+                .key_id
+                .as_deref()
+                .ok_or_else(|| EnvelopeError::InvalidSignature("missing Ed25519 key_id".into()))?;
+            validate_hex_exact("key_id", key_id, 16)?;
+            let expected_key_id = ed25519_key_id(ed_vk);
+            let key_matches: bool = key_id.as_bytes().ct_eq(expected_key_id.as_bytes()).into();
+            if !key_matches {
+                return Err(EnvelopeError::InvalidSignature(format!(
+                    "envelope key_id '{key_id}' does not match Ed25519 verifying key '{expected_key_id}'"
+                )));
+            }
+            let sig_ed = envelope.signature_ed25519_b64.as_deref().ok_or_else(|| {
+                EnvelopeError::InvalidSignature("missing Ed25519 signature".into())
+            })?;
+            if sig_ed.is_empty() || sig_ed.trim() != sig_ed {
+                return Err(EnvelopeError::InvalidSignature(
+                    "missing or non-canonical Ed25519 signature".into(),
+                ));
+            }
+        }
+        SigningProfile::HybridP384MlDsa87 => {
+            if envelope.key_id.is_some() || envelope.signature_ed25519_b64.is_some() {
+                return Err(EnvelopeError::InvalidSignature(
+                    "hybrid_p384_mldsa87 envelope must not carry Ed25519 signature fields".into(),
+                ));
+            }
+            let p384_pk = keys.p384_sec1.ok_or_else(|| {
+                EnvelopeError::InvalidSignature(
+                    "missing P-384 verifying key for hybrid_p384_mldsa87 profile".into(),
+                )
+            })?;
+            let p384_kid = envelope
+                .p384_key_id
+                .as_deref()
+                .ok_or_else(|| EnvelopeError::InvalidSignature("missing p384_key_id".into()))?;
+            validate_hex_exact("p384_key_id", p384_kid, 16)?;
+            let expected_p384_kid = p384_key_id(p384_pk);
+            let key_matches: bool = p384_kid
+                .as_bytes()
+                .ct_eq(expected_p384_kid.as_bytes())
+                .into();
+            if !key_matches {
+                return Err(EnvelopeError::InvalidSignature(format!(
+                    "envelope p384_key_id '{p384_kid}' does not match P-384 verifying key '{expected_p384_kid}'"
+                )));
+            }
+            let sig_p384 = envelope
+                .signature_p384_b64
+                .as_deref()
+                .ok_or_else(|| EnvelopeError::InvalidSignature("missing P-384 signature".into()))?;
+            if sig_p384.is_empty() || sig_p384.trim() != sig_p384 {
+                return Err(EnvelopeError::InvalidSignature(
+                    "missing or non-canonical P-384 signature".into(),
+                ));
+            }
+        }
+        SigningProfile::PureMlDsa87 => {
+            if envelope.key_id.is_some()
+                || envelope.signature_ed25519_b64.is_some()
+                || envelope.p384_key_id.is_some()
+                || envelope.signature_p384_b64.is_some()
+            {
+                return Err(EnvelopeError::InvalidSignature(
+                    "pure_mldsa87 profile prohibits classical key_id or signature fields".into(),
+                ));
+            }
+        }
+    }
+
     envelope.payload.validate_payload()?;
 
     let signing_msg = envelope_signing_message(&envelope.payload)?;
-    // Dual-verification invariant: BOTH Ed25519 and ML-DSA-87 MUST verify.
-    verify_ed25519_b64(
-        ed_verifying_key,
-        &signing_msg,
-        &envelope.signature_ed25519_b64,
-    )?;
+    match profile {
+        SigningProfile::HybridEd25519MlDsa87 => {
+            let ed_vk = keys.ed25519.ok_or_else(|| {
+                EnvelopeError::InvalidSignature("missing Ed25519 verifying key".into())
+            })?;
+            let sig_ed = envelope.signature_ed25519_b64.as_deref().ok_or_else(|| {
+                EnvelopeError::InvalidSignature("missing Ed25519 signature".into())
+            })?;
+            verify_ed25519_b64(ed_vk, &signing_msg, sig_ed)?;
+        }
+        SigningProfile::HybridP384MlDsa87 => {
+            let p384_pk = keys.p384_sec1.ok_or_else(|| {
+                EnvelopeError::InvalidSignature("missing P-384 verifying key".into())
+            })?;
+            let sig_p384 = envelope
+                .signature_p384_b64
+                .as_deref()
+                .ok_or_else(|| EnvelopeError::InvalidSignature("missing P-384 signature".into()))?;
+            verify_p384_b64(p384_pk, &signing_msg, sig_p384)?;
+        }
+        SigningProfile::PureMlDsa87 => {}
+    }
     verify_mldsa87_b64(
-        mldsa_verifying_key,
+        keys.mldsa87,
         &signing_msg,
         T::MLDSA_CONTEXT,
         &envelope.signature_ml_dsa_87_b64,
@@ -1105,6 +1423,22 @@ pub fn verify_envelope<'a, T: EnterprisePayload>(
     Ok(&envelope.payload)
 }
 
+/// Verifies key IDs, BOTH Ed25519 and FIPS 204 ML-DSA-87 signatures, schema invariants,
+/// and anti-freeze timestamp bounds on a signed enterprise envelope.
+pub fn verify_envelope<'a, T: EnterprisePayload>(
+    envelope: &'a SignedEnvelope<T>,
+    ed_verifying_key: &VerifyingKey,
+    mldsa_verifying_key: &ml_dsa_87::PublicKey,
+    opts: &VerifyOptions,
+) -> Result<&'a T> {
+    let keys = OrgVerifyingKeys {
+        ed25519: Some(ed_verifying_key),
+        p384_sec1: None,
+        mldsa87: mldsa_verifying_key,
+    };
+    verify_envelope_with_keys(envelope, &keys, opts)
+}
+
 fn enforce_min_epoch(min_epoch: Option<u64>, candidate: u64) -> Result<()> {
     if let Some(current) = min_epoch {
         if candidate < current {
@@ -1126,6 +1460,16 @@ fn enforce_action_seq_monotonic(last_action_seq: Option<u64>, candidate_seq: u64
     Ok(())
 }
 
+pub fn verify_enroll_envelope_with_keys<'a>(
+    envelope: &'a SignedEnrollEnvelope,
+    keys: &OrgVerifyingKeys<'_>,
+    opts: &VerifyOptions,
+) -> Result<&'a EnrollPayload> {
+    let payload = verify_envelope_with_keys(envelope, keys, opts)?;
+    enforce_min_epoch(opts.min_epoch, payload.epoch)?;
+    Ok(payload)
+}
+
 pub fn verify_enroll_envelope<'a>(
     envelope: &'a SignedEnrollEnvelope,
     ed_verifying_key: &VerifyingKey,
@@ -1134,6 +1478,16 @@ pub fn verify_enroll_envelope<'a>(
 ) -> Result<&'a EnrollPayload> {
     let payload = verify_envelope(envelope, ed_verifying_key, mldsa_verifying_key, opts)?;
     enforce_min_epoch(opts.min_epoch, payload.epoch)?;
+    Ok(payload)
+}
+
+pub fn verify_policy_envelope_with_keys<'a>(
+    envelope: &'a SignedPolicyEnvelope,
+    keys: &OrgVerifyingKeys<'_>,
+    opts: &VerifyOptions,
+) -> Result<&'a PolicyPayload> {
+    let payload = verify_envelope_with_keys(envelope, keys, opts)?;
+    enforce_min_epoch(opts.min_epoch, payload.policy_epoch)?;
     Ok(payload)
 }
 
@@ -1148,13 +1502,12 @@ pub fn verify_policy_envelope<'a>(
     Ok(payload)
 }
 
-pub fn verify_action_envelope<'a>(
+pub fn verify_action_envelope_with_keys<'a>(
     envelope: &'a SignedActionEnvelope,
-    ed_verifying_key: &VerifyingKey,
-    mldsa_verifying_key: &ml_dsa_87::PublicKey,
+    keys: &OrgVerifyingKeys<'_>,
     opts: &VerifyOptions,
 ) -> Result<&'a ActionPayload> {
-    let payload = verify_envelope(envelope, ed_verifying_key, mldsa_verifying_key, opts)?;
+    let payload = verify_envelope_with_keys(envelope, keys, opts)?;
     enforce_action_seq_monotonic(opts.last_action_seq, payload.action_seq)?;
     if let Some(ref expected_dev) = opts.expected_device_id {
         if payload.target_device_id != *expected_dev {
@@ -1177,6 +1530,20 @@ pub fn verify_action_envelope<'a>(
         }
     }
     Ok(payload)
+}
+
+pub fn verify_action_envelope<'a>(
+    envelope: &'a SignedActionEnvelope,
+    ed_verifying_key: &VerifyingKey,
+    mldsa_verifying_key: &ml_dsa_87::PublicKey,
+    opts: &VerifyOptions,
+) -> Result<&'a ActionPayload> {
+    let keys = OrgVerifyingKeys {
+        ed25519: Some(ed_verifying_key),
+        p384_sec1: None,
+        mldsa87: mldsa_verifying_key,
+    };
+    verify_action_envelope_with_keys(envelope, &keys, opts)
 }
 
 pub fn parse_any_envelope(raw_json: &str) -> Result<AnySignedEnvelope> {
@@ -1204,25 +1571,38 @@ pub fn parse_any_envelope(raw_json: &str) -> Result<AnySignedEnvelope> {
     }
 }
 
+pub fn verify_any_envelope_with_keys(
+    raw_json: &str,
+    keys: &OrgVerifyingKeys<'_>,
+    opts: &VerifyOptions,
+) -> Result<AnySignedEnvelope> {
+    let env = parse_any_envelope(raw_json)?;
+    match &env {
+        AnySignedEnvelope::Enroll(e) => {
+            verify_enroll_envelope_with_keys(e, keys, opts)?;
+        }
+        AnySignedEnvelope::Policy(p) => {
+            verify_policy_envelope_with_keys(p, keys, opts)?;
+        }
+        AnySignedEnvelope::Action(a) => {
+            verify_action_envelope_with_keys(a, keys, opts)?;
+        }
+    }
+    Ok(env)
+}
+
 pub fn verify_any_envelope(
     raw_json: &str,
     ed_verifying_key: &VerifyingKey,
     mldsa_verifying_key: &ml_dsa_87::PublicKey,
     opts: &VerifyOptions,
 ) -> Result<AnySignedEnvelope> {
-    let env = parse_any_envelope(raw_json)?;
-    match &env {
-        AnySignedEnvelope::Enroll(e) => {
-            verify_enroll_envelope(e, ed_verifying_key, mldsa_verifying_key, opts)?;
-        }
-        AnySignedEnvelope::Policy(p) => {
-            verify_policy_envelope(p, ed_verifying_key, mldsa_verifying_key, opts)?;
-        }
-        AnySignedEnvelope::Action(a) => {
-            verify_action_envelope(a, ed_verifying_key, mldsa_verifying_key, opts)?;
-        }
-    }
-    Ok(env)
+    let keys = OrgVerifyingKeys {
+        ed25519: Some(ed_verifying_key),
+        p384_sec1: None,
+        mldsa87: mldsa_verifying_key,
+    };
+    verify_any_envelope_with_keys(raw_json, &keys, opts)
 }
 
 fn validate_time_bounds(
@@ -1496,8 +1876,8 @@ mod tests {
             fix["enroll"]["signing_message_sha256"].as_str().unwrap()
         );
         assert_eq!(
-            enroll_env.signature_ed25519_b64,
-            fix["enroll"]["signature_ed25519_b64"].as_str().unwrap()
+            enroll_env.signature_ed25519_b64.as_deref(),
+            Some(fix["enroll"]["signature_ed25519_b64"].as_str().unwrap())
         );
         assert_eq!(
             hex::encode(Sha256::digest(
@@ -1528,8 +1908,8 @@ mod tests {
             fix["policy"]["signing_message_sha256"].as_str().unwrap()
         );
         assert_eq!(
-            policy_env.signature_ed25519_b64,
-            fix["policy"]["signature_ed25519_b64"].as_str().unwrap()
+            policy_env.signature_ed25519_b64.as_deref(),
+            Some(fix["policy"]["signature_ed25519_b64"].as_str().unwrap())
         );
         assert_eq!(
             hex::encode(Sha256::digest(
@@ -1573,8 +1953,8 @@ mod tests {
             fix["action"]["signing_message_sha256"].as_str().unwrap()
         );
         assert_eq!(
-            action_env.signature_ed25519_b64,
-            fix["action"]["signature_ed25519_b64"].as_str().unwrap()
+            action_env.signature_ed25519_b64.as_deref(),
+            Some(fix["action"]["signature_ed25519_b64"].as_str().unwrap())
         );
         assert_eq!(
             hex::encode(Sha256::digest(
@@ -1617,8 +1997,11 @@ mod tests {
 
         // Missing/empty Ed25519 signature.
         let mut no_ed = base.clone();
-        no_ed.signature_ed25519_b64.clear();
+        no_ed.signature_ed25519_b64 = Some(String::new());
         assert!(verify_policy_envelope(&no_ed, &ed_vk, &ml_pk, &opts).is_err());
+        let mut none_ed = base.clone();
+        none_ed.signature_ed25519_b64 = None;
+        assert!(verify_policy_envelope(&none_ed, &ed_vk, &ml_pk, &opts).is_err());
 
         // Missing/empty ML-DSA-87 signature.
         let mut no_ml = base.clone();
@@ -1634,14 +2017,16 @@ mod tests {
 
         // Tampered Ed25519 signature (valid ML-DSA-87 still must NOT pass).
         let mut bad_ed = base.clone();
-        let mut ed_bytes = BASE64.decode(&bad_ed.signature_ed25519_b64).unwrap();
+        let mut ed_bytes = BASE64
+            .decode(bad_ed.signature_ed25519_b64.as_deref().unwrap())
+            .unwrap();
         ed_bytes[0] ^= 0x01;
-        bad_ed.signature_ed25519_b64 = BASE64.encode(&ed_bytes);
+        bad_ed.signature_ed25519_b64 = Some(BASE64.encode(&ed_bytes));
         assert!(verify_policy_envelope(&bad_ed, &ed_vk, &ml_pk, &opts).is_err());
 
         // Wrong key_id / pqc_key_id.
         let mut bad_kid = base.clone();
-        bad_kid.key_id = "0000000000000000".into();
+        bad_kid.key_id = Some("0000000000000000".into());
         assert!(verify_policy_envelope(&bad_kid, &ed_vk, &ml_pk, &opts).is_err());
 
         let mut bad_pkid = base.clone();
@@ -1773,18 +2158,164 @@ mod tests {
         partial_anchor
             .payload
             .trust_anchors
-            .offutt_ed25519_pubkey_b64 = Some(
-            partial_anchor
-                .payload
-                .trust_anchors
-                .org_ed25519_pubkey_b64
-                .clone(),
-        );
+            .offutt_ed25519_pubkey_b64 = partial_anchor
+            .payload
+            .trust_anchors
+            .org_ed25519_pubkey_b64
+            .clone();
         partial_anchor
             .payload
             .trust_anchors
             .offutt_mldsa87_pubkey_b64 = None;
         assert!(partial_anchor.payload.validate_payload().is_err());
+    }
+
+    #[test]
+    fn signing_profile_parses_all_aliases_and_rejects_unknown() {
+        assert_eq!(
+            "hybrid_ed25519_mldsa87".parse::<SigningProfile>().unwrap(),
+            SigningProfile::HybridEd25519MlDsa87
+        );
+        assert_eq!(
+            "ed25519+mldsa87".parse::<SigningProfile>().unwrap(),
+            SigningProfile::HybridEd25519MlDsa87
+        );
+        assert_eq!(
+            "hybrid_p384_mldsa87".parse::<SigningProfile>().unwrap(),
+            SigningProfile::HybridP384MlDsa87
+        );
+        assert_eq!(
+            "ecdsa-p384+mldsa87".parse::<SigningProfile>().unwrap(),
+            SigningProfile::HybridP384MlDsa87
+        );
+        assert_eq!(
+            "pure_mldsa87".parse::<SigningProfile>().unwrap(),
+            SigningProfile::PureMlDsa87
+        );
+        assert_eq!(
+            "mldsa87".parse::<SigningProfile>().unwrap(),
+            SigningProfile::PureMlDsa87
+        );
+        assert!("es256+mldsa87".parse::<SigningProfile>().is_err());
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "ring P-384 FFI and slow PQC lattice crypto under Miri; verified natively"
+    )]
+    fn verifies_hybrid_p384_mldsa87_and_pure_mldsa87_profiles_and_rejects_downgrades() {
+        use fips204::traits::{KeyGen, Signer as MlDsaSigner};
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P384_SHA384_FIXED_SIGNING};
+
+        let fix = load_fixture();
+        let (ed_vk, _, now) = fixture_keys(&fix);
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng)
+            .expect("P-384 keygen");
+        let p384_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+                .expect("P-384 parse");
+        let p384_pk: [u8; P384_PUBKEY_SEC1_LEN] = p384_kp
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("97-byte SEC1 P-384 pubkey");
+        let p384_b64 = BASE64.encode(p384_pk);
+        assert_eq!(decode_p384_pubkey_b64(&p384_b64).unwrap(), p384_pk);
+
+        let (ml_pk, ml_sk) = ml_dsa_87::KG::try_keygen().expect("ml-dsa-87 keygen");
+
+        // Build an enrollment envelope with P-384 + ML-DSA-87 trust anchors signed under HybridP384MlDsa87.
+        let mut enroll_env: SignedEnrollEnvelope =
+            serde_json::from_value(fix["enroll"]["envelope"].clone()).unwrap();
+        enroll_env.payload.trust_anchors.org_ed25519_pubkey_b64 = None;
+        enroll_env.payload.trust_anchors.org_p384_pubkey_b64 = Some(p384_b64.clone());
+        enroll_env.payload.trust_anchors.org_mldsa87_pubkey_b64 =
+            BASE64.encode(ml_pk.clone().into_bytes());
+        enroll_env.payload.trust_anchors.offutt_p384_pubkey_b64 = Some(p384_b64);
+        enroll_env.payload.trust_anchors.offutt_mldsa87_pubkey_b64 =
+            Some(BASE64.encode(ml_pk.clone().into_bytes()));
+
+        let enroll_msg = envelope_signing_message(&enroll_env.payload).unwrap();
+        let enroll_p384_sig = p384_kp.sign(&rng, &enroll_msg).unwrap();
+        let enroll_ml_sig = ml_sk.try_sign(&enroll_msg, ENROLL_MLDSA_CONTEXT).unwrap();
+        let p384_env = SignedEnrollEnvelope {
+            payload: enroll_env.payload.clone(),
+            signing_profile: Some(SigningProfile::HybridP384MlDsa87),
+            key_id: None,
+            p384_key_id: Some(p384_key_id(&p384_pk)),
+            pqc_key_id: mldsa87_key_id(&ml_pk),
+            signature_ed25519_b64: None,
+            signature_p384_b64: Some(BASE64.encode(enroll_p384_sig.as_ref())),
+            signature_ml_dsa_87_b64: BASE64.encode(enroll_ml_sig),
+        };
+
+        let p384_json = serde_json::to_string(&p384_env).unwrap();
+        let parsed: SignedEnrollEnvelope = serde_json::from_str(&p384_json).unwrap();
+        assert_eq!(parsed, p384_env);
+
+        let keys_p384 = OrgVerifyingKeys {
+            ed25519: Some(&ed_vk),
+            p384_sec1: Some(&p384_pk),
+            mldsa87: &ml_pk,
+        };
+        let opts = VerifyOptions::at(now);
+        assert!(verify_enroll_envelope_with_keys(&parsed, &keys_p384, &opts).is_ok());
+
+        // HybridP384MlDsa87 fails closed if P-384 signature is tampered or Ed25519 field is injected.
+        let mut bad_p384_sig = parsed.clone();
+        let mut raw_sig = BASE64
+            .decode(bad_p384_sig.signature_p384_b64.as_deref().unwrap())
+            .unwrap();
+        raw_sig[0] ^= 0xff;
+        bad_p384_sig.signature_p384_b64 = Some(BASE64.encode(raw_sig));
+        assert!(verify_enroll_envelope_with_keys(&bad_p384_sig, &keys_p384, &opts).is_err());
+
+        let mut mixed_ed = parsed.clone();
+        mixed_ed.key_id = Some(ed25519_key_id(&ed_vk));
+        assert!(verify_enroll_envelope_with_keys(&mixed_ed, &keys_p384, &opts).is_err());
+
+        // Required profile mismatch fails closed.
+        let mut req_pure = opts.clone();
+        req_pure.required_profile = Some(SigningProfile::PureMlDsa87);
+        assert!(verify_enroll_envelope_with_keys(&parsed, &keys_p384, &req_pure).is_err());
+
+        // PureMlDsa87 policy envelope with zero classical keys/signatures.
+        let policy_base: SignedPolicyEnvelope =
+            serde_json::from_value(fix["policy"]["envelope"].clone()).unwrap();
+        let policy_msg = envelope_signing_message(&policy_base.payload).unwrap();
+        let policy_ml_sig = ml_sk.try_sign(&policy_msg, POLICY_MLDSA_CONTEXT).unwrap();
+        let pure_policy = SignedPolicyEnvelope {
+            payload: policy_base.payload,
+            signing_profile: Some(SigningProfile::PureMlDsa87),
+            key_id: None,
+            p384_key_id: None,
+            pqc_key_id: mldsa87_key_id(&ml_pk),
+            signature_ed25519_b64: None,
+            signature_p384_b64: None,
+            signature_ml_dsa_87_b64: BASE64.encode(policy_ml_sig),
+        };
+        let pure_json = serde_json::to_string(&pure_policy).unwrap();
+        assert!(!pure_json.contains("signature_ed25519_b64"));
+        assert!(!pure_json.contains("signature_p384_b64"));
+
+        let pure_keys = OrgVerifyingKeys {
+            ed25519: None,
+            p384_sec1: None,
+            mldsa87: &ml_pk,
+        };
+        assert!(verify_any_envelope_with_keys(&pure_json, &pure_keys, &req_pure).is_ok());
+
+        // PureMlDsa87 rejects any stray classical signature or key_id.
+        let mut pure_with_p384 = pure_policy.clone();
+        pure_with_p384.p384_key_id = Some(p384_key_id(&p384_pk));
+        assert!(verify_policy_envelope_with_keys(&pure_with_p384, &keys_p384, &opts).is_err());
+        let mut pure_with_ed = pure_policy;
+        pure_with_ed.signature_ed25519_b64 = Some("AAAA".into());
+        assert!(verify_policy_envelope_with_keys(&pure_with_ed, &keys_p384, &opts).is_err());
     }
 }
 

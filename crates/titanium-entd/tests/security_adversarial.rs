@@ -5,9 +5,10 @@ use serde_json::{json, Map, Value};
 use std::fs;
 use titanium_entd::config::{DaemonConfig, DaemonState, MAX_CONFIG_BYTES};
 use titanium_entd::envelope::{
-    decode_ed25519_pubkey_b64, decode_mldsa87_pubkey_b64, parse_any_envelope,
-    verify_action_envelope, verify_policy_envelope, SignedActionEnvelope, SignedPolicyEnvelope,
-    VerifyOptions, MAX_CLOCK_SKEW_SECS, MAX_ENVELOPE_JSON_BYTES, MAX_JSON_DEPTH,
+    decode_ed25519_pubkey_b64, decode_mldsa87_pubkey_b64, decode_p384_pubkey_b64,
+    decode_p384_pubkey_str, parse_any_envelope, verify_action_envelope, verify_policy_envelope,
+    verify_policy_envelope_with_keys, OrgVerifyingKeys, SignedActionEnvelope, SignedPolicyEnvelope,
+    SigningProfile, VerifyOptions, MAX_CLOCK_SKEW_SECS, MAX_ENVELOPE_JSON_BYTES, MAX_JSON_DEPTH,
     MAX_POLICY_TTL_SECS,
 };
 use titanium_entd::fetcher::{parse_http_ok_body, FetchError, HttpsUrl};
@@ -283,4 +284,47 @@ fn atomic_writer_survives_pid1_collision_and_daemon_state_enforces_monotonicity(
     assert_eq!(reloaded.last_action_seq, 5);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn envelope_signing_profile_rejects_unknown_and_malformed_p384_keys() {
+    let fix = load_fixture();
+    let ed_vk = decode_ed25519_pubkey_b64(fix["ed25519_pubkey_b64"].as_str().unwrap()).unwrap();
+    let ml_pk = decode_mldsa87_pubkey_b64(fix["mldsa87_pubkey_b64"].as_str().unwrap()).unwrap();
+    let now = DateTime::parse_from_rfc3339(fix["verify_now"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let mut policy_val = fix["policy"]["envelope"].clone();
+    policy_val["signing_profile"] = json!("hybrid_p256_mldsa87");
+    assert!(parse_any_envelope(&serde_json::to_string(&policy_val).unwrap()).is_err());
+
+    // Reject malformed P-384 keys (wrong length, compressed 0x02/0x03 prefix, all-zero point, bad SPKI PEM).
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+    assert!(decode_p384_pubkey_b64(&BASE64.encode([0x04u8; 65])).is_err());
+    let mut bad_prefix = [0x11u8; 97];
+    bad_prefix[0] = 0x02;
+    assert!(decode_p384_pubkey_b64(&BASE64.encode(bad_prefix)).is_err());
+    let mut all_zero = [0u8; 97];
+    all_zero[0] = 0x04;
+    assert!(decode_p384_pubkey_b64(&BASE64.encode(all_zero)).is_err());
+    assert!(
+        decode_p384_pubkey_str("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----")
+            .is_err()
+    );
+
+    // Legacy v1/v2 Ed25519+ML-DSA-87 envelope rejected if required_profile is HybridP384MlDsa87 or PureMlDsa87.
+    let policy_raw = serde_json::to_string(&fix["policy"]["envelope"]).unwrap();
+    let policy_env: SignedPolicyEnvelope = serde_json::from_str(&policy_raw).unwrap();
+    let keys = OrgVerifyingKeys {
+        ed25519: Some(&ed_vk),
+        p384_sec1: None,
+        mldsa87: &ml_pk,
+    };
+    let mut opts = VerifyOptions::at(now);
+    opts.required_profile = Some(SigningProfile::HybridP384MlDsa87);
+    assert!(verify_policy_envelope_with_keys(&policy_env, &keys, &opts).is_err());
+    opts.required_profile = Some(SigningProfile::PureMlDsa87);
+    assert!(verify_policy_envelope_with_keys(&policy_env, &keys, &opts).is_err());
 }

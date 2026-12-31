@@ -114,6 +114,7 @@ pkcs8_keys=(
   "vboot/recovery_key.pem"
   "vboot/kernel_data_key.pem"
   "offutt/update-payload-key.pem"
+  "offutt/offutt-p384.key"
 )
 
 encrypt_pkcs8_file() {

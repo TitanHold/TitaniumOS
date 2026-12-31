@@ -2,15 +2,18 @@
 //! hybrid PQC envelope verification, atomic drop-in emission, bounded action
 //! execution with signed receipts, and `RFC 5425` Syslog-over-TLS 1.3 reporting.
 
-use crate::actions::{process_signed_action_with_persist, ActionError, ActionExecutor};
+use crate::actions::{
+    process_signed_action_with_keys, ActionError, ActionExecutor, DeviceReceiptKey,
+};
 use crate::config::{
     read_bounded, DaemonConfig, DaemonState, ReadBoundedError, StartupDecision, StateError,
     MAX_CONFIG_BYTES,
 };
 use crate::envelope::{
-    decode_ed25519_pubkey_b64, decode_mldsa87_pubkey_b64, ed25519_key_id, mldsa87_key_id,
-    verify_policy_envelope, EnvelopeError, PolicyPayload, SignedActionEnvelope, SignedEnvelope,
-    SignedPolicyEnvelope, TelemetryTier, VerifyOptions, MAX_ENVELOPE_JSON_BYTES,
+    decode_ed25519_pubkey_b64, decode_mldsa87_pubkey_b64, decode_p384_pubkey_str, ed25519_key_id,
+    mldsa87_key_id, verify_policy_envelope_with_keys, EnvelopeError, OrgVerifyingKeys,
+    PolicyPayload, SignedActionEnvelope, SignedEnvelope, SignedPolicyEnvelope, TelemetryTier,
+    VerifyOptions, MAX_ENVELOPE_JSON_BYTES, P384_PUBKEY_SEC1_LEN,
 };
 use crate::fetcher::{
     build_tls13_pinned_config, fetch_https_get, fetch_https_post_json, parse_pem_cert_der,
@@ -31,6 +34,8 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fips204::ml_dsa_87;
+use ring::rand::SystemRandom;
+use ring::signature::{EcdsaKeyPair, ECDSA_P384_SHA384_FIXED_SIGNING};
 use serde::de::{self, DeserializeOwned, SeqAccess, Visitor};
 use serde::Deserialize;
 use std::fmt;
@@ -120,12 +125,32 @@ fn read_local_text_bounded(
     Ok(Zeroizing::new(text))
 }
 
-fn load_ed25519_pub(path: &Path) -> Result<VerifyingKey, RuntimeError> {
-    let raw = read_local_text_bounded(path, MAX_KEY_FILE_BYTES)?;
-    decode_ed25519_pubkey_b64(raw.trim()).map_err(|_| RuntimeError::InvalidKey {
-        path: path.display().to_string(),
-        reason: "invalid base64 Ed25519 public key",
-    })
+fn load_ed25519_pub_optional(path: &Path) -> Result<Option<VerifyingKey>, RuntimeError> {
+    let raw = match read_local_text_bounded(path, MAX_KEY_FILE_BYTES) {
+        Ok(r) => r,
+        Err(RuntimeError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    decode_ed25519_pubkey_b64(raw.trim())
+        .map(Some)
+        .map_err(|_| RuntimeError::InvalidKey {
+            path: path.display().to_string(),
+            reason: "invalid base64 Ed25519 public key",
+        })
+}
+
+fn load_p384_pub_optional(path: &Path) -> Result<Option<[u8; P384_PUBKEY_SEC1_LEN]>, RuntimeError> {
+    let raw = match read_local_text_bounded(path, MAX_KEY_FILE_BYTES) {
+        Ok(r) => r,
+        Err(RuntimeError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    decode_p384_pubkey_str(&raw)
+        .map(Some)
+        .map_err(|_| RuntimeError::InvalidKey {
+            path: path.display().to_string(),
+            reason: "invalid P-384 public key (expected SPKI PEM or 97-byte SEC1 base64)",
+        })
 }
 
 fn load_mldsa87_pub(path: &Path) -> Result<ml_dsa_87::PublicKey, RuntimeError> {
@@ -156,6 +181,42 @@ fn load_device_ed25519_signing_key(path: &Path) -> Result<SigningKey, RuntimeErr
     let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(&bytes);
     Ok(SigningKey::from_bytes(&seed))
+}
+
+fn load_device_p384_signing_key_optional(
+    path: &Path,
+) -> Result<Option<EcdsaKeyPair>, RuntimeError> {
+    let raw = match read_local_text_bounded(path, MAX_KEY_FILE_BYTES) {
+        Ok(r) => r,
+        Err(RuntimeError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let trimmed = raw.trim();
+    let der_b64: Zeroizing<String> =
+        if let Some(rest) = trimmed.strip_prefix("-----BEGIN PRIVATE KEY-----") {
+            let Some((body, _)) = rest.split_once("-----END PRIVATE KEY-----") else {
+                return Err(RuntimeError::InvalidKey {
+                    path: path.display().to_string(),
+                    reason: "truncated P-384 PKCS#8 PEM private key",
+                });
+            };
+            Zeroizing::new(body.chars().filter(|c| !c.is_ascii_whitespace()).collect())
+        } else {
+            Zeroizing::new(trimmed.to_string())
+        };
+    let der = Zeroizing::new(BASE64.decode(der_b64.as_bytes()).map_err(|_| {
+        RuntimeError::InvalidKey {
+            path: path.display().to_string(),
+            reason: "invalid base64 device P-384 PKCS#8 signing key",
+        }
+    })?);
+    let rng = SystemRandom::new();
+    EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &der, &rng)
+        .map(Some)
+        .map_err(|_| RuntimeError::InvalidKey {
+            path: path.display().to_string(),
+            reason: "invalid device P-384 PKCS#8 private key",
+        })
 }
 
 struct BoundedEnvelopeBatch<T>(Vec<SignedEnvelope<T>>);
@@ -277,11 +338,17 @@ pub fn sync_once(
     let ca_der = parse_pem_cert_der(&ca_pem)?;
     let tls_cfg = build_tls13_pinned_config(ca_der, ca_pin)?;
 
-    let org_ed_vk = load_ed25519_pub(&paths.org_ed25519_pub_path)?;
+    let org_ed_vk = load_ed25519_pub_optional(&paths.org_ed25519_pub_path)?;
+    let org_p384_path = paths.org_ed25519_pub_path.with_file_name("org-p384.pub");
+    let org_p384_pk = load_p384_pub_optional(&org_p384_path)?;
     let org_ml_pk = load_mldsa87_pub(&paths.org_mldsa87_pub_path)?;
 
     if let Some(expected_ed_id) = cfg.org_ed25519_key_id.as_deref() {
-        let actual = ed25519_key_id(&org_ed_vk);
+        let ed_vk = org_ed_vk.as_ref().ok_or_else(|| RuntimeError::InvalidKey {
+            path: paths.org_ed25519_pub_path.display().to_string(),
+            reason: "missing org_ed25519.pub required by configured pin",
+        })?;
+        let actual = ed25519_key_id(ed_vk);
         if !bool::from(actual.as_bytes().ct_eq(expected_ed_id.as_bytes())) {
             return Err(RuntimeError::InvalidKey {
                 path: paths.org_ed25519_pub_path.display().to_string(),
@@ -298,6 +365,11 @@ pub fn sync_once(
             });
         }
     }
+    let org_keys = OrgVerifyingKeys {
+        ed25519: org_ed_vk.as_ref(),
+        p384_sec1: org_p384_pk.as_ref(),
+        mldsa87: &org_ml_pk,
+    };
 
     let mut state = DaemonState::load_from_path(&paths.state_path)?;
     if let Some(ref existing_org) = state.org_id {
@@ -321,7 +393,7 @@ pub fn sync_once(
         }
     }
 
-    // 1. Fetch & dual-verify signed policy bundle(s) with per-scope epoch monotonicity.
+    // 1. Fetch & profile-verify signed policy bundle(s) with per-scope epoch monotonicity.
     let policy_bytes = fetch_https_get(policy_url, std::sync::Arc::clone(&tls_cfg))?;
     let envelopes = parse_policy_envelopes(&policy_bytes)?;
     let mut verified_payloads: Vec<PolicyPayload> = Vec::with_capacity(envelopes.len());
@@ -332,7 +404,7 @@ pub fn sync_once(
             .last_policy_epochs_by_scope
             .get(&env.payload.scope)
             .copied();
-        verified_payloads.push(verify_policy_envelope(env, &org_ed_vk, &org_ml_pk, &opts)?.clone());
+        verified_payloads.push(verify_policy_envelope_with_keys(env, &org_keys, &opts)?.clone());
     }
 
     // 2. Resolve multi-layer policy + enforce Hardening Floor.
@@ -383,7 +455,22 @@ pub fn sync_once(
     let syslog_host = cfg.syslog_tls_host.as_deref();
 
     if let Some(actions_url) = cfg.actions_url.as_deref() {
-        let dev_sk = load_device_ed25519_signing_key(&paths.device_ed25519_key_path)?;
+        let dev_p384_path = paths
+            .device_ed25519_key_path
+            .with_file_name("device-p384.key");
+        let dev_p384_kp = load_device_p384_signing_key_optional(&dev_p384_path)?;
+        let dev_ed_sk = if dev_p384_kp.is_none() {
+            Some(load_device_ed25519_signing_key(
+                &paths.device_ed25519_key_path,
+            )?)
+        } else {
+            None
+        };
+        let device_key = match (dev_p384_kp.as_ref(), dev_ed_sk.as_ref()) {
+            (Some(kp), _) => DeviceReceiptKey::P384(kp),
+            (None, Some(sk)) => DeviceReceiptKey::Ed25519(sk),
+            (None, None) => unreachable!("checked above"),
+        };
         let action_bytes = fetch_https_get(actions_url, std::sync::Arc::clone(&tls_cfg))?;
         let mut action_envs = parse_action_envelopes(&action_bytes)?;
         action_envs.sort_by_key(|e| e.payload.action_seq);
@@ -391,11 +478,10 @@ pub fn sync_once(
             if env.payload.action_seq <= state.last_action_seq {
                 continue;
             }
-            let signed_receipt = match process_signed_action_with_persist(
+            let signed_receipt = match process_signed_action_with_keys(
                 env,
-                &org_ed_vk,
-                &org_ml_pk,
-                &dev_sk,
+                &org_keys,
+                device_key,
                 &mut state,
                 executor,
                 now,
