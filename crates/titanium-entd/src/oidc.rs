@@ -827,6 +827,23 @@ mod tests {
         format!("{input}.{s}")
     }
 
+    fn generate_test_nonce(tag: &str) -> String {
+        #[cfg(not(miri))]
+        {
+            use ring::rand::SecureRandom;
+            let _ = tag;
+            let mut bytes = [0u8; 16];
+            SystemRandom::new()
+                .fill(&mut bytes)
+                .expect("SystemRandom fill");
+            hex::encode(bytes)
+        }
+        #[cfg(miri)]
+        {
+            format!("{tag}-{:?}", std::thread::current().id())
+        }
+    }
+
     fn sample_claims(now: DateTime<Utc>, nonce: &str) -> serde_json::Value {
         json!({
             "iss": "https://sso.corp.example",
@@ -851,15 +868,15 @@ mod tests {
         assert!(validate_oidc_issuer("https://10.0.0.5/oidc").is_err());
         assert!(validate_oidc_issuer("https://my-nas.quickconnect.to/sso").is_err());
 
-        let test_state = "0123456789abcdef0123456789abcdef";
-        let test_nonce = "fedcba9876543210fedcba9876543210";
+        let test_state = generate_test_nonce("state");
+        let test_nonce = generate_test_nonce("nonce");
         let auth_url = build_authorization_url(
             "https://sso.corp.example/auth",
             "titaniumos-ws",
             "https://localhost/cb",
             &pkce,
-            test_state,
-            test_nonce,
+            &test_state,
+            &test_nonce,
             "openid email groups",
         )
         .unwrap();
@@ -996,7 +1013,8 @@ mod tests {
 
         let now = Utc.with_ymd_and_hms(2026, 12, 31, 12, 0, 0).unwrap();
         let hdr = json!({ "alg": "ES384", "kid": "es384-1" });
-        let claims = sample_claims(now, "nonce-es384");
+        let nonce = generate_test_nonce("es384");
+        let claims = sample_claims(now, &nonce);
         let good_jwt = sign_es384_jws(&hdr, &claims, &kp, &rng);
 
         let parsed = verify_id_token_default(
@@ -1004,7 +1022,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "titaniumos-ws",
-            "nonce-es384",
+            &nonce,
             now,
         )
         .expect("valid ES384 ID token must verify by default");
@@ -1024,7 +1042,7 @@ mod tests {
                 &jwks,
                 "https://sso.corp.example",
                 "titaniumos-ws",
-                "nonce-es384",
+                &nonce,
                 now
             ),
             Err(OidcError::BadSignature)
@@ -1044,7 +1062,7 @@ mod tests {
                 &jwks,
                 "https://sso.corp.example",
                 "titaniumos-ws",
-                "nonce-es384",
+                &nonce,
                 now
             ),
             Err(OidcError::BadSignature)
@@ -1062,7 +1080,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "titaniumos-ws",
-            "nonce-es384",
+            &nonce,
             now,
             &OidcVerifyOptions {
                 allow_legacy_eddsa: true
@@ -1108,7 +1126,8 @@ mod tests {
         .is_err());
 
         let now = Utc.with_ymd_and_hms(2026, 12, 31, 12, 0, 0).unwrap();
-        let claims = sample_claims(now, "nonce-mldsa");
+        let nonce = generate_test_nonce("mldsa");
+        let claims = sample_claims(now, &nonce);
         let jwt = sign_mldsa87_jws(
             &json!({ "alg": "ML-DSA-87", "kid": "mldsa-akp-1" }),
             &claims,
@@ -1120,7 +1139,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "titaniumos-ws",
-            "nonce-mldsa",
+            &nonce,
             now,
         )
         .expect("valid ML-DSA-87 ID token must verify by default");
@@ -1137,7 +1156,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "titaniumos-ws",
-            "nonce-mldsa",
+            &nonce,
             now,
         )
         .is_ok());
@@ -1154,7 +1173,7 @@ mod tests {
                 &jwks,
                 "https://sso.corp.example",
                 "titaniumos-ws",
-                "nonce-mldsa",
+                &nonce,
                 now
             ),
             Err(OidcError::BadSignature)
@@ -1170,7 +1189,7 @@ mod tests {
                 &jwks,
                 "https://sso.corp.example",
                 "titaniumos-ws",
-                "nonce-mldsa",
+                &nonce,
                 now
             ),
             Err(OidcError::BadSignature)
@@ -1188,7 +1207,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "titaniumos-ws",
-            "nonce-mldsa",
+            &nonce,
             now,
         )
         .is_err());
@@ -1201,7 +1220,9 @@ mod tests {
         let jwks = vec![jwk];
         let now = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
         let hdr = json!({ "alg": "EdDSA", "kid": "k1" });
-        let claims = sample_claims(now, "nonce-123");
+        let nonce = generate_test_nonce("eddsa");
+        let wrong_nonce = generate_test_nonce("wrong");
+        let claims = sample_claims(now, &nonce);
 
         let ed_jwt = sign_eddsa_jws(&hdr, &claims, &sk);
 
@@ -1212,7 +1233,7 @@ mod tests {
                 &jwks,
                 "https://sso.corp.example",
                 "titaniumos-ws",
-                "nonce-123",
+                &nonce,
                 now,
             ),
             Err(OidcError::UnsupportedAlgorithm(ref a)) if a == "EdDSA"
@@ -1223,7 +1244,7 @@ mod tests {
                 &jwks,
                 "https://sso.corp.example",
                 "titaniumos-ws",
-                "nonce-123",
+                &nonce,
                 now,
                 &OidcVerifyOptions::default(),
             ),
@@ -1239,7 +1260,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "titaniumos-ws",
-            "nonce-123",
+            &nonce,
             now,
             &legacy_opts,
         )
@@ -1256,7 +1277,7 @@ mod tests {
                         &jwks,
                         "https://sso.corp.example",
                         "titaniumos-ws",
-                        "nonce-123",
+                        &nonce,
                         now,
                         &legacy_opts,
                     ),
@@ -1278,7 +1299,7 @@ mod tests {
                 &jwks,
                 "https://sso.corp.example",
                 "titaniumos-ws",
-                "nonce-123",
+                &nonce,
                 now,
                 &legacy_opts,
             ),
@@ -1293,7 +1314,7 @@ mod tests {
                 &jwks,
                 "https://sso.corp.example",
                 "titaniumos-ws",
-                "nonce-123",
+                &nonce,
                 now,
                 &legacy_opts,
             ),
@@ -1307,7 +1328,7 @@ mod tests {
                 &jwks,
                 "https://sso.corp.example",
                 "titaniumos-ws",
-                "nonce-123",
+                &nonce,
                 now,
                 &legacy_opts,
             ),
@@ -1320,7 +1341,7 @@ mod tests {
             &jwks,
             "https://evil.corp.example",
             "titaniumos-ws",
-            "nonce-123",
+            &nonce,
             now,
             &legacy_opts,
         )
@@ -1330,7 +1351,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "other-client",
-            "nonce-123",
+            &nonce,
             now,
             &legacy_opts,
         )
@@ -1343,7 +1364,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "titaniumos-ws",
-            "nonce-123",
+            &nonce,
             now,
             &legacy_opts,
         )
@@ -1353,7 +1374,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "titaniumos-ws",
-            "wrong",
+            &wrong_nonce,
             now,
             &legacy_opts,
         )
@@ -1365,7 +1386,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "titaniumos-ws",
-            "nonce-123",
+            &nonce,
             now + chrono::Duration::seconds(360),
             &legacy_opts,
         )
@@ -1375,7 +1396,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "titaniumos-ws",
-            "nonce-123",
+            &nonce,
             now - chrono::Duration::seconds(66),
             &legacy_opts,
         )
@@ -1388,7 +1409,7 @@ mod tests {
             &jwks,
             "https://sso.corp.example",
             "titaniumos-ws",
-            "nonce-123",
+            &nonce,
             now,
             &legacy_opts,
         )
@@ -1418,7 +1439,8 @@ mod tests {
 
         let now = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
         let hdr = json!({ "alg": "ES384", "kid": "oidc-loopback-1" });
-        let claims = sample_claims(now, "nonce-tls-loopback");
+        let nonce = generate_test_nonce("tls-loopback");
+        let claims = sample_claims(now, &nonce);
         let issued_jwt = sign_es384_jws(&hdr, &claims, &kp, &rng);
         let pkce = PkcePair::from_verifier("v".repeat(64)).unwrap();
         let expected_verifier = pkce.verifier().to_string();
@@ -1514,7 +1536,7 @@ mod tests {
             &[jwk],
             "https://sso.corp.example",
             "titaniumos-ws",
-            "nonce-tls-loopback",
+            &nonce,
             now,
         )
         .expect("exchanged ES384 id_token must verify");
