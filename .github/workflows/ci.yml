@@ -169,7 +169,7 @@ jobs:
         run: |
           cargo +stable install --locked kani-verifier
           cargo kani setup
-          cargo kani --locked
+          cargo-kani
 
   entd-mutants:
     name: titanium-entd Mutation Testing (cargo-mutants)
