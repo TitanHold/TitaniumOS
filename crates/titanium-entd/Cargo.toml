@@ -11,8 +11,10 @@ description = "Pure-Rust sovereign enterprise policy, PQC envelope verifier, and
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 ed25519-dalek = { version = "3", features = ["rand_core"] }
+fips203 = "0.5.0"
 fips204 = "0.5.1"
 hex = "0.4"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }

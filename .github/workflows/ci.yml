@@ -162,9 +162,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          working-directory: crates/titanium-entd
+          toolchain: stable
+      - name: Install and run Kani
+        run: |
+          cargo +stable install --locked kani-verifier
+          cargo kani setup
+          cargo-kani
 
   entd-mutants:
     name: titanium-entd Mutation Testing (cargo-mutants)

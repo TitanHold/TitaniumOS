@@ -3,11 +3,17 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use fips203::ml_kem_768;
+use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{
+    ActiveKeyExchange, CompletedKeyExchange, GetRandomFailed, SharedSecret, SupportedKxGroup,
+};
+use rustls::ffdhe_groups::FfdheGroup;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, Error as RustlsError, RootCertStore,
-    SignatureScheme, StreamOwned,
+    ClientConfig, ClientConnection, DigitallySignedStruct, Error as RustlsError, NamedGroup,
+    PeerMisbehaved, ProtocolVersion, RootCertStore, SignatureScheme, StreamOwned,
 };
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -16,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TOTAL_FETCH_DURATION: Duration = Duration::from_secs(30);
@@ -168,14 +175,179 @@ struct PinnedCaVerifier {
     pinned_ca_der: Vec<u8>,
 }
 
-/// Returns the `rustls` `ring` crypto provider.
-///
-/// Wave 2a keeps `ring` to avoid pulling `cmake`/`nasm` (`aws-lc-rs`) into Windows MSVC
-/// offline builds; post-quantum authenticity is enforced independently via hybrid
-/// `Ed25519 + FIPS 204 ML-DSA-87` envelopes (`ADR-ENT-003`).
+const MLKEM768_EK_LEN: usize = ml_kem_768::EK_LEN;
+const MLKEM768_CT_LEN: usize = ml_kem_768::CT_LEN;
+const X25519_KEY_LEN: usize = 32;
+const X25519_MLKEM768_CLIENT_SHARE_LEN: usize = MLKEM768_EK_LEN + X25519_KEY_LEN;
+const X25519_MLKEM768_SERVER_SHARE_LEN: usize = MLKEM768_CT_LEN + X25519_KEY_LEN;
+const X25519_MLKEM768_SECRET_LEN: usize = 32 + X25519_KEY_LEN;
+
+fn encode_hybrid_client_share(
+    ek_bytes: &[u8; MLKEM768_EK_LEN],
+    x25519_pk: &[u8],
+) -> Result<Vec<u8>, RustlsError> {
+    if x25519_pk.len() != X25519_KEY_LEN {
+        return Err(PeerMisbehaved::InvalidKeyShare.into());
+    }
+    let mut out = Vec::with_capacity(X25519_MLKEM768_CLIENT_SHARE_LEN);
+    out.extend_from_slice(ek_bytes);
+    out.extend_from_slice(x25519_pk);
+    Ok(out)
+}
+
+fn split_hybrid_client_share(
+    client_share: &[u8],
+) -> Result<([u8; MLKEM768_EK_LEN], &[u8]), RustlsError> {
+    if client_share.len() != X25519_MLKEM768_CLIENT_SHARE_LEN {
+        return Err(PeerMisbehaved::InvalidKeyShare.into());
+    }
+    let ek_arr: [u8; MLKEM768_EK_LEN] = client_share[..MLKEM768_EK_LEN]
+        .try_into()
+        .map_err(|_| PeerMisbehaved::InvalidKeyShare)?;
+    Ok((ek_arr, &client_share[MLKEM768_EK_LEN..]))
+}
+
+fn encode_hybrid_server_share(
+    ct_bytes: &[u8; MLKEM768_CT_LEN],
+    x25519_pk: &[u8],
+) -> Result<Vec<u8>, RustlsError> {
+    if x25519_pk.len() != X25519_KEY_LEN {
+        return Err(PeerMisbehaved::InvalidKeyShare.into());
+    }
+    let mut out = Vec::with_capacity(X25519_MLKEM768_SERVER_SHARE_LEN);
+    out.extend_from_slice(ct_bytes);
+    out.extend_from_slice(x25519_pk);
+    Ok(out)
+}
+
+fn split_hybrid_server_share(
+    server_share: &[u8],
+) -> Result<([u8; MLKEM768_CT_LEN], &[u8]), RustlsError> {
+    if server_share.len() != X25519_MLKEM768_SERVER_SHARE_LEN {
+        return Err(PeerMisbehaved::InvalidKeyShare.into());
+    }
+    let ct_arr: [u8; MLKEM768_CT_LEN] = server_share[..MLKEM768_CT_LEN]
+        .try_into()
+        .map_err(|_| PeerMisbehaved::InvalidKeyShare)?;
+    Ok((ct_arr, &server_share[MLKEM768_CT_LEN..]))
+}
+
+fn combine_hybrid_shared_secret(
+    mlkem_ss: &[u8; 32],
+    x25519_ss: &[u8],
+) -> Result<SharedSecret, RustlsError> {
+    if x25519_ss.len() != X25519_KEY_LEN {
+        return Err(PeerMisbehaved::InvalidKeyShare.into());
+    }
+    let mut combined = Vec::with_capacity(X25519_MLKEM768_SECRET_LEN);
+    combined.extend_from_slice(mlkem_ss);
+    combined.extend_from_slice(x25519_ss);
+    Ok(SharedSecret::from(combined))
+}
+
+/// Pure-Rust hybrid post-quantum key exchange (`X25519MLKEM768`, IANA `0x11ec`,
+/// `draft-ietf-tls-ecdhe-mlkem`) combining FIPS 203 `ML-KEM-768` and `X25519`.
+#[derive(Debug)]
+struct X25519MlKem768Group;
+
+static X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768Group;
+
+struct X25519MlKem768Active {
+    dk: ml_kem_768::DecapsKey,
+    x25519: Box<dyn ActiveKeyExchange>,
+    pub_key: Vec<u8>,
+}
+
+impl SupportedKxGroup for X25519MlKem768Group {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, RustlsError> {
+        let (ek, dk) = ml_kem_768::KG::try_keygen().map_err(|_| GetRandomFailed)?;
+        let x25519 = rustls::crypto::ring::kx_group::X25519.start()?;
+        let ek_bytes = ek.into_bytes();
+        let pub_key = encode_hybrid_client_share(&ek_bytes, x25519.pub_key())?;
+        Ok(Box::new(X25519MlKem768Active {
+            dk,
+            x25519,
+            pub_key,
+        }))
+    }
+
+    fn start_and_complete(&self, peer_pub_key: &[u8]) -> Result<CompletedKeyExchange, RustlsError> {
+        let (ek_bytes, x25519_peer_pub) = split_hybrid_client_share(peer_pub_key)?;
+        let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_bytes)
+            .map_err(|_| PeerMisbehaved::InvalidKeyShare)?;
+        let (mlkem_ss, ct) = ek.try_encaps().map_err(|_| GetRandomFailed)?;
+        let x25519_kx =
+            rustls::crypto::ring::kx_group::X25519.start_and_complete(x25519_peer_pub)?;
+        let pub_key = encode_hybrid_server_share(&ct.into_bytes(), &x25519_kx.pub_key)?;
+        let mlkem_ss_bytes = Zeroizing::new(mlkem_ss.into_bytes());
+        let secret =
+            combine_hybrid_shared_secret(&mlkem_ss_bytes, x25519_kx.secret.secret_bytes())?;
+        Ok(CompletedKeyExchange {
+            group: NamedGroup::X25519MLKEM768,
+            pub_key,
+            secret,
+        })
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
+    }
+
+    fn name(&self) -> NamedGroup {
+        NamedGroup::X25519MLKEM768
+    }
+
+    fn fips(&self) -> bool {
+        false
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        version == ProtocolVersion::TLSv1_3
+    }
+}
+
+impl ActiveKeyExchange for X25519MlKem768Active {
+    fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, RustlsError> {
+        let (ct_bytes, x25519_peer_pub) = split_hybrid_server_share(peer_pub_key)?;
+        let ct = ml_kem_768::CipherText::try_from_bytes(ct_bytes)
+            .map_err(|_| PeerMisbehaved::InvalidKeyShare)?;
+        let mlkem_ss = self
+            .dk
+            .try_decaps(&ct)
+            .map_err(|_| PeerMisbehaved::InvalidKeyShare)?;
+        let x25519_ss = self.x25519.complete(x25519_peer_pub)?;
+        let mlkem_ss_bytes = Zeroizing::new(mlkem_ss.into_bytes());
+        combine_hybrid_shared_secret(&mlkem_ss_bytes, x25519_ss.secret_bytes())
+    }
+
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        None
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.pub_key
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::X25519MLKEM768
+    }
+}
+
+/// Returns the hardened pure-Rust `rustls` `CryptoProvider` configured for TLS 1.3 only,
+/// prioritizing hybrid `X25519MLKEM768` (`0x11ec`) with `SECP384R1` (`P-384`) as the sole
+/// classical fallback (`X25519` and `SECP256R1` are strictly excluded).
 #[allow(deprecated)]
-fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+pub(crate) fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![X25519MLKEM768, rustls::crypto::ring::kx_group::SECP384R1];
+    provider
+        .cipher_suites
+        .retain(|cs| cs.version() == &rustls::version::TLS13);
+    Arc::new(provider)
 }
 
 impl PinnedCaVerifier {
@@ -798,10 +970,14 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
+    #[cfg_attr(
+        miri,
+        ignore = "ring C/asm FFI unsupported under Miri; verified natively"
+    )]
     fn rejects_tls12_only_server() {
         let (ca_der, ca_pin, leaf_der, leaf_key) = make_test_ca_and_leaf();
-        let server_provider = tls_crypto_provider();
+        #[allow(deprecated)]
+        let server_provider = Arc::new(rustls::crypto::ring::default_provider());
         let server_cfg = Arc::new(
             ServerConfig::builder_with_provider(server_provider)
                 .with_protocol_versions(&[&rustls::version::TLS12])
@@ -826,6 +1002,215 @@ mod tests {
         let url = format!("https://127.0.0.1:{port}/policies/default.signed.json");
         assert!(fetch_https_get(&url, cfg).is_err());
         handle.join().unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "ring C/asm FFI unsupported under Miri; verified natively"
+    )]
+    fn tls_crypto_provider_enforces_x25519_mlkem768_and_secp384r1_tls13_only() {
+        let provider = tls_crypto_provider();
+        let kx_names: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            kx_names,
+            vec![NamedGroup::X25519MLKEM768, NamedGroup::secp384r1]
+        );
+        assert!(!kx_names.contains(&NamedGroup::X25519));
+        assert!(!kx_names.contains(&NamedGroup::secp256r1));
+
+        assert!(!provider.cipher_suites.is_empty());
+        assert!(provider
+            .cipher_suites
+            .iter()
+            .all(|cs| cs.version() == &rustls::version::TLS13));
+
+        assert_eq!(u16::from(X25519MLKEM768.name()), 0x11ec);
+        assert!(X25519MLKEM768.usable_for_version(ProtocolVersion::TLSv1_3));
+        assert!(!X25519MLKEM768.usable_for_version(ProtocolVersion::TLSv1_2));
+        assert!(X25519MLKEM768.ffdhe_group().is_none());
+
+        let kx = X25519MLKEM768.start().unwrap();
+        assert_eq!(kx.group(), NamedGroup::X25519MLKEM768);
+        assert_eq!(kx.pub_key().len(), 1216);
+        assert!(kx.hybrid_component().is_none());
+        assert!(kx.ffdhe_group().is_none());
+
+        let completed = X25519MLKEM768.start_and_complete(kx.pub_key()).unwrap();
+        assert_eq!(completed.group, NamedGroup::X25519MLKEM768);
+        assert_eq!(completed.pub_key.len(), 1120);
+        assert_eq!(completed.secret.secret_bytes().len(), 64);
+
+        let client_secret = kx.complete(&completed.pub_key).unwrap();
+        assert_eq!(
+            client_secret.secret_bytes(),
+            completed.secret.secret_bytes()
+        );
+    }
+
+    #[test]
+    fn x25519_mlkem768_share_codec_and_deterministic_mlkem_miri_safe() {
+        let (ek, dk) = ml_kem_768::KG::keygen_from_seed([0x11u8; 32], [0x22u8; 32]);
+        let ek_bytes = ek.into_bytes();
+        let x25519_client_pk = [0xA1u8; X25519_KEY_LEN];
+
+        let client_share = encode_hybrid_client_share(&ek_bytes, &x25519_client_pk).unwrap();
+        assert_eq!(client_share.len(), 1216);
+        let (parsed_ek_bytes, parsed_x25519_client_pk) =
+            split_hybrid_client_share(&client_share).unwrap();
+        assert_eq!(parsed_ek_bytes, ek_bytes);
+        assert_eq!(parsed_x25519_client_pk, x25519_client_pk);
+
+        let parsed_ek = ml_kem_768::EncapsKey::try_from_bytes(parsed_ek_bytes).unwrap();
+        let (ssk_server, ct) = parsed_ek.encaps_from_seed(&[0x33u8; 32]);
+        let ct_bytes = ct.into_bytes();
+        let x25519_server_pk = [0xB2u8; X25519_KEY_LEN];
+
+        let server_share = encode_hybrid_server_share(&ct_bytes, &x25519_server_pk).unwrap();
+        assert_eq!(server_share.len(), 1120);
+        let (parsed_ct_bytes, parsed_x25519_server_pk) =
+            split_hybrid_server_share(&server_share).unwrap();
+        assert_eq!(parsed_ct_bytes, ct_bytes);
+        assert_eq!(parsed_x25519_server_pk, x25519_server_pk);
+
+        let parsed_ct = ml_kem_768::CipherText::try_from_bytes(parsed_ct_bytes).unwrap();
+        let ssk_client = dk.try_decaps(&parsed_ct).unwrap();
+        assert_eq!(ssk_client, ssk_server);
+
+        let x25519_ss = [0xC3u8; X25519_KEY_LEN];
+        let ssk_server_bytes = ssk_server.into_bytes();
+        let ssk_client_bytes = ssk_client.into_bytes();
+        let sec_a = combine_hybrid_shared_secret(&ssk_server_bytes, &x25519_ss).unwrap();
+        let sec_b = combine_hybrid_shared_secret(&ssk_client_bytes, &x25519_ss).unwrap();
+        assert_eq!(sec_a.secret_bytes().len(), 64);
+        assert_eq!(sec_a.secret_bytes(), sec_b.secret_bytes());
+        assert_eq!(&sec_a.secret_bytes()[..32], &ssk_server_bytes);
+        assert_eq!(&sec_a.secret_bytes()[32..], &x25519_ss);
+
+        // Length and malformed modulus rejections.
+        assert!(split_hybrid_client_share(&[]).is_err());
+        assert!(split_hybrid_client_share(&client_share[..1215]).is_err());
+        assert!(split_hybrid_server_share(&[]).is_err());
+        assert!(split_hybrid_server_share(&server_share[..1119]).is_err());
+        assert!(combine_hybrid_shared_secret(&ssk_server_bytes, &[0u8; 31]).is_err());
+        assert!(ml_kem_768::EncapsKey::try_from_bytes([0xffu8; MLKEM768_EK_LEN]).is_err());
+    }
+
+    fn run_loopback_kx_probe(
+        server_kx_groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> Result<(Vec<u8>, NamedGroup, NamedGroup), FetchError> {
+        let (ca_der, ca_pin, leaf_der, leaf_key) = make_test_ca_and_leaf();
+        #[allow(deprecated)]
+        let mut server_provider = rustls::crypto::ring::default_provider();
+        server_provider.kx_groups = server_kx_groups;
+        server_provider
+            .cipher_suites
+            .retain(|cs| cs.version() == &rustls::version::TLS13);
+
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(server_provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_der], leaf_key)
+                .unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut req_buf = [0u8; 1024];
+            if tls.read(&mut req_buf).is_err() {
+                return None;
+            }
+            let srv_group = tls.conn.negotiated_key_exchange_group().map(|g| g.name());
+            let body = b"{\"kx\":\"ok\"}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = tls.write_all(resp.as_bytes());
+            let _ = tls.write_all(body);
+            let _ = tls.flush();
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            conn_group_from_opt(srv_group)
+        });
+
+        let client_cfg = build_tls13_pinned_config(ca_der, &ca_pin)?;
+        let tcp = TcpStream::connect(format!("127.0.0.1:{port}"))?;
+        let server_name = ServerName::try_from("127.0.0.1".to_string()).unwrap();
+        let conn = ClientConnection::new(client_cfg, server_name)?;
+        let mut tls = StreamOwned::new(conn, tcp);
+        let req =
+            format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        let res = (|| -> Result<(Vec<u8>, NamedGroup), FetchError> {
+            tls.write_all(req.as_bytes())?;
+            tls.flush()?;
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                match tls.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(FetchError::Io(e)),
+                }
+            }
+            let cli_group = tls
+                .conn
+                .negotiated_key_exchange_group()
+                .map(|g| g.name())
+                .ok_or_else(|| {
+                    FetchError::TlsConfig(RustlsError::General(
+                        "missing negotiated kx group".into(),
+                    ))
+                })?;
+            let body = parse_http_ok_body(&raw)?;
+            Ok((body, cli_group))
+        })();
+
+        let srv_group = handle.join().unwrap();
+        let (body, cli_group) = res?;
+        Ok((body, cli_group, srv_group.unwrap()))
+    }
+
+    fn conn_group_from_opt(opt: Option<NamedGroup>) -> Option<NamedGroup> {
+        opt
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "ring C/asm FFI and sockets unsupported under Miri; verified natively"
+    )]
+    fn loopback_tls13_negotiates_x25519_mlkem768_and_secp384r1_hrr_and_rejects_weak_groups() {
+        // 1. Server with X25519MLKEM768 + SECP384R1 negotiates X25519MLKEM768 directly.
+        let (body, cli_g, srv_g) = run_loopback_kx_probe(vec![
+            X25519MLKEM768,
+            rustls::crypto::ring::kx_group::SECP384R1,
+        ])
+        .expect("X25519MLKEM768 handshake must succeed");
+        assert_eq!(body, b"{\"kx\":\"ok\"}");
+        assert_eq!(cli_g, NamedGroup::X25519MLKEM768);
+        assert_eq!(srv_g, NamedGroup::X25519MLKEM768);
+
+        // 2. Server with SECP384R1 only succeeds via HelloRetryRequest.
+        let (body_hrr, cli_hrr, srv_hrr) =
+            run_loopback_kx_probe(vec![rustls::crypto::ring::kx_group::SECP384R1])
+                .expect("SECP384R1-only server must succeed via HRR");
+        assert_eq!(body_hrr, b"{\"kx\":\"ok\"}");
+        assert_eq!(cli_hrr, NamedGroup::secp384r1);
+        assert_eq!(srv_hrr, NamedGroup::secp384r1);
+
+        // 3. Classical X25519-only server fails closed.
+        assert!(run_loopback_kx_probe(vec![rustls::crypto::ring::kx_group::X25519]).is_err());
+
+        // 4. Classical SECP256R1-only server fails closed.
+        assert!(run_loopback_kx_probe(vec![rustls::crypto::ring::kx_group::SECP256R1]).is_err());
     }
 
     #[test]
