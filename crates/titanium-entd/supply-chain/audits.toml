@@ -1,6 +1,12 @@
 
 # cargo-vet audits file
 
+[[audits.fips203]]
+who = "TitanHold Security"
+criteria = "safe-to-deploy"
+version = "0.5.0"
+notes = "Reviewed integritychain/fips203 0.5.0 (lib.rs, traits.rs, types.rs, ml_kem.rs, k_pke.rs, helpers.rs): pure #![no_std] Rust with #![deny(unsafe_code)], Zeroizing secret buffers, constant-time implicit rejection, and FIPS 203 modulus validation; depends only on already-vetted rand_core 0.6.4, sha3 0.10.9, subtle, and zeroize."
+
 [[audits.thiserror]]
 who = "TitanHold Security"
 criteria = "safe-to-deploy"
