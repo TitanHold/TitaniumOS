@@ -723,6 +723,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "ring C/asm FFI unsupported under Miri; verified natively")]
     fn rejects_mismatched_ca_pin() {
         let (ca_der, _, _, _) = make_test_ca_and_leaf();
         let wrong_pin = "00".repeat(32);
