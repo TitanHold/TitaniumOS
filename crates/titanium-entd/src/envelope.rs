@@ -1105,6 +1105,27 @@ pub fn verify_envelope<'a, T: EnterprisePayload>(
     Ok(&envelope.payload)
 }
 
+fn enforce_min_epoch(min_epoch: Option<u64>, candidate: u64) -> Result<()> {
+    if let Some(current) = min_epoch {
+        if candidate < current {
+            return Err(EnvelopeError::EpochRegression { current, candidate });
+        }
+    }
+    Ok(())
+}
+
+fn enforce_action_seq_monotonic(last_action_seq: Option<u64>, candidate_seq: u64) -> Result<()> {
+    if let Some(last_seq) = last_action_seq {
+        if candidate_seq <= last_seq {
+            return Err(EnvelopeError::ActionReplay {
+                last_seq,
+                candidate_seq,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn verify_enroll_envelope<'a>(
     envelope: &'a SignedEnrollEnvelope,
     ed_verifying_key: &VerifyingKey,
@@ -1112,14 +1133,7 @@ pub fn verify_enroll_envelope<'a>(
     opts: &VerifyOptions,
 ) -> Result<&'a EnrollPayload> {
     let payload = verify_envelope(envelope, ed_verifying_key, mldsa_verifying_key, opts)?;
-    if let Some(min_epoch) = opts.min_epoch {
-        if payload.epoch < min_epoch {
-            return Err(EnvelopeError::EpochRegression {
-                current: min_epoch,
-                candidate: payload.epoch,
-            });
-        }
-    }
+    enforce_min_epoch(opts.min_epoch, payload.epoch)?;
     Ok(payload)
 }
 
@@ -1130,14 +1144,7 @@ pub fn verify_policy_envelope<'a>(
     opts: &VerifyOptions,
 ) -> Result<&'a PolicyPayload> {
     let payload = verify_envelope(envelope, ed_verifying_key, mldsa_verifying_key, opts)?;
-    if let Some(min_epoch) = opts.min_epoch {
-        if payload.policy_epoch < min_epoch {
-            return Err(EnvelopeError::EpochRegression {
-                current: min_epoch,
-                candidate: payload.policy_epoch,
-            });
-        }
-    }
+    enforce_min_epoch(opts.min_epoch, payload.policy_epoch)?;
     Ok(payload)
 }
 
@@ -1148,14 +1155,7 @@ pub fn verify_action_envelope<'a>(
     opts: &VerifyOptions,
 ) -> Result<&'a ActionPayload> {
     let payload = verify_envelope(envelope, ed_verifying_key, mldsa_verifying_key, opts)?;
-    if let Some(last_seq) = opts.last_action_seq {
-        if payload.action_seq <= last_seq {
-            return Err(EnvelopeError::ActionReplay {
-                last_seq,
-                candidate_seq: payload.action_seq,
-            });
-        }
-    }
+    enforce_action_seq_monotonic(opts.last_action_seq, payload.action_seq)?;
     if let Some(ref expected_dev) = opts.expected_device_id {
         if payload.target_device_id != *expected_dev {
             return Err(EnvelopeError::InvalidEnvelope(format!(
@@ -1466,6 +1466,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn verifies_offutt_cross_crate_vectors_byte_for_byte() {
         let fix = load_fixture();
         let (ed_vk, ml_pk, now) = fixture_keys(&fix);
@@ -1606,6 +1607,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn rejects_single_sig_downgrade_tampering_and_wrong_key_ids() {
         let fix = load_fixture();
         let (ed_vk, ml_pk, now) = fixture_keys(&fix);
@@ -1653,6 +1655,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow PQC lattice crypto under Miri; verified natively")]
     fn rejects_replay_regression_expiry_and_unknown_actions() {
         let fix = load_fixture();
         let (ed_vk, ml_pk, now) = fixture_keys(&fix);
@@ -1782,5 +1785,34 @@ mod tests {
             .trust_anchors
             .offutt_mldsa87_pubkey_b64 = None;
         assert!(partial_anchor.payload.validate_payload().is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_epoch_and_seq_anti_rollback() {
+        let current_epoch: u64 = kani::any();
+        let candidate_epoch: u64 = kani::any();
+        let epoch_res = enforce_min_epoch(Some(current_epoch), candidate_epoch);
+        if candidate_epoch < current_epoch {
+            assert!(matches!(
+                epoch_res,
+                Err(EnvelopeError::EpochRegression { .. })
+            ));
+        } else {
+            assert!(epoch_res.is_ok());
+        }
+
+        let last_seq: u64 = kani::any();
+        let candidate_seq: u64 = kani::any();
+        let seq_res = enforce_action_seq_monotonic(Some(last_seq), candidate_seq);
+        if candidate_seq <= last_seq {
+            assert!(matches!(seq_res, Err(EnvelopeError::ActionReplay { .. })));
+        } else {
+            assert!(seq_res.is_ok());
+        }
     }
 }
