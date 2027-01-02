@@ -14,6 +14,7 @@ HARDENED_MALLOC_URL="https://github.com/GrapheneOS/hardened_malloc.git"
 HARDENED_MALLOC_REF="caa826e2fa07c731d599dc47ed1814b5c08cdd97"
 OFFUTT_URL="https://github.com/TitanHold/Offutt.git"
 JOBS="$(nproc)"
+IDLE_SHUTDOWN_MINUTES="30"
 
 usage() {
   cat <<'EOF'
@@ -25,6 +26,7 @@ Options:
   --titaniumos-url <url>   TitaniumOS Git URL (default: https://github.com/TitanHold/TitaniumOS.git)
   --titaniumos-branch <r>  TitaniumOS branch/ref (default: main)
   --jobs <N>               Parallel repo sync jobs (default: nproc)
+  --idle-shutdown-minutes <N> Guest idle poweroff timer in minutes (default: 30)
 EOF
 }
 
@@ -35,10 +37,16 @@ while [[ $# -gt 0 ]]; do
     --titaniumos-url) TITANIUMOS_URL="${2:?}"; shift 2 ;;
     --titaniumos-branch) TITANIUMOS_BRANCH="${2:?}"; shift 2 ;;
     --jobs) JOBS="${2:?}"; shift 2 ;;
+    --idle-shutdown-minutes) IDLE_SHUTDOWN_MINUTES="${2:?}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ ! "${IDLE_SHUTDOWN_MINUTES}" =~ ^[1-9][0-9]{0,4}$ ]] || (( IDLE_SHUTDOWN_MINUTES > 10080 )); then
+  echo "Error: --idle-shutdown-minutes must be an integer between 1 and 10080 (got '${IDLE_SHUTDOWN_MINUTES}')" >&2
+  exit 2
+fi
 
 mkdir -p "${WORK_DIR}" "${WORK_DIR}/chromiumos" "${WORK_DIR}/offutt-out/payloads"
 
@@ -110,37 +118,46 @@ if [[ ! -d "${WORK_DIR}/chromiumos/chroot/etc" ]]; then
   cros_sdk --create
 fi
 
-# Guest-side idle auto-shutdown watchdog (45 continuous idle minutes; zero cloud creds).
-sudo tee /usr/local/sbin/titaniumos-idle-watchdog.sh >/dev/null <<'EOF'
+# Guest-side idle auto-shutdown watchdog (default: 30 continuous idle minutes; zero cloud creds).
+sudo tee /usr/local/sbin/titaniumos-idle-watchdog.sh >/dev/null <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 IDLE_DIR="/run/titaniumos-idle"
-IDLE_FILE="${IDLE_DIR}/idle_since"
-LIMIT_SEC=$((45 * 60))
-mkdir -p "${IDLE_DIR}"
+IDLE_FILE="\${IDLE_DIR}/idle_since"
+LIMIT_SEC=\$((${IDLE_SHUTDOWN_MINUTES} * 60))
+mkdir -p "\${IDLE_DIR}"
 
-if pgrep -f '(build-image\.sh|verify-kvm\.py|package-build-archive\.sh|cros_sdk|emerge|\bscp\b|\brsync\b)' >/dev/null 2>&1; then
-  rm -f "${IDLE_FILE}"
+if pgrep -f '(build-image\.sh|verify-kvm\.py|package-build-archive\.sh|refresh-dev-catalog\.sh|ota_e2e_stage\.py|\bcros_sdk\b|\bemerge\b|\bsync_chrome\b|\bgclient\b|(^|[[:space:]/])repo([[:space:]]|$)|\boffutt-ctl\b|\bgit\b|\bninja\b|\bcargo\b|\brustc\b|\bzstd\b|\bqemu-img\b|\bsftp-server\b|\bscp\b|\brsync\b)' >/dev/null 2>&1; then
+  rm -f "\${IDLE_FILE}"
   exit 0
 fi
 
-NOW="$(date +%s)"
-if [[ ! -f "${IDLE_FILE}" ]]; then
-  echo "${NOW}" > "${IDLE_FILE}"
+if who 2>/dev/null | grep -qE '[[:space:]]pts/'; then
+  rm -f "\${IDLE_FILE}"
   exit 0
 fi
 
-SINCE="$(cat "${IDLE_FILE}")"
+NOW="\$(date +%s)"
+if [[ ! -f "\${IDLE_FILE}" ]]; then
+  echo "\${NOW}" > "\${IDLE_FILE}"
+  exit 0
+fi
+
+SINCE="\$(cat "\${IDLE_FILE}" 2>/dev/null || true)"
+if [[ ! "\${SINCE}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "\${NOW}" > "\${IDLE_FILE}"
+  exit 0
+fi
 if (( NOW - SINCE >= LIMIT_SEC )); then
-  logger -t titaniumos-idle-watchdog "Idle for >=45m; powering off builder VM."
+  logger -t titaniumos-idle-watchdog "Idle for >=${IDLE_SHUTDOWN_MINUTES}m; powering off builder VM."
   systemctl poweroff
 fi
 EOF
 sudo chmod 0755 /usr/local/sbin/titaniumos-idle-watchdog.sh
 
-sudo tee /etc/systemd/system/builder-autoshutdown.service >/dev/null <<'EOF'
+sudo tee /etc/systemd/system/builder-autoshutdown.service >/dev/null <<EOF
 [Unit]
-Description=TitaniumOS GCP Builder 45-Minute Idle Auto-Shutdown Check
+Description=TitaniumOS GCP Builder ${IDLE_SHUTDOWN_MINUTES}-Minute Idle Auto-Shutdown Check
 
 [Service]
 Type=oneshot
@@ -164,3 +181,4 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now builder-autoshutdown.timer
 
 echo "TitaniumOS GCP bootstrap complete at ${WORK_DIR}."
+echo "NOTE: Powering off stops compute billing only. Delete the VM and all persistent disks after archiving (titaniumos-gcp.ps1 destroy -ConfirmDestroy) to stop storage charges."

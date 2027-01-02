@@ -9,7 +9,7 @@ Windows PowerShell 5.1 compatible wrapper using gcloud.cmd (avoiding gcloud.ps1 
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("up", "down", "status", "ssh", "sync", "build", "verify", "pull-vhdx", "archive")]
+    [ValidateSet("up", "down", "status", "ssh", "sync", "build", "verify", "pull-vhdx", "archive", "destroy")]
     [string]$Action = "status",
     [string]$Version = "",
     [string]$Project = $(if ($env:TITANIUMOS_GCP_PROJECT) { $env:TITANIUMOS_GCP_PROJECT } else { "" }),
@@ -30,7 +30,9 @@ param(
     [switch]$Swtpm,
     [switch]$Extract,
     [int]$KeepVersions = 0,
-    [switch]$AutoShutdown
+    [switch]$AutoShutdown,
+    [switch]$ConfirmDestroy,
+    [string[]]$ExtraDiskNames = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -294,6 +296,113 @@ public static class TitaniumOsZstd {
     }
 }
 
+function Get-DiskMonthlyRateUsdPerGb {
+    param([string]$DiskType)
+    switch -Regex ($DiskType) {
+        "pd-extreme" { return 0.125 }
+        "pd-ssd" { return 0.187 }
+        "pd-balanced" { return 0.11 }
+        "pd-standard" { return 0.044 }
+        "hyperdisk-balanced" { return 0.08 }
+        "hyperdisk-throughput" { return 0.04 }
+        default { return 0.10 }
+    }
+}
+
+function Test-GcloudNotFoundError {
+    param([string]$Message)
+    if ([string]::IsNullOrWhiteSpace($Message)) { return $false }
+    if ($Message -match '(?i)(?:HTTPError\s+(?:401|403|429|5\d\d)\b|PERMISSION_DENIED|UNAUTHENTICATED|INTERNAL)') {
+        return $false
+    }
+    return ($Message -match '(?i)(?:was not found|HTTPError\s+404\b|code["'']?\s*[:=]\s*404\b|\bNOT_FOUND\b)')
+}
+
+function Resolve-ExtraDiskNames {
+    param([string[]]$Names)
+    $resolved = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($rawEntry in @($Names)) {
+        if ($null -eq $rawEntry) { continue }
+        foreach ($piece in ($rawEntry -split ',')) {
+            $name = $piece.Trim()
+            if ([string]::IsNullOrWhiteSpace($name)) { continue }
+            if ($name -notmatch '^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$') {
+                throw "Invalid GCE disk name '$name' in -ExtraDiskNames (expected ^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$)."
+            }
+            if ($seen.Add($name)) {
+                $resolved.Add($name)
+            }
+        }
+    }
+    return ,$resolved.ToArray()
+}
+
+function Write-DiskBillingWarning {
+    Assert-ProjectConfigured
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $stdoutLines = @()
+    try {
+        $raw = & gcloud.cmd compute disks list --project=$Project --limit=100 --format=json --quiet 2>&1
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($rc -ne 0) {
+        Write-Warning "Could not inspect persistent disks in ${Project} (exit code $rc)."
+        return
+    }
+    foreach ($item in @($raw)) {
+        if (-not ($item -is [System.Management.Automation.ErrorRecord]) -and $null -ne $item) {
+            $stdoutLines += [string]$item
+        }
+    }
+    $jsonText = ($stdoutLines -join "`n").Trim()
+    if ([string]::IsNullOrWhiteSpace($jsonText)) {
+        Write-Host "PERSISTENT_DISKS_NONE: Zero persistent disks remain in $Project (`$0/mo disk storage)."
+        return
+    }
+    try {
+        $parsed = $jsonText | ConvertFrom-Json
+    } catch {
+        Write-Warning "Could not parse persistent disk JSON in ${Project}: $_"
+        return
+    }
+    # Explicitly unroll ConvertFrom-Json output: in Windows PowerShell 5.1, @($json | ConvertFrom-Json)
+    # wraps a JSON array as a single outer element, breaking iteration when 2+ disks exist.
+    $disks = @()
+    if ($null -ne $parsed) {
+        foreach ($entry in $parsed) {
+            if ($null -ne $entry) {
+                $disks += $entry
+            }
+        }
+    }
+    if ($disks.Count -eq 0) {
+        Write-Host "PERSISTENT_DISKS_NONE: Zero persistent disks remain in $Project (`$0/mo disk storage)."
+        return
+    }
+    $totalGb = 0.0
+    $totalUsd = 0.0
+    Write-Host "=== PERSISTENT DISKS IN $Project (billed 24/7 even when VM is TERMINATED) ==="
+    foreach ($d in $disks) {
+        $dName = [string]$d.name
+        $dZone = if ($d.zone) { ($d.zone -split "/")[-1] } elseif ($d.region) { ($d.region -split "/")[-1] } else { "unknown" }
+        $dType = if ($d.type) { ($d.type -split "/")[-1] } else { "unknown" }
+        $dGb = [double]$d.sizeGb
+        $rate = Get-DiskMonthlyRateUsdPerGb -DiskType $dType
+        $est = [math]::Round($dGb * $rate, 2)
+        $totalGb += $dGb
+        $totalUsd += $est
+        Write-Host ("  - {0} ({1}, {2} GB {3}, ~`${4:N2}/mo)" -f $dName, $dZone, $dGb, $dType, $est)
+    }
+    if ($disks.Count -ge 100) {
+        Write-Warning "Persistent disk query reached --limit=100 in $Project; additional disks may exist."
+    }
+    Write-Warning ("Persistent disk billing active in {0}: {1} disk(s), {2} GB total (~`${3:N2}/mo). After archiving, run '-Action destroy -ConfirmDestroy' to delete the VM and all attached disks." -f $Project, $disks.Count, $totalGb, $totalUsd)
+}
+
 function Prune-OldVhdxVersions {
     param(
         [string]$Dir,
@@ -343,9 +452,76 @@ try {
         }
         "down" {
             Invoke-Gcloud @("compute", "instances", "stop", $VmName, "--project=$Project", "--zone=$Zone", "--quiet")
+            Write-Host "NOTE: Stopping $VmName halts compute billing only; attached persistent disks still bill 24/7."
+            Write-DiskBillingWarning
         }
         "status" {
-            Invoke-Gcloud @("compute", "instances", "describe", $VmName, "--project=$Project", "--zone=$Zone", "--quiet", "--format=table(name,status,machineType.basename(),zone.basename(),disks[].source.basename())")
+            Assert-ProjectConfigured
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $statusRaw = & gcloud.cmd compute instances describe $VmName --project=$Project --zone=$Zone --quiet --format="table(name,status,machineType.basename(),zone.basename(),disks[].source.basename())" 2>&1
+                $statusRc = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($statusRc -eq 0) {
+                $statusRaw | ForEach-Object { Write-Host $_ }
+            } else {
+                $statusMsg = ($statusRaw | Out-String).Trim()
+                if (Test-GcloudNotFoundError -Message $statusMsg) {
+                    Write-Host "VM $VmName absent in $Project / $Zone."
+                } else {
+                    throw "Failed describing $VmName (rc=${statusRc}): $statusMsg"
+                }
+            }
+            Write-DiskBillingWarning
+        }
+        "destroy" {
+            Assert-ProjectConfigured
+            if (-not $ConfirmDestroy) {
+                throw "Refusing to delete $VmName and its persistent disks without -ConfirmDestroy. Archive unique artifacts first, then re-run with -ConfirmDestroy."
+            }
+            $extraDisks = Resolve-ExtraDiskNames -Names $ExtraDiskNames
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $descRaw = & gcloud.cmd compute instances describe $VmName --project=$Project --zone=$Zone --format="value(name)" --quiet 2>&1
+                $descRc = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($descRc -eq 0) {
+                Write-Host "Deleting VM $VmName ($Project / $Zone) and ALL attached disks..."
+                Invoke-Gcloud @("compute", "instances", "delete", $VmName, "--project=$Project", "--zone=$Zone", "--delete-disks=all", "--quiet")
+            } else {
+                $descMsg = ($descRaw | Out-String).Trim()
+                if (Test-GcloudNotFoundError -Message $descMsg) {
+                    Write-Host "VM $VmName already absent in $Project / $Zone."
+                } else {
+                    throw "Failed describing $VmName before destroy (rc=${descRc}): $descMsg"
+                }
+            }
+            foreach ($diskName in $extraDisks) {
+                Write-Host "Deleting extra persistent disk $diskName ($Project / $Zone)..."
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                try {
+                    $delRaw = & gcloud.cmd compute disks delete $diskName --project=$Project --zone=$Zone --quiet 2>&1
+                    $delRc = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
+                if ($delRc -ne 0) {
+                    $delMsg = ($delRaw | Out-String).Trim()
+                    if (Test-GcloudNotFoundError -Message $delMsg) {
+                        Write-Host "Extra persistent disk $diskName already absent in $Project / $Zone."
+                    } else {
+                        throw "Failed deleting extra persistent disk $diskName (rc=${delRc}): $delMsg"
+                    }
+                }
+            }
+            Write-DiskBillingWarning
         }
         "ssh" {
             Invoke-Gcloud @("compute", "ssh", "--quiet", $VmName, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
@@ -552,6 +728,11 @@ rm -f "`$V"
             Invoke-Gcloud @("compute", "instances", "stop", $VmName, "--project=$Project", "--zone=$Zone", "--quiet")
         } catch {
             Write-Warning "AutoShutdown failed to stop ${VmName}: $_"
+        }
+        try {
+            Write-DiskBillingWarning
+        } catch {
+            Write-Warning "AutoShutdown stopped ${VmName}, but disk billing inspection failed: $_"
         }
     }
 }
