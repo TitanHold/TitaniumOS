@@ -26,7 +26,7 @@ Options:
   --titaniumos-url <url>   TitaniumOS Git URL (default: https://github.com/TitanHold/TitaniumOS.git)
   --titaniumos-branch <r>  TitaniumOS branch/ref (default: main)
   --jobs <N>               Parallel repo sync jobs (default: nproc)
-  --idle-shutdown-minutes  Guest idle poweroff timer in minutes (default: 30)
+  --idle-shutdown-minutes <N> Guest idle poweroff timer in minutes (default: 30)
 EOF
 }
 
@@ -43,8 +43,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! "${IDLE_SHUTDOWN_MINUTES}" =~ ^[1-9][0-9]*$ ]]; then
-  echo "Error: --idle-shutdown-minutes must be a positive integer (got '${IDLE_SHUTDOWN_MINUTES}')" >&2
+if [[ ! "${IDLE_SHUTDOWN_MINUTES}" =~ ^[1-9][0-9]{0,4}$ ]] || (( IDLE_SHUTDOWN_MINUTES > 10080 )); then
+  echo "Error: --idle-shutdown-minutes must be an integer between 1 and 10080 (got '${IDLE_SHUTDOWN_MINUTES}')" >&2
   exit 2
 fi
 
@@ -127,7 +127,12 @@ IDLE_FILE="\${IDLE_DIR}/idle_since"
 LIMIT_SEC=\$((${IDLE_SHUTDOWN_MINUTES} * 60))
 mkdir -p "\${IDLE_DIR}"
 
-if pgrep -f '(build-image\.sh|verify-kvm\.py|package-build-archive\.sh|cros_sdk|emerge|sync_chrome|gclient|\bgit\b|\bninja\b|\bcargo\b|\brustc\b|\bzstd\b|\bqemu-img\b|\bscp\b|\brsync\b)' >/dev/null 2>&1; then
+if pgrep -f '(build-image\.sh|verify-kvm\.py|package-build-archive\.sh|refresh-dev-catalog\.sh|ota_e2e_stage\.py|\bcros_sdk\b|\bemerge\b|\bsync_chrome\b|\bgclient\b|(^|[[:space:]/])repo([[:space:]]|$)|\boffutt-ctl\b|\bgit\b|\bninja\b|\bcargo\b|\brustc\b|\bzstd\b|\bqemu-img\b|\bsftp-server\b|\bscp\b|\brsync\b)' >/dev/null 2>&1; then
+  rm -f "\${IDLE_FILE}"
+  exit 0
+fi
+
+if who 2>/dev/null | grep -qE '[[:space:]]pts/'; then
   rm -f "\${IDLE_FILE}"
   exit 0
 fi
@@ -138,7 +143,11 @@ if [[ ! -f "\${IDLE_FILE}" ]]; then
   exit 0
 fi
 
-SINCE="\$(cat "\${IDLE_FILE}")"
+SINCE="\$(cat "\${IDLE_FILE}" 2>/dev/null || true)"
+if [[ ! "\${SINCE}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "\${NOW}" > "\${IDLE_FILE}"
+  exit 0
+fi
 if (( NOW - SINCE >= LIMIT_SEC )); then
   logger -t titaniumos-idle-watchdog "Idle for >=${IDLE_SHUTDOWN_MINUTES}m; powering off builder VM."
   systemctl poweroff
