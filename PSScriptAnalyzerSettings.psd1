@@ -6,7 +6,9 @@
         # Public CLI parameter -Profile is part of titaniumos-gcp.ps1's documented interface.
         'PSAvoidAssignmentToAutomaticVariable',
         # Resolve-ExtraDiskNames is pinned by tests/unit/test_gcp_ephemeral_guards.py.
-        'PSUseSingularNouns'
+        'PSUseSingularNouns',
+        # Public CLI switch -Hyperv intentionally defaults to $true (-Hyperv:$false to disable).
+        'PSAvoidDefaultValueSwitchParameter'
     )
     Rules = @{
         PSUseCompatibleSyntax = @{
