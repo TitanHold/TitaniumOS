@@ -289,7 +289,11 @@ class OtaE2eStageTests(unittest.TestCase):
         self.assertFalse(mod._error_event_pending("UPDATE_STATUS_IDLE\n"))
 
         orig_sleep = mod.time.sleep
-        mod.time.sleep = lambda _s: None
+
+        def _noop_sleep(_s):
+            return None
+
+        mod.time.sleep = _noop_sleep
         try:
             cmds: list[str] = []
             statuses = iter([

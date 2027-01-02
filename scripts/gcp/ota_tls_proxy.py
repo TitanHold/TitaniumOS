@@ -107,7 +107,7 @@ def _write_all_fd(fd: int, data: bytes, timeout: float) -> None:
         except BlockingIOError:
             _, writable, errored = select.select([], [fd], [fd], timeout)
             if errored or not writable:
-                raise OSError("timed out waiting for fd to become writable")
+                raise OSError("timed out waiting for fd to become writable") from None
             continue
         if written <= 0:
             raise OSError(f"short write to fd {fd}: {written}")
@@ -239,9 +239,11 @@ class OtaTlsProxy:
     def _handle(self, raw: socket.socket) -> None:
         try:
             raw.settimeout(self.idle_timeout)
-            with self._ctx.wrap_socket(raw, server_side=True) as tls:
-                with socket.create_connection(self.upstream, timeout=self.idle_timeout) as up:
-                    _pump(tls, up, self.idle_timeout, max_lifetime=self.max_lifetime)
+            with (
+                self._ctx.wrap_socket(raw, server_side=True) as tls,
+                socket.create_connection(self.upstream, timeout=self.idle_timeout) as up,
+            ):
+                _pump(tls, up, self.idle_timeout, max_lifetime=self.max_lifetime)
         except (OSError, ssl.SSLError):
             pass
         finally:

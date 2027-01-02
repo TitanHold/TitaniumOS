@@ -88,37 +88,45 @@ class ProxyTests(unittest.TestCase):
         return ctx
 
     def test_https_request_for_offutt_ca_reaches_upstream(self) -> None:
-        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as raw:
-            with self._client_ctx().wrap_socket(raw, server_hostname="offutt.ca") as tls:
-                tls.sendall(b"GET /service/update2 HTTP/1.1\r\nHost: offutt.ca\r\nConnection: close\r\n\r\n")
-                data = b""
-                while chunk := tls.recv(4096):
-                    data += chunk
+        with (
+            socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as raw,
+            self._client_ctx().wrap_socket(raw, server_hostname="offutt.ca") as tls,
+        ):
+            tls.sendall(b"GET /service/update2 HTTP/1.1\r\nHost: offutt.ca\r\nConnection: close\r\n\r\n")
+            data = b""
+            while chunk := tls.recv(4096):
+                data += chunk
         self.assertIn(b"200", data.split(b"\r\n", 1)[0])
         self.assertIn(b'"path":"/service/update2"', data)
 
     def test_strict_openssl_eof_receives_close_notify(self) -> None:
         ctx = self._client_ctx()
         ctx.options &= ~getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
-        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as raw:
-            with ctx.wrap_socket(raw, server_hostname="offutt.ca") as tls:
-                tls.sendall(b"GET /payloads/test.bin HTTP/1.1\r\nHost: offutt.ca\r\nConnection: close\r\n\r\n")
-                data = b""
-                while chunk := tls.recv(4096):
-                    data += chunk
+        with (
+            socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as raw,
+            ctx.wrap_socket(raw, server_hostname="offutt.ca") as tls,
+        ):
+            tls.sendall(b"GET /payloads/test.bin HTTP/1.1\r\nHost: offutt.ca\r\nConnection: close\r\n\r\n")
+            data = b""
+            while chunk := tls.recv(4096):
+                data += chunk
         self.assertIn(b"200", data.split(b"\r\n", 1)[0])
 
     def test_leaf_is_only_valid_for_offutt_ca(self) -> None:
-        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as raw:
-            with self.assertRaises(ssl.SSLCertVerificationError):
-                self._client_ctx().wrap_socket(raw, server_hostname="evil.example")
+        with (
+            socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as raw,
+            self.assertRaises(ssl.SSLCertVerificationError),
+        ):
+            self._client_ctx().wrap_socket(raw, server_hostname="evil.example")
 
     def test_untrusting_client_rejects_the_test_ca(self) -> None:
         ctx = ssl.create_default_context()  # system roots only, as on a release image
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        with socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as raw:
-            with self.assertRaises(ssl.SSLCertVerificationError):
-                ctx.wrap_socket(raw, server_hostname="offutt.ca")
+        with (
+            socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5) as raw,
+            self.assertRaises(ssl.SSLCertVerificationError),
+        ):
+            ctx.wrap_socket(raw, server_hostname="offutt.ca")
 
     def test_private_keys_are_owner_only(self) -> None:
         for key in (self.pki["ca_key"], self.pki["leaf_key"]):

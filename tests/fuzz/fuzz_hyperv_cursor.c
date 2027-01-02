@@ -10,10 +10,10 @@
 #include <string.h>
 
 #define HYPERV_CURSOR_MAX_DIM 128U
-#define FUZZ_MAX_FB_W         256U
-#define FUZZ_MAX_FB_H         256U
+#define FUZZ_MAX_FB_W 256U
+#define FUZZ_MAX_FB_H 256U
 
-typedef uint8_t  u8;
+typedef uint8_t u8;
 typedef uint32_t u32;
 
 struct drm_rect {
@@ -44,9 +44,15 @@ struct hyperv_cursor_sim {
     u32 cursor_line[HYPERV_CURSOR_MAX_DIM];
 };
 
-static inline int min_i(int a, int b) { return a < b ? a : b; }
-static inline int max_i(int a, int b) { return a > b ? a : b; }
-static inline u32 min_u32(u32 a, u32 b) { return a < b ? a : b; }
+static inline int min_i(int a, int b) {
+    return a < b ? a : b;
+}
+static inline int max_i(int a, int b) {
+    return a > b ? a : b;
+}
+static inline u32 min_u32(u32 a, u32 b) {
+    return a < b ? a : b;
+}
 static inline bool drm_rect_visible(const struct drm_rect *r) {
     return r->x2 > r->x1 && r->y2 > r->y1;
 }
@@ -74,13 +80,11 @@ static void hyperv_rect_union(struct drm_rect *dst, const struct drm_rect *src) 
     }
 }
 
-static void hyperv_cursor_restore_locked(struct hyperv_cursor_sim *hv,
-                                         struct drm_rect *dirty) {
+static void hyperv_cursor_restore_locked(struct hyperv_cursor_sim *hv, struct drm_rect *dirty) {
     struct drm_rect r;
     u32 y;
 
-    if (!hv->cursor_drawn || hv->screen_depth != 32 ||
-        hv->fb_pitch == 0 || hv->fb_width == 0 || hv->fb_height == 0 ||
+    if (!hv->cursor_drawn || hv->screen_depth != 32 || hv->fb_pitch == 0 || hv->fb_width == 0 || hv->fb_height == 0 ||
         hv->drawn_w == 0 || hv->drawn_h == 0) {
         hv->cursor_drawn = false;
         return;
@@ -91,19 +95,16 @@ static void hyperv_cursor_restore_locked(struct hyperv_cursor_sim *hv,
         size_t row_bytes = (size_t)hv->drawn_w * 4U;
         size_t off;
 
-        if (py < 0 || (u32)py >= hv->fb_height ||
-            hv->drawn_x < 0 || (u32)hv->drawn_x + hv->drawn_w > hv->fb_width)
+        if (py < 0 || (u32)py >= hv->fb_height || hv->drawn_x < 0 || (u32)hv->drawn_x + hv->drawn_w > hv->fb_width)
             continue;
 
         off = (size_t)py * hv->fb_pitch + (size_t)hv->drawn_x * 4U;
-        if (hv->fb_size && off + row_bytes > hv->fb_size)
-            continue;
+        if (hv->fb_size && off + row_bytes > hv->fb_size) continue;
 
         if (hv->shadow_fb && off + row_bytes <= hv->shadow_fb_size)
             memcpy((u8 *)hv->vram + off, hv->shadow_fb + off, row_bytes);
         else
-            memcpy((u8 *)hv->vram + off,
-                   hv->cursor_under + (size_t)y * hv->drawn_w, row_bytes);
+            memcpy((u8 *)hv->vram + off, hv->cursor_under + (size_t)y * hv->drawn_w, row_bytes);
     }
 
     r.x1 = hv->drawn_x;
@@ -114,16 +115,14 @@ static void hyperv_cursor_restore_locked(struct hyperv_cursor_sim *hv,
     hv->cursor_drawn = false;
 }
 
-static void hyperv_cursor_draw_locked(struct hyperv_cursor_sim *hv,
-                                      struct drm_rect *dirty) {
+static void hyperv_cursor_draw_locked(struct hyperv_cursor_sim *hv, struct drm_rect *dirty) {
     struct drm_rect r;
     int x0, y0, x1, y1, w, h;
     u32 src_x0, src_y0, row, col;
 
-    if (!hv->cursor_visible || hv->screen_depth != 32 ||
-        hv->fb_width == 0 || hv->fb_height == 0 || hv->fb_pitch == 0 ||
-        hv->cursor_w == 0 || hv->cursor_h == 0 ||
-        hv->cursor_w > HYPERV_CURSOR_MAX_DIM || hv->cursor_h > HYPERV_CURSOR_MAX_DIM)
+    if (!hv->cursor_visible || hv->screen_depth != 32 || hv->fb_width == 0 || hv->fb_height == 0 || hv->fb_pitch == 0 ||
+        hv->cursor_w == 0 || hv->cursor_h == 0 || hv->cursor_w > HYPERV_CURSOR_MAX_DIM ||
+        hv->cursor_h > HYPERV_CURSOR_MAX_DIM)
         return;
 
     int64_t cx = (int64_t)hv->cursor_x;
@@ -134,8 +133,7 @@ static void hyperv_cursor_draw_locked(struct hyperv_cursor_sim *hv,
     int64_t y1_s = cy + (int64_t)hv->cursor_h;
     if (x1_s > (int64_t)hv->fb_width) x1_s = (int64_t)hv->fb_width;
     if (y1_s > (int64_t)hv->fb_height) y1_s = (int64_t)hv->fb_height;
-    if (x1_s <= x0_s || y1_s <= y0_s)
-        return;
+    if (x1_s <= x0_s || y1_s <= y0_s) return;
     x0 = (int)x0_s;
     y0 = (int)y0_s;
     x1 = (int)x1_s;
@@ -150,11 +148,9 @@ static void hyperv_cursor_draw_locked(struct hyperv_cursor_sim *hv,
         size_t off = (size_t)(y0 + (int)row) * hv->fb_pitch + (size_t)x0 * 4U;
         size_t row_bytes = (size_t)w * 4U;
         u32 *under_row = hv->cursor_under + (size_t)row * (u32)w;
-        const u32 *src_row = hv->cursor_argb +
-                             (size_t)(src_y0 + row) * hv->cursor_w + src_x0;
+        const u32 *src_row = hv->cursor_argb + (size_t)(src_y0 + row) * hv->cursor_w + src_x0;
 
-        if (hv->fb_size && off + row_bytes > hv->fb_size)
-            break;
+        if (hv->fb_size && off + row_bytes > hv->fb_size) break;
 
         if (hv->shadow_fb && off + row_bytes <= hv->shadow_fb_size)
             memcpy(under_row, hv->shadow_fb + off, row_bytes);

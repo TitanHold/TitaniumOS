@@ -68,13 +68,59 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang \
+            clang-format \
+            clang-tidy \
             jq \
             librsvg2-bin \
             libssl-dev \
             nftables \
             shellcheck \
             zstd
-          python3 -m pip install --no-cache-dir "pytest>=8,<10" "hypothesis>=6,<7" "pillow>=10,<13" "pyyaml>=6,<7"
+          python3 -m pip install --no-cache-dir "pytest>=8,<10" "hypothesis>=6,<7" "pillow>=10,<13" "pyyaml>=6,<7" "ruff>=0.9,<1"
+      - name: Run PSScriptAnalyzer 1.25.0 on scripts/gcp/*.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targetVersion = [Version]'1.25.0'
+          $installed = Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq $targetVersion }
+          if (-not $installed) {
+            Install-Module -Name PSScriptAnalyzer -RequiredVersion '1.25.0' -Force -Scope CurrentUser -Repository PSGallery
+          }
+          Import-Module -Name PSScriptAnalyzer -RequiredVersion '1.25.0' -Force
+          $settings = Join-Path (Get-Location) 'PSScriptAnalyzerSettings.psd1'
+          $files = Get-ChildItem -Path 'scripts/gcp' -Filter '*.ps1' -File
+          if (-not $files) {
+            throw 'Expected at least one .ps1 file under scripts/gcp'
+          }
+          $findings = @()
+          foreach ($f in $files) {
+            $findings += Invoke-ScriptAnalyzer -Path $f.FullName -Settings $settings
+          }
+          if ($findings.Count -gt 0) {
+            $findings | Format-Table -AutoSize | Out-String | Write-Host
+            throw "PSScriptAnalyzer reported $($findings.Count) finding(s) in scripts/gcp/*.ps1"
+          }
+          Write-Host "OK: PSScriptAnalyzer 1.25.0 clean across $($files.Count) file(s) in scripts/gcp/"
+      - name: Run Ruff, clang-format, and clang-tidy checks
+        run: |
+          set -euo pipefail
+          ruff check scripts tests
+          clang-format --dry-run --Werror \
+            overlay-amd64-titanium/chromeos-base/titaniumos-cups-stub/files/cups-stub.c \
+            tests/fuzz/fuzz_cups_stub.c \
+            tests/fuzz/fuzz_hyperv_cursor.c \
+            tests/fuzz/fuzz_hyperv_mouse.c \
+            tests/fuzz/standalone_driver.c \
+            tests/fuzz/fuzz_offutt_pqc.cc
+          clang-tidy \
+            overlay-amd64-titanium/chromeos-base/titaniumos-cups-stub/files/cups-stub.c \
+            tests/fuzz/fuzz_cups_stub.c \
+            tests/fuzz/fuzz_hyperv_cursor.c \
+            tests/fuzz/fuzz_hyperv_mouse.c \
+            tests/fuzz/standalone_driver.c \
+            -- -DSTANDALONE_FUZZ_DRIVER -Wall -Wextra
+          clang-tidy tests/fuzz/fuzz_offutt_pqc.cc \
+            -- -std=c++17 -DSTANDALONE_FUZZ_DRIVER -Wall -Wextra
       - name: Run Tier 1 + Tier 2 test and fuzz suite
         run: bash scripts/run-tests.sh --strict --fuzz-seconds 20
       - name: Smoke-test air-gapped key generation

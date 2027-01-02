@@ -67,7 +67,8 @@ def exercise_structured(items: list[tuple[int, bytes]], alias_pairs: list[tuple[
 def main() -> int:
     max_examples = int(os.environ.get("HYPOTHESIS_MAX_EXAMPLES", "300"))
     try:
-        from hypothesis import given, settings, strategies as st
+        from hypothesis import given, settings
+        from hypothesis import strategies as st
 
         @given(st.binary(min_size=0, max_size=512))
         @settings(max_examples=max_examples, deadline=None)

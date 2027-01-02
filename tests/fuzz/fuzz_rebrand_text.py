@@ -60,7 +60,8 @@ def check_invariants(text: str) -> None:
 def main() -> int:
     max_examples = int(os.environ.get("HYPOTHESIS_MAX_EXAMPLES", "300"))
     try:
-        from hypothesis import given, settings, strategies as st
+        from hypothesis import given, settings
+        from hypothesis import strategies as st
 
         token_list = st.lists(
             st.sampled_from(TOKENS) | st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc")), max_size=12),

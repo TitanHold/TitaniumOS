@@ -15,6 +15,7 @@ import socket
 import subprocess
 import tempfile
 import time
+
 from PIL import Image, ImageChops
 
 
@@ -1903,7 +1904,7 @@ def run_local_oobe_verify(
         if ch_marker in raw_rep:
             ch_sec = raw_rep.split(ch_marker, 1)[1].split("\n--- ", 1)[0]
             print("BOOT2_DIAG_CHROME_LOG_TAIL:", flush=True)
-            for ln in [l for l in ch_sec.splitlines() if l.strip()][-60:]:
+            for ln in [line for line in ch_sec.splitlines() if line.strip()][-60:]:
                 print(ln, flush=True)
         return 1
     audit2 = inspect_encstateful(post2, "Boot 2 PIN Unlock + Add Person", tpm_dir=tpm_dir)
@@ -2035,7 +2036,7 @@ def run_local_oobe_verify(
     if "vm.max_map_count=1048576" not in h_text:
         failures.append("Boot 3 audit missing vm.max_map_count=1048576")
     for svc in daemons:
-        matches = [l for l in audit3["hardening_lines"] if f"daemon={svc} " in l]
+        matches = [line for line in audit3["hardening_lines"] if f"daemon={svc} " in line]
         if not matches or "hardened_malloc=ACTIVE" not in matches[-1]:
             failures.append(f"Boot 3 daemon {svc} missing hardened_malloc=ACTIVE: {matches}")
     for token in (
@@ -2414,9 +2415,10 @@ def main() -> int:
         failures: list[str] = []
         if not b1_diff or not b2_diff or not b3_diff:
             failures.append(f"Missing cursor diff: b1={b1_diff}, b2={b2_diff}, b3={b3_diff}")
-        if not args.skip_corners:
-            if not corner_diff or corner_diff[2] <= int(corner_sz[0] * 0.55) or corner_diff[3] <= int(corner_sz[1] * 0.55):
-                failures.append(f"Lower-right pointer reach check failed: diff={corner_diff} screen={corner_sz}")
+        if not args.skip_corners and (
+            not corner_diff or corner_diff[2] <= int(corner_sz[0] * 0.55) or corner_diff[3] <= int(corner_sz[1] * 0.55)
+        ):
+            failures.append(f"Lower-right pointer reach check failed: diff={corner_diff} screen={corner_sz}")
         for tok, counts in sec_checks.items():
             if counts["boot1_2"] < 2 or counts["boot3"] < 1:
                 failures.append(f"Missing serial check '{tok}': {counts}")
@@ -2433,7 +2435,7 @@ def main() -> int:
         if "vm.max_map_count=1048576" not in h_text:
             failures.append(f"Expected vm.max_map_count=1048576 in audit, got: {audit2['hardening_lines']}")
         for svc in daemons:
-            matches = [l for l in audit2["hardening_lines"] if f"daemon={svc} " in l]
+            matches = [line for line in audit2["hardening_lines"] if f"daemon={svc} " in line]
             if not matches:
                 failures.append(f"Missing hardening audit line for daemon {svc}")
             elif "hardened_malloc=ACTIVE" not in matches[-1]:

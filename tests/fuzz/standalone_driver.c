@@ -9,7 +9,9 @@
 #include <sys/stat.h>
 
 extern int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
-__attribute__((weak)) int titaniumos_fuzz_self_test(void) { return 0; }
+__attribute__((weak)) int titaniumos_fuzz_self_test(void) {
+    return 0;
+}
 
 static uint64_t rng_state = 0x9e3779b97f4a7c15ULL;
 
@@ -119,7 +121,12 @@ int main(int argc, char **argv) {
 
     enum { MAX_SEED_BYTES = 32768 };
     uint8_t *work = malloc(MAX_SEED_BYTES + 1024);
-    if (!work) return 1;
+    if (!work) {
+        for (size_t i = 0; i < corpus_count; i++)
+            free(corpus[i].data);
+        free(corpus);
+        return 1;
+    }
 
     for (size_t it = 0; it < iters; it++) {
         size_t len = 0;
@@ -136,6 +143,7 @@ int main(int argc, char **argv) {
                     work[next_u32() % len] = (uint8_t)next_u32();
                 } else if (kind == 2 && len < MAX_SEED_BYTES) {
                     size_t pos = len ? (next_u32() % (len + 1)) : 0;
+                    if (pos > len || pos >= MAX_SEED_BYTES) continue;
                     memmove(work + pos + 1, work + pos, len - pos);
                     work[pos] = (uint8_t)next_u32();
                     len++;
@@ -145,13 +153,15 @@ int main(int argc, char **argv) {
             }
         } else {
             len = next_u32() % 1024;
-            for (size_t j = 0; j < len; j++) work[j] = (uint8_t)next_u32();
+            for (size_t j = 0; j < len; j++)
+                work[j] = (uint8_t)next_u32();
         }
         run_buffer(work, len);
     }
 
     free(work);
-    for (size_t i = 0; i < corpus_count; i++) free(corpus[i].data);
+    for (size_t i = 0; i < corpus_count; i++)
+        free(corpus[i].data);
     free(corpus);
     printf("FUZZ_OK target=%s corpus=%zu mutations=%zu\n", argv[0], corpus_count, iters);
     return 0;

@@ -15,12 +15,10 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
-import hashlib
 import http.server
 import importlib.util
 import json
 import os
-import pathlib
 import re
 import shutil
 import socket
@@ -991,7 +989,8 @@ def run_ota_e2e_stage(
     storage_p = work_p / "payloads"
     storage_p.mkdir(parents=True, exist_ok=True)
 
-    sign_ed_fn = lambda msg: sign_ed25519_openssl(key_paths["ed_key"], msg)
+    def sign_ed_fn(msg: bytes) -> bytes:
+        return sign_ed25519_openssl(key_paths["ed_key"], msg)
 
     server = OffuttLocalServer(offutt_server, keys_p, storage_p, work_p)
     proxy = proxy_mod.OtaTlsProxy(
