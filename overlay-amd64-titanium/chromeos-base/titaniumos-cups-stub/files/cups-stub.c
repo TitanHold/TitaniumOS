@@ -9,20 +9,28 @@
 
 #define EXPORT __attribute__((visibility("default")))
 
-#define STUB_VOID(name) \
-	EXPORT void name(void) {}
+#define STUB_VOID(name)                                                                                                \
+    EXPORT void name(void) {}
 
-#define STUB_ZERO(name) \
-	EXPORT long name(void) { return 0; }
+#define STUB_ZERO(name)                                                                                                \
+    EXPORT long name(void) {                                                                                           \
+        return 0;                                                                                                      \
+    }
 
-#define STUB_IPP_ERR(name) \
-	EXPORT int name(void) { return 0x0500; }
+#define STUB_IPP_ERR(name)                                                                                             \
+    EXPORT int name(void) {                                                                                            \
+        return 0x0500;                                                                                                 \
+    }
 
-#define STUB_HTTP_ERR(name) \
-	EXPORT int name(void) { return 400; }
+#define STUB_HTTP_ERR(name)                                                                                            \
+    EXPORT int name(void) {                                                                                            \
+        return 400;                                                                                                    \
+    }
 
-#define STUB_STR(name, val) \
-	EXPORT const char *name(void) { return (val); }
+#define STUB_STR(name, val)                                                                                            \
+    EXPORT const char *name(void) {                                                                                    \
+        return (val);                                                                                                  \
+    }
 
 /* cups* (21) */
 STUB_IPP_ERR(cupsCancelJob2)

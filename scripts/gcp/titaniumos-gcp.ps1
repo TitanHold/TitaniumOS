@@ -82,7 +82,7 @@ function Invoke-Gcloud {
     }
 }
 
-function Ensure-VmRunning {
+function Start-VmIfStopped {
     Assert-ProjectConfigured
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -403,7 +403,7 @@ function Write-DiskBillingWarning {
     Write-Warning ("Persistent disk billing active in {0}: {1} disk(s), {2} GB total (~`${3:N2}/mo). After archiving, run '-Action destroy -ConfirmDestroy' to delete the VM and all attached disks." -f $Project, $disks.Count, $totalGb, $totalUsd)
 }
 
-function Prune-OldVhdxVersions {
+function Remove-OldVhdxVersions {
     param(
         [string]$Dir,
         [int]$Keep,
@@ -527,7 +527,7 @@ try {
             Invoke-Gcloud @("compute", "ssh", "--quiet", $VmName, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
         }
         "sync" {
-            Ensure-VmRunning
+            Start-VmIfStopped
             $localGitHead = (& git -C $repoRoot rev-parse HEAD 2>$null | Out-String).Trim()
             if ($LASTEXITCODE -ne 0 -or $localGitHead -notmatch '^[0-9a-fA-F]{7,64}$') {
                 $localGitHead = "unknown"
@@ -560,18 +560,16 @@ rm -rf /tmp/tios-unpack /tmp/titaniumos-sync.tgz
                 $Version = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd") + ".0"
             }
             Assert-SafeVersion $Version
-            Ensure-VmRunning
+            Start-VmIfStopped
             $dbgFlag = if ($NoDebug) { "" } else { "--withdebug" }
             $hvFlag = if ($Hyperv) { "--hyperv" } else { "" }
             $profileFlag = "--profile $Profile"
-            $qVersion = ConvertTo-PosixSingleQuoted $Version
-            $qLogPath = ConvertTo-PosixSingleQuoted "/opt/titaniumos-build/build_${Version}.log"
             Invoke-VmSshScript @"
 sudo -u builder bash -lc 'set -euo pipefail; export PATH=/opt/titaniumos-build/depot_tools:/home/builder/.cargo/bin:`$PATH; cd /opt/titaniumos-build/chromiumos/src/overlays/overlay-amd64-titanium-repo; bash scripts/build-image.sh --cros-root /opt/titaniumos-build/chromiumos --keys-dir /opt/titaniumos-build/keys-dev --version $Version --channel stable $profileFlag $dbgFlag $hvFlag --jobs $Jobs --offutt-ctl /opt/titaniumos-build/offutt/target/release/offutt-ctl --catalog /opt/titaniumos-build/offutt-out/catalog.json --storage-dir /opt/titaniumos-build/offutt-out/payloads 2>&1 | tee /opt/titaniumos-build/build_${Version}.log; /opt/titaniumos-build/offutt/target/release/offutt-ctl verify-catalog --catalog /opt/titaniumos-build/offutt-out/catalog.json --pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-ed25519.pub --mldsa87-pubkey /opt/titaniumos-build/keys-dev/offutt/offutt-mldsa87.pub'
 "@
         }
         "verify" {
-            Ensure-VmRunning
+            Start-VmIfStopped
             $verifyArgs = @("--keys-dir", "/opt/titaniumos-build/keys-dev")
             if (-not [string]::IsNullOrWhiteSpace($Version)) {
                 Assert-SafeVersion $Version
@@ -596,7 +594,7 @@ sudo -u builder bash -lc 'set -euo pipefail; export PATH=/opt/titaniumos-build/d
         }
         "pull-vhdx" {
             Assert-SafeVersion $Version
-            Ensure-VmRunning
+            Start-VmIfStopped
             if (-not (Test-Path -LiteralPath $vmOutDir)) { New-Item -ItemType Directory -Path $vmOutDir -Force | Out-Null }
             $remoteZst = "/tmp/titaniumos-${Version}-amd64-titanium.vhdx.zst"
             $qRemoteZst = ConvertTo-PosixSingleQuoted $remoteZst
@@ -619,13 +617,13 @@ rm -f "`$V"
                 Write-Host "Extracted and verified VHDX header ('vhdxfile') at $localVhdx"
             }
             if ($KeepVersions -gt 0) {
-                Prune-OldVhdxVersions -Dir $vmOutDir -Keep $KeepVersions -ProtectedVersion $Version
+                Remove-OldVhdxVersions -Dir $vmOutDir -Keep $KeepVersions -ProtectedVersion $Version
             }
         }
         "archive" {
             Assert-SafeVersion $Version
             if (-not (Test-Path -LiteralPath $DriveRoot)) { throw "Google Drive archive folder not found: $DriveRoot" }
-            Ensure-VmRunning
+            Start-VmIfStopped
             $withVhdxFlag = if ($LogsOnly) { "" } else { "--with-vhdx" }
             $qLogArg = if (-not [string]::IsNullOrWhiteSpace($BuildLog)) { "--log " + (ConvertTo-PosixSingleQuoted $BuildLog) } else { "--log " + (ConvertTo-PosixSingleQuoted "/opt/titaniumos-build/build_${Version}.log") }
             $qVArg = if (-not [string]::IsNullOrWhiteSpace($VerifyDir)) { "--verify-dir " + (ConvertTo-PosixSingleQuoted $VerifyDir) } else { "--verify-dir /tmp/titaniumos-kvm-verify" }
@@ -683,7 +681,9 @@ rm -f "`$V"
                     try {
                         $mObj = Get-Content -LiteralPath $manifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
                         if ($mObj.git_commit) { $gitSha = ($mObj.git_commit).Substring(0, [Math]::Min(12, $mObj.git_commit.Length)) }
-                    } catch {}
+                    } catch {
+                        Write-Verbose "Ignoring malformed build-manifest.json at ${manifestFile}: $_"
+                    }
                 }
 
                 $offuttEpoch = "-"
@@ -699,7 +699,9 @@ rm -f "`$V"
                                 $offuttEpoch = [string]$innerCat.epoch
                             }
                         }
-                    } catch {}
+                    } catch {
+                        Write-Verbose "Ignoring malformed catalog.json at ${catalogFile}: $_"
+                    }
                 }
 
                 $verStatus = "Unverified"
