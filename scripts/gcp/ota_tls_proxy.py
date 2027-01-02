@@ -107,7 +107,7 @@ def _write_all_fd(fd: int, data: bytes, timeout: float) -> None:
         except BlockingIOError:
             _, writable, errored = select.select([], [fd], [fd], timeout)
             if errored or not writable:
-                raise OSError("timed out waiting for fd to become writable")
+                raise OSError("timed out waiting for fd to become writable") from None
             continue
         if written <= 0:
             raise OSError(f"short write to fd {fd}: {written}")

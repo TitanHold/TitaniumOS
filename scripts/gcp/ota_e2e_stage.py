@@ -989,7 +989,8 @@ def run_ota_e2e_stage(
     storage_p = work_p / "payloads"
     storage_p.mkdir(parents=True, exist_ok=True)
 
-    sign_ed_fn = lambda msg: sign_ed25519_openssl(key_paths["ed_key"], msg)
+    def sign_ed_fn(msg: bytes) -> bytes:
+        return sign_ed25519_openssl(key_paths["ed_key"], msg)
 
     server = OffuttLocalServer(offutt_server, keys_p, storage_p, work_p)
     proxy = proxy_mod.OtaTlsProxy(

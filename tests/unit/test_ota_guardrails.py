@@ -234,6 +234,9 @@ class VerifyRepoGuardTests(unittest.TestCase):
 
 
 
+_DEFAULT_OTA_CHECK = str(CHECK_SCRIPT)
+
+
 @unittest.skipUnless(STRICT or _have_host_bash_and_python3(), "requires host-path bash and python3")
 class VerifyKvmSnippetTests(unittest.TestCase):
     """Runs the exact ROOT-A shell snippet from scripts/gcp/verify-kvm.py against fake root filesystems."""
@@ -245,7 +248,7 @@ class VerifyKvmSnippetTests(unittest.TestCase):
         end = src.index("# END ota-override-check")
         cls.snippet = src[start:end]
 
-    def _run(self, populate, ota_check: str | None = str(CHECK_SCRIPT)) -> dict[str, str]:
+    def _run(self, populate, ota_check: str | None = _DEFAULT_OTA_CHECK) -> dict[str, str]:
         with tempfile.TemporaryDirectory() as work:
             root = Path(work) / "r"
             (root / "etc").mkdir(parents=True)
