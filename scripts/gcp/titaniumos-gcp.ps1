@@ -9,7 +9,7 @@ Windows PowerShell 5.1 compatible wrapper using gcloud.cmd (avoiding gcloud.ps1 
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("up", "down", "status", "ssh", "sync", "build", "verify", "pull-vhdx", "archive")]
+    [ValidateSet("up", "down", "status", "ssh", "sync", "build", "verify", "pull-vhdx", "archive", "destroy")]
     [string]$Action = "status",
     [string]$Version = "",
     [string]$Project = $(if ($env:TITANIUMOS_GCP_PROJECT) { $env:TITANIUMOS_GCP_PROJECT } else { "" }),
@@ -30,7 +30,9 @@ param(
     [switch]$Swtpm,
     [switch]$Extract,
     [int]$KeepVersions = 0,
-    [switch]$AutoShutdown
+    [switch]$AutoShutdown,
+    [switch]$ConfirmDestroy,
+    [string[]]$ExtraDiskNames = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -294,6 +296,62 @@ public static class TitaniumOsZstd {
     }
 }
 
+function Get-DiskMonthlyRateUsdPerGb {
+    param([string]$DiskType)
+    switch -Regex ($DiskType) {
+        "pd-extreme" { return 0.125 }
+        "pd-ssd" { return 0.187 }
+        "pd-balanced" { return 0.11 }
+        "pd-standard" { return 0.044 }
+        "hyperdisk-balanced" { return 0.08 }
+        "hyperdisk-throughput" { return 0.04 }
+        default { return 0.10 }
+    }
+}
+
+function Write-DiskBillingWarning {
+    Assert-ProjectConfigured
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $stdoutLines = @()
+    try {
+        $raw = & gcloud.cmd compute disks list --project=$Project --limit=100 --format=json --quiet 2>&1
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($rc -ne 0) {
+        Write-Warning "Could not inspect persistent disks in ${Project} (exit code $rc)."
+        return
+    }
+    foreach ($item in @($raw)) {
+        if (-not ($item -is [System.Management.Automation.ErrorRecord]) -and $null -ne $item) {
+            $stdoutLines += [string]$item
+        }
+    }
+    $jsonText = ($stdoutLines -join "`n").Trim()
+    if ([string]::IsNullOrWhiteSpace($jsonText) -or $jsonText -eq "[]") {
+        Write-Host "PERSISTENT_DISKS_NONE: Zero persistent disks remain in $Project (`$0/mo disk storage)."
+        return
+    }
+    $disks = @($jsonText | ConvertFrom-Json)
+    $totalGb = 0.0
+    $totalUsd = 0.0
+    Write-Host "=== PERSISTENT DISKS IN $Project (billed 24/7 even when VM is TERMINATED) ==="
+    foreach ($d in $disks) {
+        $dName = [string]$d.name
+        $dZone = if ($d.zone) { ($d.zone -split "/")[-1] } elseif ($d.region) { ($d.region -split "/")[-1] } else { "unknown" }
+        $dType = if ($d.type) { ($d.type -split "/")[-1] } else { "unknown" }
+        $dGb = [double]$d.sizeGb
+        $rate = Get-DiskMonthlyRateUsdPerGb -DiskType $dType
+        $est = [math]::Round($dGb * $rate, 2)
+        $totalGb += $dGb
+        $totalUsd += $est
+        Write-Host ("  - {0} ({1}, {2} GB {3}, ~`${4:N2}/mo)" -f $dName, $dZone, $dGb, $dType, $est)
+    }
+    Write-Warning ("Persistent disk billing active in {0}: {1} disk(s), {2} GB total (~`${3:N2}/mo). After archiving, run '-Action destroy -ConfirmDestroy' to delete the VM and all attached disks." -f $Project, $disks.Count, $totalGb, $totalUsd)
+}
+
 function Prune-OldVhdxVersions {
     param(
         [string]$Dir,
@@ -343,9 +401,43 @@ try {
         }
         "down" {
             Invoke-Gcloud @("compute", "instances", "stop", $VmName, "--project=$Project", "--zone=$Zone", "--quiet")
+            Write-Host "NOTE: Stopping $VmName halts compute billing only; attached persistent disks still bill 24/7."
+            Write-DiskBillingWarning
         }
         "status" {
             Invoke-Gcloud @("compute", "instances", "describe", $VmName, "--project=$Project", "--zone=$Zone", "--quiet", "--format=table(name,status,machineType.basename(),zone.basename(),disks[].source.basename())")
+            Write-DiskBillingWarning
+        }
+        "destroy" {
+            Assert-ProjectConfigured
+            if (-not $ConfirmDestroy) {
+                throw "Refusing to delete $VmName and its persistent disks without -ConfirmDestroy. Archive unique artifacts first, then re-run with -ConfirmDestroy."
+            }
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $descRaw = & gcloud.cmd compute instances describe $VmName --project=$Project --zone=$Zone --format="value(name)" --quiet 2>&1
+                $descRc = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($descRc -eq 0) {
+                Write-Host "Deleting VM $VmName ($Project / $Zone) and ALL attached disks..."
+                Invoke-Gcloud @("compute", "instances", "delete", $VmName, "--project=$Project", "--zone=$Zone", "--delete-disks=all", "--quiet")
+            } else {
+                $descMsg = ($descRaw | Out-String).Trim()
+                if ($descMsg -match 'not found|was not found|404') {
+                    Write-Host "VM $VmName already absent in $Project / $Zone."
+                } else {
+                    throw "Failed describing $VmName before destroy (rc=${descRc}): $descMsg"
+                }
+            }
+            foreach ($diskName in $ExtraDiskNames) {
+                if ([string]::IsNullOrWhiteSpace($diskName)) { continue }
+                Write-Host "Deleting extra persistent disk $diskName ($Project / $Zone)..."
+                Invoke-Gcloud @("compute", "disks", "delete", $diskName, "--project=$Project", "--zone=$Zone", "--quiet")
+            }
+            Write-DiskBillingWarning
         }
         "ssh" {
             Invoke-Gcloud @("compute", "ssh", "--quiet", $VmName, "--project=$Project", "--zone=$Zone", "--tunnel-through-iap")
@@ -550,6 +642,7 @@ rm -f "`$V"
         Write-Host "AutoShutdown: stopping $VmName ($Project / $Zone)..."
         try {
             Invoke-Gcloud @("compute", "instances", "stop", $VmName, "--project=$Project", "--zone=$Zone", "--quiet")
+            Write-DiskBillingWarning
         } catch {
             Write-Warning "AutoShutdown failed to stop ${VmName}: $_"
         }
