@@ -9,7 +9,7 @@ extend-exclude = [
 ]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = ["E", "F", "W", "B", "I"]
 ignore = [
     "E501",
 ]

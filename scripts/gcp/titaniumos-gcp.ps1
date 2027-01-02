@@ -83,6 +83,8 @@ function Invoke-Gcloud {
 }
 
 function Start-VmIfStopped {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
     Assert-ProjectConfigured
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -98,6 +100,9 @@ function Start-VmIfStopped {
     }
     $st = ($descOut | Out-String).Trim()
     if ($st -ne "RUNNING") {
+        if (-not $PSCmdlet.ShouldProcess("$VmName ($Project / $Zone)", "Start Compute Engine VM")) {
+            return
+        }
         Write-Host "Starting $VmName ($Project / $Zone)..."
         Invoke-Gcloud @("compute", "instances", "start", $VmName, "--project=$Project", "--zone=$Zone", "--quiet")
         $sshReady = $false
@@ -404,6 +409,7 @@ function Write-DiskBillingWarning {
 }
 
 function Remove-OldVhdxVersions {
+    [CmdletBinding(SupportsShouldProcess)]
     param(
         [string]$Dir,
         [int]$Keep,
@@ -439,8 +445,10 @@ function Remove-OldVhdxVersions {
     foreach ($entry in $toRemove) {
         if ($entry.Version -eq $ProtectedVersion) { continue }
         foreach ($f in $entry.Files) {
-            Remove-Item -LiteralPath $f.FullName -Force
-            Write-Host "Pruned old VHDX artifact: $($f.Name)"
+            if ($PSCmdlet.ShouldProcess($f.FullName, "Remove old VHDX artifact")) {
+                Remove-Item -LiteralPath $f.FullName -Force
+                Write-Host "Pruned old VHDX artifact: $($f.Name)"
+            }
         }
     }
 }

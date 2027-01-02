@@ -2,7 +2,11 @@
     Severity = @('Error', 'Warning')
     ExcludeRules = @(
         # GCP operator wrapper intentionally emits structured console status via Write-Host.
-        'PSAvoidUsingWriteHost'
+        'PSAvoidUsingWriteHost',
+        # Public CLI parameter -Profile is part of titaniumos-gcp.ps1's documented interface.
+        'PSAvoidAssignmentToAutomaticVariable',
+        # Resolve-ExtraDiskNames is pinned by tests/unit/test_gcp_ephemeral_guards.py.
+        'PSUseSingularNouns'
     )
     Rules = @{
         PSUseCompatibleSyntax = @{

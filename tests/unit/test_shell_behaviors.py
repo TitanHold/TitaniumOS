@@ -570,13 +570,13 @@ class ShellBehaviorTests(unittest.TestCase):
                 capture_output=True,
             )
             ops = ops_log.read_text(encoding="utf-8").splitlines()
-            cp_idx = next(i for i, l in enumerate(ops) if l.startswith("cp ") and ".enc.tmp." in l)
-            sync_idx = next(i for i, l in enumerate(ops) if i > cp_idx and l == "sync")
-            mv_idx = next(i for i, l in enumerate(ops) if l.startswith("mv ") and ".enc.tmp." in l)
+            cp_idx = next(i for i, line in enumerate(ops) if line.startswith("cp ") and ".enc.tmp." in line)
+            sync_idx = next(i for i, line in enumerate(ops) if i > cp_idx and line == "sync")
+            mv_idx = next(i for i, line in enumerate(ops) if line.startswith("mv ") and ".enc.tmp." in line)
             self.assertLess(cp_idx, sync_idx)
             self.assertLess(sync_idx, mv_idx)
             if real_shred:
-                shred_idx = next(i for i, l in enumerate(ops) if l.startswith("shred ") and "uefi/db.key" in l)
+                shred_idx = next(i for i, line in enumerate(ops) if line.startswith("shred ") and "uefi/db.key" in line)
                 self.assertLess(sync_idx, shred_idx)
                 self.assertLess(shred_idx, mv_idx)
             self.assertEqual(stat.S_IMODE((keys_ok / "uefi/db.key").stat().st_mode), 0o600)

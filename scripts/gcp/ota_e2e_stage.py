@@ -15,12 +15,10 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
-import hashlib
 import http.server
 import importlib.util
 import json
 import os
-import pathlib
 import re
 import shutil
 import socket

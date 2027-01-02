@@ -239,9 +239,11 @@ class OtaTlsProxy:
     def _handle(self, raw: socket.socket) -> None:
         try:
             raw.settimeout(self.idle_timeout)
-            with self._ctx.wrap_socket(raw, server_side=True) as tls:
-                with socket.create_connection(self.upstream, timeout=self.idle_timeout) as up:
-                    _pump(tls, up, self.idle_timeout, max_lifetime=self.max_lifetime)
+            with (
+                self._ctx.wrap_socket(raw, server_side=True) as tls,
+                socket.create_connection(self.upstream, timeout=self.idle_timeout) as up,
+            ):
+                _pump(tls, up, self.idle_timeout, max_lifetime=self.max_lifetime)
         except (OSError, ssl.SSLError):
             pass
         finally:

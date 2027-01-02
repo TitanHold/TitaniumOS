@@ -889,6 +889,7 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     assert(PEM_write_bio_PUBKEY(bio.get(), kp.get()) == 1);
     BUF_MEM *bptr = nullptr;
     BIO_get_mem_ptr(bio.get(), &bptr);
+    assert(bptr != nullptr);
     std::string pub_pem(bptr->data, bptr->length);
 
     std::string sha256_32(32, '\x42');
@@ -918,6 +919,7 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     assert(PEM_write_bio_PUBKEY(ml_bio.get(), ml_kp.get()) == 1);
     BUF_MEM *ml_bptr = nullptr;
     BIO_get_mem_ptr(ml_bio.get(), &ml_bptr);
+    assert(ml_bptr != nullptr);
     ml_pem_in_use.assign(ml_bptr->data, ml_bptr->length);
 
     std::string msg_pqc = std::string(kOffuttPayloadPqcSigDomain) + sha256_32 + sha512_64 +
@@ -1200,6 +1202,7 @@ extern "C" int titaniumos_fuzz_self_test(void) {
     assert(PEM_write_bio_PUBKEY(ec_bio.get(), ec_kp.get()) == 1);
     BUF_MEM *ec_bptr = nullptr;
     BIO_get_mem_ptr(ec_bio.get(), &ec_bptr);
+    assert(ec_bptr != nullptr);
     std::string ec_pub_pem(ec_bptr->data, ec_bptr->length);
     assert(!VerifyEd25519WithSpkiPem(ec_pub_pem, sig, msg));
     MockOmahaAttrs wrong_ed_key = base_attrs;

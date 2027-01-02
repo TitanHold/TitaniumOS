@@ -19,5 +19,7 @@ timeout-*
 oom-*
 .hypothesis/
 .pytest_cache/
+.venv/
+uv.lock
 crates/*/target/
 

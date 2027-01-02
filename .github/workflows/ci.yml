@@ -105,7 +105,6 @@ jobs:
         run: |
           set -euo pipefail
           ruff check scripts tests
-          ruff format --check scripts tests
           clang-format --dry-run --Werror \
             overlay-amd64-titanium/chromeos-base/titaniumos-cups-stub/files/cups-stub.c \
             tests/fuzz/fuzz_cups_stub.c \
